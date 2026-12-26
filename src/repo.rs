@@ -1,0 +1,426 @@
+//! Workspaces and checkpoints, and how they are stored in a git repository.
+//!
+//! A checkpoint is a git commit under `refs/fit/ws/<workspace>` whose message
+//! ends in a line of JSON. The newest checkpoint is the single source of truth
+//! for a workspace's base commit; the state file only holds fixed facts.
+
+use crate::error::{Error, Result};
+use crate::git::Git;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Workspace {
+    pub name: String,
+    pub path: PathBuf,
+    /// Branch this workspace lands on.
+    pub target: String,
+    pub agent: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Spawn,
+    Manual,
+    Auto,
+    Undo,
+    Sync,
+    Land,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Verify {
+    pub command: String,
+    pub exit_code: i32,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Meta {
+    pub workspace: String,
+    pub kind: Kind,
+    /// The target-branch commit this work is based on.
+    pub base: String,
+    pub created_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<Verify>,
+    /// For an undo: the checkpoint that was restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored: Option<String>,
+}
+
+impl Meta {
+    pub fn new(ws: &Workspace, kind: Kind, base: &str) -> Self {
+        Self {
+            workspace: ws.name.clone(),
+            kind,
+            base: base.to_string(),
+            created_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            message: None,
+            agent: ws.agent.clone(),
+            model: None,
+            prompt: None,
+            verify: None,
+            restored: None,
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+pub struct Checkpoint {
+    pub id: String,
+    pub tree: String,
+    #[serde(flatten)]
+    pub meta: Meta,
+}
+
+pub struct Repo {
+    /// The main working tree.
+    pub root: PathBuf,
+    /// `<git common dir>/fit`
+    state: PathBuf,
+    pub git: Git,
+    /// Top level of the working tree the command was run from.
+    cwd_top: PathBuf,
+}
+
+/// Held for as long as the value lives; the OS releases it if fit dies.
+pub struct Lock(#[allow(dead_code)] File);
+
+impl Repo {
+    pub fn discover(cwd: &Path) -> Result<Self> {
+        let here = Git::at(cwd);
+        let not_a_repo = || Error::new("not_a_repo", "not inside a git working tree");
+        let dirs = here
+            .run(&[
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-common-dir",
+            ])
+            .map_err(|_| not_a_repo())?;
+        let (top, common) = dirs.split_once('\n').ok_or_else(not_a_repo)?;
+        let common = PathBuf::from(common);
+        let root = match common.parent() {
+            Some(parent) if common.ends_with(".git") => parent.to_path_buf(),
+            // Submodules, bare repositories and --separate-git-dir.
+            _ => here
+                .run(&["worktree", "list", "--porcelain"])?
+                .lines()
+                .next()
+                .and_then(|l| l.strip_prefix("worktree "))
+                .map(PathBuf::from)
+                .ok_or_else(|| Error::new("git_failed", "could not find the main working tree"))?,
+        };
+        let state = common.join("fit");
+        for dir in ["workspaces", "index", "locks"] {
+            fs::create_dir_all(state.join(dir))?;
+        }
+        Ok(Self {
+            git: Git::at(&root),
+            root,
+            state,
+            cwd_top: fs::canonicalize(top)?,
+        })
+    }
+
+    // --- locks. Order: workspace first, then repo.
+
+    pub fn lock_repo(&self) -> Result<Lock> {
+        // Workspace names cannot start with an underscore.
+        self.lock("_repo")
+    }
+
+    pub fn lock(&self, name: &str) -> Result<Lock> {
+        let file = File::create(self.state.join("locks").join(name))?;
+        file.lock()?;
+        Ok(Lock(file))
+    }
+
+    // --- workspaces
+
+    fn state_file(&self, name: &str) -> PathBuf {
+        self.state.join("workspaces").join(format!("{name}.json"))
+    }
+
+    fn index_file(&self, name: &str) -> PathBuf {
+        self.state.join("index").join(name)
+    }
+
+    pub fn workspaces(&self) -> Result<Vec<Workspace>> {
+        let mut all = Vec::new();
+        for entry in fs::read_dir(self.state.join("workspaces"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "json") {
+                match fs::read(&path) {
+                    Ok(bytes) => all.push(serde_json::from_slice::<Workspace>(&bytes)?),
+                    // Dropped by another process since we listed the directory.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(all)
+    }
+
+    pub fn find(&self, name: &str) -> Result<Option<Workspace>> {
+        validate_name(name)?;
+        match fs::read(self.state_file(name)) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The workspace the command was run from, if any.
+    pub fn current(&self) -> Result<Option<Workspace>> {
+        Ok(self
+            .workspaces()?
+            .into_iter()
+            .find(|w| fs::canonicalize(&w.path).is_ok_and(|p| p == self.cwd_top)))
+    }
+
+    /// The named workspace, or the one we are standing in.
+    pub fn select(&self, name: Option<&str>) -> Result<Workspace> {
+        match name {
+            Some(n) => self.find(n)?.ok_or_else(|| {
+                Error::new("unknown_workspace", format!("no workspace named '{n}'"))
+            }),
+            None => self.current()?.ok_or_else(|| {
+                Error::new(
+                    "no_workspace",
+                    "not inside a fit workspace; pass --workspace <name>",
+                )
+            }),
+        }
+    }
+
+    pub fn save(&self, ws: &Workspace) -> Result<()> {
+        let file = self.state_file(&ws.name);
+        let tmp = file.with_extension("tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(ws)?)?;
+        fs::rename(tmp, file)?;
+        Ok(())
+    }
+
+    pub fn forget(&self, name: &str) -> Result<()> {
+        for file in [self.state_file(name), self.index_file(name)] {
+            match fs::remove_file(file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Git running in the workspace with fit's private index.
+    pub fn ws_git(&self, ws: &Workspace) -> Git {
+        Git::at(&ws.path).with_index(self.index_file(&ws.name))
+    }
+
+    pub fn branch_tip(&self, branch: &str) -> Result<String> {
+        self.git.commit_id(&format!("refs/heads/{branch}"))
+    }
+
+    /// The working tree that has `branch` checked out, if any.
+    pub fn checkout_of(&self, branch: &str) -> Result<Option<PathBuf>> {
+        let wanted = format!("branch refs/heads/{branch}");
+        let list = self.git.run(&["worktree", "list", "--porcelain"])?;
+        let mut path = None;
+        for line in list.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                path = Some(PathBuf::from(p));
+            } else if line == wanted {
+                return Ok(path);
+            }
+        }
+        Ok(None)
+    }
+
+    // --- checkpoints
+
+    pub fn ws_ref(name: &str) -> String {
+        format!("refs/fit/ws/{name}")
+    }
+
+    /// Record the workspace's files, including untracked ones, as a git tree.
+    pub fn snapshot(&self, ws: &Workspace) -> Result<String> {
+        if !ws.path.exists() {
+            return Err(Error::new(
+                "workspace_missing",
+                format!("{} no longer exists", ws.path.display()),
+            ));
+        }
+        let git = self.ws_git(ws);
+        git.run(&["add", "-A"])?;
+        git.run(&["write-tree"])
+    }
+
+    pub fn head(&self, ws: &Workspace) -> Result<Checkpoint> {
+        self.checkpoint(&Self::ws_ref(&ws.name))
+    }
+
+    pub fn checkpoint(&self, rev: &str) -> Result<Checkpoint> {
+        self.read_checkpoints(rev, 1)
+            .map_err(|_| Error::new("unknown_revision", format!("no such commit: {rev}")))?
+            .pop()
+            .ok_or_else(|| Error::new("not_a_checkpoint", format!("{rev} is not a checkpoint")))
+    }
+
+    /// Checkpoints from newest to oldest, ending where the workspace began.
+    pub fn history(&self, ws: &Workspace, limit: usize) -> Result<Vec<Checkpoint>> {
+        let mut all = self.read_checkpoints(&Self::ws_ref(&ws.name), limit)?;
+        if let Some(i) = all.iter().position(|c| c.meta.kind == Kind::Spawn) {
+            all.truncate(i + 1);
+        }
+        Ok(all)
+    }
+
+    fn read_checkpoints(&self, rev: &str, limit: usize) -> Result<Vec<Checkpoint>> {
+        let out = self.git.run(&[
+            "rev-list",
+            "--first-parent",
+            "--no-commit-header",
+            "--format=%x01%H%x02%T%x02%B",
+            &format!("--max-count={limit}"),
+            "--end-of-options",
+            rev,
+        ])?;
+        // JSON escapes control characters, so \x01 and \x02 cannot appear in
+        // a checkpoint. Stop at the first ordinary commit.
+        Ok(out
+            .split('\u{1}')
+            .skip(1)
+            .map_while(|record| {
+                let mut parts = record.splitn(3, '\u{2}');
+                let (id, tree, body) = (parts.next()?, parts.next()?, parts.next()?);
+                if !body.starts_with("fit: ") {
+                    return None;
+                }
+                Some(Checkpoint {
+                    id: id.to_string(),
+                    tree: tree.to_string(),
+                    meta: serde_json::from_str(body.trim_end().lines().last()?).ok()?,
+                })
+            })
+            .collect())
+    }
+
+    /// Append a checkpoint. `parent` must still be the workspace's newest one.
+    pub fn append(
+        &self,
+        ws: &Workspace,
+        parent: &Checkpoint,
+        tree: &str,
+        meta: Meta,
+    ) -> Result<Checkpoint> {
+        let mut parents = vec![parent.id.as_str()];
+        // If the agent made its own git commits, keep them reachable.
+        let own = Git::at(&ws.path).commit_id("HEAD")?;
+        if own != meta.base
+            && !self
+                .git
+                .succeeds(&["merge-base", "--is-ancestor", &own, &parent.id])?
+        {
+            parents.push(&own);
+        }
+        self.write(ws, tree, &parents, Some(&parent.id), meta)
+    }
+
+    pub fn write(
+        &self,
+        ws: &Workspace,
+        tree: &str,
+        parents: &[&str],
+        expected: Option<&str>,
+        meta: Meta,
+    ) -> Result<Checkpoint> {
+        let message = format!(
+            "fit: {:?} checkpoint of {}\n\n{}\n",
+            meta.kind,
+            ws.name,
+            serde_json::to_string(&meta)?
+        );
+        let id = self.git.commit_tree(tree, parents, &message, true)?;
+        // An empty old value means "must not exist yet".
+        self.git.run(&[
+            "update-ref",
+            &Self::ws_ref(&ws.name),
+            &id,
+            expected.unwrap_or(""),
+        ])?;
+        Ok(Checkpoint {
+            id,
+            tree: tree.to_string(),
+            meta,
+        })
+    }
+
+    /// Save the workspace's current state if it differs from the newest
+    /// checkpoint. Returns the newest checkpoint and whether it is new.
+    pub fn autosave(&self, ws: &Workspace) -> Result<(Checkpoint, bool)> {
+        let head = self.head(ws)?;
+        let tree = self.snapshot(ws)?;
+        if tree == head.tree {
+            return Ok((head, false));
+        }
+        let meta = Meta::new(ws, Kind::Auto, &head.meta.base);
+        Ok((self.append(ws, &head, &tree, meta)?, true))
+    }
+
+    /// Change the workspace's files from one snapshot to another. Git refuses,
+    /// changing nothing, if a file was modified since `from` was taken.
+    pub fn switch_files(&self, ws: &Workspace, from: &str, to: &str) -> Result<()> {
+        self.ws_git(ws)
+            .run(&["read-tree", "-m", "-u", from, to])
+            .map(drop)
+            .map_err(|e| Error::new("workspace_busy", e.message))
+    }
+
+    /// Point the workspace's own HEAD and staging area at a new base, so that
+    /// plain `git status` and `git diff` stay meaningful inside it.
+    pub fn set_base(&self, ws: &Workspace, base: &str) -> Result<()> {
+        let git = Git::at(&ws.path);
+        git.run(&["update-ref", "--no-deref", "HEAD", base])?;
+        git.run(&["read-tree", base])?;
+        Ok(())
+    }
+
+    /// A throwaway commit holding `tree` as one change on top of `base`.
+    pub fn as_change(&self, tree: &str, base: &str) -> Result<String> {
+        self.git
+            .commit_tree(tree, &[base], "fit: temporary\n", true)
+    }
+}
+
+pub fn validate_name(name: &str) -> Result<()> {
+    let ok = name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !name.contains("..")
+        && !name.ends_with('.')
+        && !name.ends_with(".lock");
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::new(
+            "invalid_name",
+            format!("'{name}' is not a valid name: use letters, digits, '-', '_' and '.'"),
+        ))
+    }
+}

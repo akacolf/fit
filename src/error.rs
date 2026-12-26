@@ -1,0 +1,53 @@
+use serde_json::{Value, json};
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// An error with a stable `code` that agents can branch on.
+#[derive(Debug)]
+pub struct Error {
+    pub code: &'static str,
+    pub message: String,
+    pub details: Value,
+}
+
+impl Error {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            details: json!({}),
+        }
+    }
+
+    pub fn with(mut self, details: Value) -> Self {
+        self.details = details;
+        self
+    }
+
+    pub fn exit_code(&self) -> u8 {
+        match self.code {
+            "conflict" => 3,
+            "verify_failed" => 4,
+            _ => 1,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "ok": false,
+            "error": { "code": self.code, "message": self.message, "details": self.details },
+        })
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::new("io", e.to_string())
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(e: serde_json::Error) -> Self {
+        Error::new("corrupt_state", e.to_string())
+    }
+}

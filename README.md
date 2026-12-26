@@ -23,7 +23,9 @@ it is still a normal git repository.
 
 ## Install
 
-Needs git 2.38 or newer. macOS and Linux.
+Needs git 2.38 or newer. macOS, and Linux with glibc 2.35 or newer, such as Ubuntu
+22.04 or Debian 12. Ubuntu 22.04 comes with an older git, so
+[update git](https://launchpad.net/~git-core/+archive/ubuntu/ppa) there first.
 
 ```sh
 curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | sh

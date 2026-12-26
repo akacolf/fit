@@ -5,7 +5,7 @@
 //! for a workspace's base commit; the state file only holds fixed facts.
 
 use crate::error::{Error, Result};
-use crate::git::Git;
+use crate::git::{CHECKPOINT_PREFIX, Expect, Git, Merge};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -103,16 +103,32 @@ impl Repo {
     pub fn discover(cwd: &Path) -> Result<Self> {
         let here = Git::at(cwd);
         let not_a_repo = || Error::new("not_a_repo", "not inside a git working tree");
-        let dirs = here
-            .run(&[
-                "rev-parse",
-                "--path-format=absolute",
-                "--show-toplevel",
-                "--git-common-dir",
-            ])
-            .map_err(|_| not_a_repo())?;
-        let (top, common) = dirs.split_once('\n').ok_or_else(not_a_repo)?;
-        let common = PathBuf::from(common);
+        let in_process = here.fast(|r| {
+            let real =
+                |p: &Path| fs::canonicalize(p).map_err(|e| git2::Error::from_str(&e.to_string()));
+            // Inside .git there is no working tree; let git say so.
+            match r.workdir() {
+                Some(top) if !real(cwd)?.starts_with(real(r.path())?) => {
+                    Ok((real(top)?, real(r.commondir())?))
+                }
+                _ => Err(git2::Error::from_str("not in a working tree")),
+            }
+        });
+        let (top, common) = match in_process {
+            Some(found) => found,
+            None => {
+                let dirs = here
+                    .run(&[
+                        "rev-parse",
+                        "--path-format=absolute",
+                        "--show-toplevel",
+                        "--git-common-dir",
+                    ])
+                    .map_err(|_| not_a_repo())?;
+                let (top, common) = dirs.split_once('\n').ok_or_else(not_a_repo)?;
+                (fs::canonicalize(top)?, PathBuf::from(common))
+            }
+        };
         let root = match common.parent() {
             Some(parent) if common.ends_with(".git") => parent.to_path_buf(),
             // Submodules, bare repositories and --separate-git-dir.
@@ -132,7 +148,7 @@ impl Repo {
             git: Git::at(&root),
             root,
             state,
-            cwd_top: fs::canonicalize(top)?,
+            cwd_top: top,
         })
     }
 
@@ -237,6 +253,9 @@ impl Repo {
 
     /// The working tree that has `branch` checked out, if any.
     pub fn checkout_of(&self, branch: &str) -> Result<Option<PathBuf>> {
+        if let Some(found) = self.git.fast(|r| self.find_checkout(r, branch)) {
+            return Ok(found);
+        }
         let wanted = format!("branch refs/heads/{branch}");
         let list = self.git.run(&["worktree", "list", "--porcelain"])?;
         let mut path = None;
@@ -245,6 +264,45 @@ impl Repo {
                 path = Some(PathBuf::from(p));
             } else if line == wanted {
                 return Ok(path);
+            }
+        }
+        Ok(None)
+    }
+
+    /// What `git worktree list` does, reading only each HEAD.
+    fn find_checkout(
+        &self,
+        repo: &git2::Repository,
+        branch: &str,
+    ) -> std::result::Result<Option<PathBuf>, git2::Error> {
+        let io = |e: std::io::Error| git2::Error::from_str(&e.to_string());
+        if repo.is_bare() {
+            return Err(git2::Error::from_str("no main working tree"));
+        }
+        let wanted = format!("ref: refs/heads/{branch}");
+        let on_branch = |git_dir: &Path| {
+            let head = git_dir.join("HEAD");
+            // Very old repositories can have a symbolic link here.
+            if head.is_symlink() {
+                return Err(git2::Error::from_str("HEAD is a symbolic link"));
+            }
+            fs::read_to_string(head)
+                .map(|head| head.trim_end() == wanted)
+                .map_err(io)
+        };
+        if on_branch(repo.commondir())? {
+            return Ok(Some(self.root.clone()));
+        }
+        let entries = match fs::read_dir(repo.commondir().join("worktrees")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            other => other.map_err(io)?,
+        };
+        for entry in entries {
+            let entry = entry.map_err(io)?;
+            if on_branch(&entry.path())? {
+                let name = entry.file_name();
+                let worktree = repo.find_worktree(&name.to_string_lossy())?;
+                return Ok(Some(worktree.path().to_path_buf()));
             }
         }
         Ok(None)
@@ -266,7 +324,18 @@ impl Repo {
         }
         let git = self.ws_git(ws);
         git.run(&["add", "-A"])?;
-        git.run(&["write-tree"])
+        git.write_tree()
+    }
+
+    /// Start the private index of a new workspace, whose files are `base`.
+    pub fn init_index(&self, ws: &Workspace, base: &str) -> Result<()> {
+        // Git has just recorded the size and time of every file it wrote. With
+        // a copy of that, the first snapshot need not read them all again.
+        let index = Git::at(&ws.path).fast(|r| Ok(r.path().join("index")));
+        if index.is_some_and(|from| copy_index(&from, &self.index_file(&ws.name)).is_ok()) {
+            return Ok(());
+        }
+        self.ws_git(ws).run(&["read-tree", base]).map(drop)
     }
 
     pub fn head(&self, ws: &Workspace) -> Result<Checkpoint> {
@@ -290,30 +359,19 @@ impl Repo {
     }
 
     fn read_checkpoints(&self, rev: &str, limit: usize) -> Result<Vec<Checkpoint>> {
-        let out = self.git.run(&[
-            "rev-list",
-            "--first-parent",
-            "--no-commit-header",
-            "--format=%x01%H%x02%T%x02%B",
-            &format!("--max-count={limit}"),
-            "--end-of-options",
-            rev,
-        ])?;
-        // JSON escapes control characters, so \x01 and \x02 cannot appear in
-        // a checkpoint. Stop at the first ordinary commit.
-        Ok(out
-            .split('\u{1}')
-            .skip(1)
-            .map_while(|record| {
-                let mut parts = record.splitn(3, '\u{2}');
-                let (id, tree, body) = (parts.next()?, parts.next()?, parts.next()?);
-                if !body.starts_with("fit: ") {
+        // Stop at the first ordinary commit.
+        Ok(self
+            .git
+            .first_parents(rev, limit)?
+            .into_iter()
+            .map_while(|c| {
+                if !c.message.starts_with(CHECKPOINT_PREFIX) {
                     return None;
                 }
                 Some(Checkpoint {
-                    id: id.to_string(),
-                    tree: tree.to_string(),
-                    meta: serde_json::from_str(body.trim_end().lines().last()?).ok()?,
+                    meta: serde_json::from_str(c.message.trim_end().lines().last()?).ok()?,
+                    id: c.id,
+                    tree: c.tree,
                 })
             })
             .collect())
@@ -330,11 +388,7 @@ impl Repo {
         let mut parents = vec![parent.id.as_str()];
         // If the agent made its own git commits, keep them reachable.
         let own = Git::at(&ws.path).commit_id("HEAD")?;
-        if own != meta.base
-            && !self
-                .git
-                .succeeds(&["merge-base", "--is-ancestor", &own, &parent.id])?
-        {
+        if own != meta.base && !self.git.is_ancestor(&own, &parent.id)? {
             parents.push(&own);
         }
         self.write(ws, tree, &parents, Some(&parent.id), meta)
@@ -349,19 +403,14 @@ impl Repo {
         meta: Meta,
     ) -> Result<Checkpoint> {
         let message = format!(
-            "fit: {:?} checkpoint of {}\n\n{}\n",
+            "{CHECKPOINT_PREFIX}{:?} checkpoint of {}\n\n{}\n",
             meta.kind,
             ws.name,
             serde_json::to_string(&meta)?
         );
         let id = self.git.commit_tree(tree, parents, &message, true)?;
-        // An empty old value means "must not exist yet".
-        self.git.run(&[
-            "update-ref",
-            &Self::ws_ref(&ws.name),
-            &id,
-            expected.unwrap_or(""),
-        ])?;
+        let expect = expected.map_or(Expect::Missing, Expect::Id);
+        self.git.update_ref(&Self::ws_ref(&ws.name), &id, expect)?;
         Ok(Checkpoint {
             id,
             tree: tree.to_string(),
@@ -394,7 +443,10 @@ impl Repo {
     /// plain `git status` and `git diff` stay meaningful inside it.
     pub fn set_base(&self, ws: &Workspace, base: &str) -> Result<()> {
         let git = Git::at(&ws.path);
-        git.run(&["update-ref", "--no-deref", "HEAD", base])?;
+        let moved = git.fast(|r| r.set_head_detached(git2::Oid::from_str(base)?));
+        if moved.is_none() {
+            git.run(&["update-ref", "--no-deref", "HEAD", base])?;
+        }
         git.run(&["read-tree", base])?;
         Ok(())
     }
@@ -404,6 +456,25 @@ impl Repo {
         self.git
             .commit_tree(tree, &[base], "fit: temporary\n", true)
     }
+
+    /// Merge the change from `base` to `tree` into `tip`.
+    pub fn merge_change(&self, tip: &str, tree: &str, base: &str) -> Result<Merge> {
+        if tip == base {
+            return Ok(Merge {
+                tree: tree.to_string(),
+                conflicts: Vec::new(),
+            });
+        }
+        self.git.merge(tip, &self.as_change(tree, base)?)
+    }
+}
+
+fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
+    let modified = fs::metadata(from)?.modified()?;
+    fs::copy(from, to)?;
+    // Git re-reads files as new as their index, since they may have changed
+    // unnoticed. A later time on the copy would weaken that check.
+    File::options().write(true).open(to)?.set_modified(modified)
 }
 
 pub fn validate_name(name: &str) -> Result<()> {

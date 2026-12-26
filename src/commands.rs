@@ -1,10 +1,11 @@
 use crate::error::{Error, Result};
-use crate::git::Git;
+use crate::git::{Expect, Git};
 use crate::repo::{Checkpoint, Kind, Meta, Repo, Verify, Workspace, validate_name};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// What a command prints: JSON for agents, text for people.
 pub struct Report {
@@ -29,6 +30,43 @@ fn conflict(what: &str, files: Vec<String>) -> Error {
         format!("{what} conflicts in: {}", files.join(", ")),
     )
     .with(json!({ "files": files }))
+}
+
+/// Apply `f` to every item on a few threads, keeping the order. Each workspace
+/// needs its own git processes, so waiting for them one by one is wasteful.
+fn in_parallel<T: Sync, R: Send>(
+    items: &[T],
+    f: impl Fn(&T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(items.len());
+    if threads <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, Result<R>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else {
+                            return mine;
+                        };
+                        mine.push((i, f(item)));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    });
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, result)| result).collect()
 }
 
 pub struct Spawn {
@@ -134,7 +172,7 @@ fn populate(
     origin: Option<&Checkpoint>,
     warm: &[PathBuf],
 ) -> Result<Checkpoint> {
-    repo.ws_git(ws).run(&["read-tree", base])?;
+    repo.init_index(ws, base)?;
     let base_tree = repo.git.tree_of(base)?;
     let (tree, parent) = match origin {
         Some(c) => {
@@ -204,32 +242,25 @@ fn clone_path(from: &Path, to: &Path) -> Result<()> {
 }
 
 pub fn list(repo: &Repo) -> Result<Report> {
-    let mut rows = Vec::new();
-    let mut text = String::new();
-    for ws in repo.workspaces()? {
+    let found = in_parallel(&repo.workspaces()?, |ws| {
         let _lock = repo.lock(&ws.name)?;
         if repo.find(&ws.name)?.is_none() {
-            continue; // dropped while we waited
+            return Ok(None); // dropped while we waited
         }
-        let head = repo.head(&ws)?;
+        let head = repo.head(ws)?;
         let base = &head.meta.base;
         let missing = !ws.path.exists();
         let tree = if missing {
             head.tree.clone()
         } else {
-            repo.snapshot(&ws)?
+            repo.snapshot(ws)?
         };
         let changed = repo.git.changed_files(base, &tree)?;
-        let behind: Option<u64> = repo
-            .git
-            .run(&[
-                "rev-list",
-                "--count",
-                &format!("{base}..refs/heads/{}", ws.target),
-            ])
-            .ok()
-            .and_then(|n| n.parse().ok());
-        text += &format!(
+        let behind = repo
+            .branch_tip(&ws.target)
+            .and_then(|tip| repo.git.count_ahead(base, &tip))
+            .ok();
+        let text = format!(
             "{}  {} changed, {} behind {}{}\n  {}\n",
             ws.name,
             changed.len(),
@@ -238,7 +269,7 @@ pub fn list(repo: &Repo) -> Result<Report> {
             if missing { "  (directory missing)" } else { "" },
             ws.path.display()
         );
-        rows.push(json!({
+        let row = json!({
             "name": ws.name,
             "path": ws.path,
             "target": ws.target,
@@ -249,8 +280,11 @@ pub fn list(repo: &Repo) -> Result<Report> {
             "unsaved": tree != head.tree,
             "behind": behind,
             "missing": missing,
-        }));
-    }
+        });
+        Ok(Some((row, text)))
+    })?;
+    let (rows, texts): (Vec<Value>, Vec<String>) = found.into_iter().flatten().unzip();
+    let mut text = texts.concat();
     if rows.is_empty() {
         text = "no workspaces; create one with: fit spawn <name>".into();
     }
@@ -377,10 +411,7 @@ pub fn undo(repo: &Repo, ws: &Workspace, steps: usize, to: Option<String>) -> Re
     let goal = match to {
         Some(rev) => {
             let c = repo.checkpoint(&rev)?;
-            if !repo
-                .git
-                .succeeds(&["merge-base", "--is-ancestor", &c.id, &head.id])?
-            {
+            if !repo.git.is_ancestor(&c.id, &head.id)? {
                 return Err(Error::new(
                     "unknown_checkpoint",
                     format!("{rev} is not in the history of '{}'", ws.name),
@@ -412,7 +443,7 @@ pub fn undo(repo: &Repo, ws: &Workspace, steps: usize, to: Option<String>) -> Re
     let new = repo.append(ws, &head, &goal.tree, meta)?;
     if let Err(e) = repo.switch_files(ws, &head.tree, &goal.tree) {
         repo.git
-            .run(&["update-ref", &Repo::ws_ref(&ws.name), &head.id, &new.id])?;
+            .update_ref(&Repo::ws_ref(&ws.name), &head.id, Expect::Id(&new.id))?;
         return Err(e);
     }
     if goal.meta.base != head.meta.base {
@@ -455,35 +486,51 @@ pub fn overlaps(repo: &Repo) -> Result<Report> {
         ws: Workspace,
         files: Vec<String>,
         change: String,
+        base: String,
     }
-    let mut live = Vec::new();
     let mut skipped = Vec::new();
-    for ws in repo.workspaces()? {
+    let mut live = Vec::new();
+    let found = in_parallel(&repo.workspaces()?, |ws| {
         let _lock = repo.lock(&ws.name)?;
         if repo.find(&ws.name)?.is_none() {
-            continue;
+            return Ok(None);
         }
         if !ws.path.exists() {
-            skipped.push(ws.name);
-            continue;
+            return Ok(Some(Err(ws.name.clone())));
         }
-        let base = repo.head(&ws)?.meta.base;
-        let tree = repo.snapshot(&ws)?;
-        live.push(Live {
+        let base = repo.head(ws)?.meta.base;
+        let tree = repo.snapshot(ws)?;
+        Ok(Some(Ok(Live {
             files: repo.git.changed_files(&base, &tree)?,
             change: repo.as_change(&tree, &base)?,
-            ws,
-        });
+            base,
+            ws: ws.clone(),
+        })))
+    })?;
+    for item in found.into_iter().flatten() {
+        match item {
+            Ok(l) => live.push(l),
+            Err(name) => skipped.push(name),
+        }
     }
 
     let mut text = String::new();
     let mut with_target = Vec::new();
-    for l in live.iter().filter(|l| !l.files.is_empty()) {
+    let changed: Vec<&Live> = live.iter().filter(|l| !l.files.is_empty()).collect();
+    let landed = in_parallel(&changed, |l| {
         let Ok(tip) = repo.branch_tip(&l.ws.target) else {
+            return Ok(None);
+        };
+        if tip == l.base {
+            return Ok(Some(Vec::new()));
+        }
+        Ok(Some(repo.git.merge(&tip, &l.change)?.conflicts))
+    })?;
+    for (l, files) in changed.iter().zip(landed) {
+        let Some(files) = files else {
             skipped.push(l.ws.name.clone());
             continue;
         };
-        let files = repo.git.merge(&tip, &l.change)?.conflicts;
         if !files.is_empty() {
             text += &format!(
                 "CONFLICT  {} x {} (landed work): {}\n",
@@ -497,33 +544,39 @@ pub fn overlaps(repo: &Repo) -> Result<Report> {
         }
     }
 
-    let mut pairs = Vec::new();
+    let mut sharing = Vec::new();
     for (i, a) in live.iter().enumerate() {
         for b in &live[i + 1..] {
             let shared: Vec<_> = a.files.iter().filter(|f| b.files.contains(f)).collect();
-            if shared.is_empty() {
-                continue;
+            if !shared.is_empty() {
+                sharing.push((a, b, shared));
             }
-            let mut conflicts = repo.git.merge(&a.change, &b.change)?.conflicts;
-            conflicts.retain(|f| shared.contains(&f));
-            let (label, files) = if conflicts.is_empty() {
-                ("shared  ", shared.iter().map(|f| f.as_str()).collect())
-            } else {
-                ("CONFLICT", conflicts.iter().map(|f| f.as_str()).collect())
-            };
-            let files: Vec<&str> = files;
-            text += &format!(
-                "{label}  {} x {}: {}\n",
-                a.ws.name,
-                b.ws.name,
-                files.join(", ")
-            );
-            pairs.push(json!({
-                "workspaces": [a.ws.name, b.ws.name],
-                "shared_files": shared,
-                "conflicts": conflicts,
-            }));
         }
+    }
+    let merged = in_parallel(&sharing, |(a, b, shared)| {
+        let mut conflicts = repo.git.merge(&a.change, &b.change)?.conflicts;
+        conflicts.retain(|f| shared.contains(&f));
+        Ok(conflicts)
+    })?;
+    let mut pairs = Vec::new();
+    for ((a, b, shared), conflicts) in sharing.iter().zip(merged) {
+        let (label, files) = if conflicts.is_empty() {
+            ("shared  ", shared.iter().map(|f| f.as_str()).collect())
+        } else {
+            ("CONFLICT", conflicts.iter().map(|f| f.as_str()).collect())
+        };
+        let files: Vec<&str> = files;
+        text += &format!(
+            "{label}  {} x {}: {}\n",
+            a.ws.name,
+            b.ws.name,
+            files.join(", ")
+        );
+        pairs.push(json!({
+            "workspaces": [a.ws.name, b.ws.name],
+            "shared_files": shared,
+            "conflicts": conflicts,
+        }));
     }
     if text.is_empty() {
         text = "no overlaps".into();
@@ -544,8 +597,7 @@ pub fn sync(repo: &Repo, ws: &Workspace) -> Result<Report> {
             format!("already up to date with {}", ws.target),
         );
     }
-    let change = repo.as_change(&head.tree, &head.meta.base)?;
-    let merge = repo.git.merge(&tip, &change)?;
+    let merge = repo.merge_change(&tip, &head.tree, &head.meta.base)?;
     if !merge.conflicts.is_empty() {
         return Err(conflict(
             &format!("nothing was changed: syncing with {}", ws.target),
@@ -606,7 +658,7 @@ pub fn land(repo: &Repo, ws: &Workspace, message: &str, verified: bool) -> Resul
         }
     }
 
-    let merge = repo.git.merge(&tip, &repo.as_change(&head.tree, base)?)?;
+    let merge = repo.merge_change(&tip, &head.tree, base)?;
     if !merge.conflicts.is_empty() {
         return Err(conflict(
             &format!("nothing was landed: merging into {}", ws.target),
@@ -676,7 +728,7 @@ pub fn drop_workspace(repo: &Repo, ws: &Workspace) -> Result<Report> {
 
     // Keep the history under another ref first, so nothing can be lost.
     let kept = format!("refs/fit/dropped/{}/{}", ws.name, head.id);
-    repo.git.run(&["update-ref", &kept, &head.id])?;
+    repo.git.update_ref(&kept, &head.id, Expect::Anything)?;
     if exists {
         let path = ws.path.to_string_lossy();
         repo.git

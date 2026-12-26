@@ -361,3 +361,115 @@ fn many_agents_can_land_at_once() {
         assert_eq!(read(&s.repo, &format!("{i}.txt")), "x");
     }
 }
+
+/// How many git processes one fit command starts.
+fn git_processes(s: &Sandbox, dir: &Path, args: &[&str]) -> usize {
+    let trace = s.repo.with_file_name("trace");
+    let _ = fs::remove_file(&trace);
+    let out = fit_command(dir, args)
+        .env("GIT_TRACE2_EVENT", &trace)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "fit {args:?}");
+    fs::read_to_string(&trace)
+        .unwrap_or_default()
+        .matches("\"event\":\"start\"")
+        .count()
+}
+
+#[test]
+fn everyday_commands_start_few_git_processes() {
+    if std::env::var_os("FIT_GIT_ONLY").is_some() {
+        return;
+    }
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "x.txt", "x");
+    assert_eq!(git_processes(&s, &ws, &["checkpoint"]), 1);
+    assert_eq!(git_processes(&s, &ws, &["checkpoint"]), 1);
+    assert_eq!(git_processes(&s, &ws, &["list"]), 1);
+    assert_eq!(git_processes(&s, &ws, &["overlaps"]), 1);
+    assert_eq!(git_processes(&s, &ws, &["log"]), 0);
+}
+
+#[test]
+fn edits_right_after_spawn_are_noticed() {
+    let s = Sandbox::new();
+    for i in 0..5 {
+        let ws = s.spawn(&format!("w{i}"));
+        // Same size and nearly the same time as the file git just wrote.
+        write(&ws, "b.txt", "c\n");
+        assert_eq!(fit(&ws, &["checkpoint"])["created"], true);
+    }
+    let list = fit(&s.repo, &["list"]);
+    let rows = list["workspaces"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["name"], format!("w{i}"));
+        assert_eq!(row["changed_files"], serde_json::json!(["b.txt"]));
+        assert_eq!(row["behind"], 0);
+    }
+    let overlaps = fit(&s.repo, &["overlaps"]);
+    assert_eq!(overlaps["overlaps"].as_array().unwrap().len(), 10);
+}
+
+#[test]
+fn git_and_fit_agree_on_checkpoints() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    fs::create_dir_all(ws.join("deep/er")).unwrap();
+    write(&ws, "deep/er/ü.txt", "x");
+    fs::remove_file(ws.join("a.txt")).unwrap();
+    std::os::unix::fs::symlink("deep", ws.join("link")).unwrap();
+    // A file that becomes a link is one changed file, not two.
+    fs::remove_file(ws.join("b.txt")).unwrap();
+    std::os::unix::fs::symlink("deep", ws.join("b.txt")).unwrap();
+    let made = fit(&ws, &["checkpoint"]);
+    let tree = made["checkpoint"]["tree"].as_str().unwrap();
+    git(&ws, &["add", "-A"]);
+    assert_eq!(git(&ws, &["write-tree"]), tree);
+    git(&s.repo, &["fsck", "--strict"]);
+    let list = fit(&s.repo, &["list"]);
+    assert_eq!(
+        list["workspaces"][0]["changed_files"],
+        serde_json::json!(["a.txt", "b.txt", "deep/er/ü.txt", "link"])
+    );
+}
+
+#[test]
+fn ref_hooks_still_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    let log = s.repo.with_file_name("hook.log");
+    let hook = s.repo.join(".git/hooks/reference-transaction");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, format!("#!/bin/sh\ncat >> '{}'\n", log.display())).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    write(&ws, "x.txt", "x");
+    fit(&ws, &["checkpoint"]);
+    assert!(fs::read_to_string(log).unwrap().contains("refs/fit/ws/one"));
+}
+
+#[test]
+fn repositories_only_git_can_read_still_work() {
+    let s = Sandbox::new();
+    // Not every supported git has reftable.
+    let migrated = Command::new("git")
+        .arg("-C")
+        .arg(&s.repo)
+        .args(["refs", "migrate", "--ref-format=reftable"])
+        .output()
+        .unwrap();
+    if !migrated.status.success() {
+        return;
+    }
+    let ws = s.spawn("one");
+    write(&ws, "x.txt", "x");
+    fit(&ws, &["checkpoint"]);
+    fit(&ws, &["undo"]);
+    assert!(!ws.join("x.txt").exists());
+    write(&ws, "y.txt", "y");
+    fit(&ws, &["land", "-m", "y"]);
+    assert_eq!(read(&s.repo, "y.txt"), "y");
+}

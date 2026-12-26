@@ -11,7 +11,10 @@ because underneath it is still a normal git repository.
 
 ## Install
 
-Needs git 2.38 or newer and Rust 1.89 or newer. macOS and Linux.
+Needs git 2.38 or newer. macOS and Linux.
+
+Download a binary from the [releases page](https://github.com/akacolf/fit/releases),
+or build it with Rust 1.89 or newer and a C compiler:
 
 ```sh
 cargo install --git https://github.com/akacolf/fit
@@ -72,6 +75,10 @@ You are in a fit workspace. Use `fit --json` for version control:
 Workspaces are git worktrees. Checkpoints are ordinary git commits under
 `refs/fit/`, made with a private index, so your staging area is never touched.
 Conflicts are found with `git merge-tree`, without touching any files.
+
+Starting git processes is slow, so fit does small jobs itself with
+[libgit2](https://libgit2.org) and falls back to git for anything libgit2 cannot
+do the same way. Set `FIT_GIT_ONLY=1` to always use git.
 
 ## Good to know
 

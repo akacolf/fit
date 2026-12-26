@@ -4,8 +4,20 @@ Version control for coding agents, on top of git.
 
 Run several agents on one repository without them stepping on each other. Each
 gets its own workspace, every state can be saved and restored, and finished work
-lands as one clean git commit. Your remote, CI and pull requests work as before,
-because underneath it is still a normal git repository.
+lands as one clean git commit, tested together with everything that landed
+before it. Your remote, CI and pull requests work as before, because underneath
+it is still a normal git repository.
+
+20 agents landing at the same moment, with a test suite that takes one second:
+
+| | Time | Test runs |
+| --- | ---: | ---: |
+| git: rebase, test, retry if main moved | 143 s | 210 |
+| git: one at a time under a lock | 48 s | 20 |
+| Jujutsu: one at a time under a lock | 37 s | 20 |
+| `fit land --verify` | 18 s | 2 |
+
+[How this was measured, and where fit is slower](bench/README.md).
 
 > **Status: early.** The commands and JSON output may change before 1.0.
 
@@ -46,7 +58,7 @@ cd ../<repo>.fit/login
 fit checkpoint -m "form works" --verify "npm test"
 fit undo                              # go back one state; reversible
 fit overlaps                          # who else is touching these files?
-fit land -m "Add login form"          # one commit on your branch
+fit land -m "Add login form" --verify "npm test"   # one tested commit on your branch
 fit drop                              # remove the workspace, keep its history
 ```
 
@@ -57,15 +69,66 @@ fit drop                              # remove the workspace, keep its history
 | `checkpoint` | Save all files, including untracked ones, with optional agent, model, prompt and test result. |
 | `log` | Show a workspace's checkpoints. |
 | `undo` | Go back by `--steps`, or `--to` any checkpoint. Unsaved work is saved first. |
+| `save` | Save the working tree you are in, even the main one, as a safety net. |
+| `watch` | Keep saving all workspaces and the main working tree until stopped. |
 | `diff` | Show everything changed since the base. |
 | `overlaps` | Find workspaces that edit the same files, and which would really conflict. |
 | `sync` | Bring newly landed work into a workspace. |
-| `land` | Squash the workspace into one commit. `--verified` requires a passing test run on exactly these files. |
+| `conflicts` | Show the base, both sides and a marked-up merge of every conflicting file. |
+| `resolve` | Sync, keeping your version of the files you merged by hand. |
+| `land` | Squash the workspace into one commit. `--verify` tests the merged result first; `--verified` accepts an earlier passing `checkpoint --verify` on the same files. |
+| `why <file>:<line>` | Show the commit, agent, model, prompt and test run behind a line. |
 | `drop` | Remove a workspace. Its checkpoints stay available. |
+
+## Landing without breaking the branch
+
+Two changes can each pass their tests, merge without a conflict and still not work
+together. `fit land --verify "<command>"` runs the command on the merged result, in
+a clean checkout, and moves the branch only if it passes.
+
+When several agents land at once, fit tests their changes together in one run. If
+that fails, it splits the group to find the change to blame, refuses that one and
+lands the rest. There is no server to run: the waiting commands do the work.
+
+- The checkout has only committed files and copies of the paths given to
+  `spawn --warm`, taken from the main working tree. If a change adds a dependency,
+  let the command install it: `--verify "npm ci && npm test"`.
+- When changes were tested together, the commits in between were not tested one by
+  one. Every state the branch itself pointed at was.
+- This covers landings that use `--verify`. Plain `fit land` and `git commit` still
+  move the branch untested.
+- You can go on working in the workspace during the tests. Later edits are kept but
+  not landed. If you sync or undo meanwhile, run `fit sync` afterwards.
+- A command that runs for over 30 minutes is stopped and counts as failed. Change
+  that with `--verify-timeout`.
+
+## Never losing work
+
+`fit watch` looks every two seconds and saves what changed, including in the main
+working tree, so work survives a stray `git reset --hard`:
+
+```sh
+fit undo --main            # bring back the main working tree
+fit log --main             # or pick a state for: fit undo --main --to <checkpoint>
+fit log --all              # the same for the workspace you are in
+```
+
+To leave no gap at all, save right before an agent runs anything. For Claude Code,
+in `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "fit save" }] }
+    ]
+  }
+}
+```
 
 ## For agents
 
-- `--json` prints exactly one JSON object on stdout, with `"ok": true` or
+- `--json` prints exactly one JSON object on stdout (`watch`: one per save), with `"ok": true` or
   `"ok": false` and an `error.code` to branch on.
 - fit never asks questions or opens an editor.
 - Repeating `checkpoint`, `sync` or `land` when nothing changed is a no-op.
@@ -79,8 +142,10 @@ Something to paste into your `AGENTS.md` or `CLAUDE.md`:
 You are in a fit workspace. Use `fit --json` for version control:
 - After each working step: `fit --json checkpoint -m "<what>" --verify "<test command>"`
 - To back out of a mistake: `fit --json undo`
-- Before finishing: `fit --json sync`, then checkpoint with --verify again
-- To deliver: `fit --json land --verified -m "<commit message>"`
+- To deliver: `fit --json land -m "<commit message>" --verify "<test command>"`
+- On exit code 3: run `fit --json conflicts`, write the merged version of each file
+  into the workspace, then `fit --json resolve --at <target_commit> <files>`
+- To learn why a line is there: `fit --json why <file>:<line>`
 ```
 
 ## How it works
@@ -95,18 +160,24 @@ do the same way. Set `FIT_GIT_ONLY=1` to always use git.
 
 ## Good to know
 
-- Checkpoints include every file that is not git-ignored. Ignore your secrets.
+- Checkpoints and saves include every file that is not git-ignored, in the main
+  working tree too if you use `save` or `watch` there. Ignore your secrets.
+- Saves and checkpoints are never deleted, so `.git` grows with them.
+- `checkpoint --verify` runs in the workspace itself. It notices files that differ
+  afterwards, but not ones that were changed and changed back during the run.
+  `land --verify` does not have this problem.
+- `why` repeats what agents said about themselves with `--agent`, `--model` and
+  `--prompt`. It knows nothing about work landed before 0.3.0.
 - Prompts and checkpoints stay local: a normal `git push` does not send
   `refs/fit/`, but `git push --mirror` does.
 - Git-ignored files are not checkpointed, and `drop` deletes them.
-- `land` does not run `pre-commit` or `commit-msg` hooks. Use `--verified`.
+- `land` does not run `pre-commit` or `commit-msg` hooks. Use `--verify`.
 - `--warm` shares disk blocks on filesystems that can (APFS, Btrfs, XFS) and
   makes a full copy elsewhere.
-- Changes inside submodules are not captured.
-- There is no built-in conflict resolution yet. On a conflict: checkpoint, make
-  the listed files identical to the target branch's version
-  (`git restore --source <branch> -- <files>`), run `fit sync`, then redo your
-  edits to those files on top.
+- Changes inside submodules are not captured, and `land --verify` does not fetch
+  submodules for the tests.
+- If a file is in conflict with a directory of the same name, `resolve` cannot
+  settle it. Move yours, then run `fit sync`.
 
 ## Related work
 

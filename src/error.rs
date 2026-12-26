@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// An error with a stable `code` that agents can branch on.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Error {
     pub code: &'static str,
     pub message: String,
@@ -27,7 +27,7 @@ impl Error {
     pub fn exit_code(&self) -> u8 {
         match self.code {
             "conflict" => 3,
-            "verify_failed" => 4,
+            "verify_failed" | "changed_during_verify" => 4,
             _ => 1,
         }
     }

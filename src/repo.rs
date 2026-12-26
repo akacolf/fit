@@ -5,7 +5,7 @@
 //! for a workspace's base commit; the state file only holds fixed facts.
 
 use crate::error::{Error, Result};
-use crate::git::{CHECKPOINT_PREFIX, Expect, Git, Merge};
+use crate::git::{By, CHECKPOINT_PREFIX, Expect, Git, Merge};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -18,6 +18,19 @@ pub struct Workspace {
     /// Branch this workspace lands on.
     pub target: String,
     pub agent: Option<String>,
+    /// Git-ignored paths copied in from the main working tree.
+    #[serde(default)]
+    pub warm: Vec<PathBuf>,
+}
+
+/// What the main working tree is called where a workspace name is needed. Real
+/// names cannot start with an underscore.
+pub const MAIN: &str = "_main";
+
+impl Workspace {
+    pub fn is_main(&self) -> bool {
+        self.name == MAIN
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -26,6 +39,8 @@ pub enum Kind {
     Spawn,
     Manual,
     Auto,
+    /// Saved in the background; `undo` passes over these.
+    Watch,
     Undo,
     Sync,
     Land,
@@ -90,10 +105,10 @@ pub struct Repo {
     /// The main working tree.
     pub root: PathBuf,
     /// `<git common dir>/fit`
-    state: PathBuf,
+    pub state: PathBuf,
     pub git: Git,
     /// Top level of the working tree the command was run from.
-    cwd_top: PathBuf,
+    pub cwd_top: PathBuf,
 }
 
 /// Held for as long as the value lives; the OS releases it if fit dies.
@@ -141,7 +156,7 @@ impl Repo {
                 .ok_or_else(|| Error::new("git_failed", "could not find the main working tree"))?,
         };
         let state = common.join("fit");
-        for dir in ["workspaces", "index", "locks"] {
+        for dir in ["workspaces", "index", "locks", "guards", "queue"] {
             fs::create_dir_all(state.join(dir))?;
         }
         Ok(Self {
@@ -165,7 +180,23 @@ impl Repo {
         Ok(Lock(file))
     }
 
+    /// `None` if someone else holds it.
+    pub fn try_lock(&self, name: &str) -> Result<Option<Lock>> {
+        let file = File::create(self.state.join("locks").join(name))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Lock(file))),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
     // --- workspaces
+
+    /// Where workspaces go by default: `<repo>.fit`, next to the repository.
+    pub fn workspace_home(&self) -> PathBuf {
+        let dir = self.root.file_name().unwrap_or_default().to_string_lossy();
+        self.root.with_file_name(format!("{dir}.fit"))
+    }
 
     fn state_file(&self, name: &str) -> PathBuf {
         self.state.join("workspaces").join(format!("{name}.json"))
@@ -209,6 +240,31 @@ impl Repo {
             .find(|w| fs::canonicalize(&w.path).is_ok_and(|p| p == self.cwd_top)))
     }
 
+    /// The main working tree, treated as a workspace that can only be saved and
+    /// restored. `None` if there is nothing to save yet.
+    pub fn main_tree(&self) -> Result<Option<Workspace>> {
+        if !self.root.join(".git").exists() {
+            return Ok(None); // bare
+        }
+        let ws = Workspace {
+            name: MAIN.into(),
+            path: self.root.clone(),
+            target: String::new(),
+            agent: None,
+            warm: Vec::new(),
+        };
+        let _lock = self.lock(MAIN)?;
+        if self.git.commit_id(&Self::ws_ref(MAIN)).is_err() {
+            let Ok(base) = self.git.commit_id("HEAD") else {
+                return Ok(None); // no commits yet
+            };
+            self.init_index(&ws, &base)?;
+            let meta = Meta::new(&ws, Kind::Spawn, &base);
+            self.write(&ws, &self.git.tree_of(&base)?, &[&base], None, meta)?;
+        }
+        Ok(Some(ws))
+    }
+
     /// The named workspace, or the one we are standing in.
     pub fn select(&self, name: Option<&str>) -> Result<Workspace> {
         match name {
@@ -243,12 +299,67 @@ impl Repo {
     }
 
     /// Git running in the workspace with fit's private index.
-    pub fn ws_git(&self, ws: &Workspace) -> Git {
-        Git::at(&ws.path).with_index(self.index_file(&ws.name))
+    /// Keep the result only briefly: it locks the index.
+    fn ws_git(&self, ws: &Workspace) -> Result<Git> {
+        let guard = File::create(self.state.join("guards").join(&ws.name))?;
+        Git::at(&ws.path).with_index(self.index_file(&ws.name), guard)
     }
 
     pub fn branch_tip(&self, branch: &str) -> Result<String> {
         self.git.commit_id(&format!("refs/heads/{branch}"))
+    }
+
+    /// Move a branch from `old` to its descendant `new`, along with the files of
+    /// the working tree that has it checked out. The caller holds the repo lock.
+    pub fn advance_branch(&self, branch: &str, old: &str, new: &str) -> Result<()> {
+        match self.checkout_of(branch)? {
+            // Fast-forwarding also updates the files there, and git refuses if
+            // that would overwrite local edits.
+            Some(dir) => Git::at(dir)
+                .run(&["merge", "--ff-only", "--no-autostash", "--quiet", new])
+                .map(drop)
+                .map_err(|e| {
+                    Error::new("target_busy", format!("nothing was landed: {}", e.message))
+                }),
+            None => {
+                let name = format!("refs/heads/{branch}");
+                self.git
+                    .run(&["update-ref", "-m", "fit land", &name, new, old])
+                    .map(drop)
+            }
+        }
+    }
+
+    // --- landings
+
+    pub fn landed_ref(commit: &str) -> String {
+        format!("refs/fit/landed/{commit}")
+    }
+
+    /// Remember which checkpoint a landed commit was made from, for `why`.
+    pub fn record_landing(
+        &self,
+        ws: &Workspace,
+        from: &str,
+        commit: &str,
+        tree: &str,
+        message: &str,
+        verify: Option<Verify>,
+    ) -> Result<()> {
+        let mut meta = Meta::new(ws, Kind::Land, commit);
+        meta.message = Some(message.trim_end().to_string());
+        meta.verify = verify;
+        let id = self
+            .git
+            .commit_tree(tree, &[from], &describe(&meta)?, By::Fit)?;
+        self.git
+            .update_ref(&Self::landed_ref(commit), &id, Expect::Anything)
+    }
+
+    pub fn forget_landing(&self, commit: &str) {
+        let _ = self
+            .git
+            .run(&["update-ref", "-d", &Self::landed_ref(commit)]);
     }
 
     /// The working tree that has `branch` checked out, if any.
@@ -322,7 +433,7 @@ impl Repo {
                 format!("{} no longer exists", ws.path.display()),
             ));
         }
-        let git = self.ws_git(ws);
+        let git = self.ws_git(ws)?;
         git.run(&["add", "-A"])?;
         git.write_tree()
     }
@@ -335,7 +446,7 @@ impl Repo {
         if index.is_some_and(|from| copy_index(&from, &self.index_file(&ws.name)).is_ok()) {
             return Ok(());
         }
-        self.ws_git(ws).run(&["read-tree", base]).map(drop)
+        self.ws_git(ws)?.run(&["read-tree", base]).map(drop)
     }
 
     pub fn head(&self, ws: &Workspace) -> Result<Checkpoint> {
@@ -358,7 +469,7 @@ impl Repo {
         Ok(all)
     }
 
-    fn read_checkpoints(&self, rev: &str, limit: usize) -> Result<Vec<Checkpoint>> {
+    pub fn read_checkpoints(&self, rev: &str, limit: usize) -> Result<Vec<Checkpoint>> {
         // Stop at the first ordinary commit.
         Ok(self
             .git
@@ -402,13 +513,9 @@ impl Repo {
         expected: Option<&str>,
         meta: Meta,
     ) -> Result<Checkpoint> {
-        let message = format!(
-            "{CHECKPOINT_PREFIX}{:?} checkpoint of {}\n\n{}\n",
-            meta.kind,
-            ws.name,
-            serde_json::to_string(&meta)?
-        );
-        let id = self.git.commit_tree(tree, parents, &message, true)?;
+        let id = self
+            .git
+            .commit_tree(tree, parents, &describe(&meta)?, By::Fit)?;
         let expect = expected.map_or(Expect::Missing, Expect::Id);
         self.git.update_ref(&Self::ws_ref(&ws.name), &id, expect)?;
         Ok(Checkpoint {
@@ -421,19 +528,33 @@ impl Repo {
     /// Save the workspace's current state if it differs from the newest
     /// checkpoint. Returns the newest checkpoint and whether it is new.
     pub fn autosave(&self, ws: &Workspace) -> Result<(Checkpoint, bool)> {
+        self.save_as(ws, Kind::Auto)
+    }
+
+    /// `autosave`, as a `Kind::Auto` or `Kind::Watch` checkpoint.
+    pub fn save_as(&self, ws: &Workspace, kind: Kind) -> Result<(Checkpoint, bool)> {
         let head = self.head(ws)?;
         let tree = self.snapshot(ws)?;
-        if tree == head.tree {
+        // `undo` passes over background saves, so a state it should be able to
+        // return to needs a checkpoint of its own.
+        let hidden = head.meta.kind == Kind::Watch && kind != Kind::Watch;
+        if tree == head.tree && !hidden {
             return Ok((head, false));
         }
-        let meta = Meta::new(ws, Kind::Auto, &head.meta.base);
-        Ok((self.append(ws, &head, &tree, meta)?, true))
+        let base = if ws.is_main() {
+            self.git.commit_id("HEAD")?
+        } else {
+            head.meta.base.clone()
+        };
+        let changed = tree != head.tree;
+        let new = self.append(ws, &head, &tree, Meta::new(ws, kind, &base))?;
+        Ok((new, changed))
     }
 
     /// Change the workspace's files from one snapshot to another. Git refuses,
     /// changing nothing, if a file was modified since `from` was taken.
     pub fn switch_files(&self, ws: &Workspace, from: &str, to: &str) -> Result<()> {
-        self.ws_git(ws)
+        self.ws_git(ws)?
             .run(&["read-tree", "-m", "-u", from, to])
             .map(drop)
             .map_err(|e| Error::new("workspace_busy", e.message))
@@ -451,10 +572,35 @@ impl Repo {
         Ok(())
     }
 
+    /// A copy of `tree` with changes in the format of `update-index --index-info`.
+    pub fn edit_tree(&self, ws: &Workspace, tree: &str, changes: &[u8]) -> Result<String> {
+        let name = format!("_edit-{}", ws.name);
+        let guard = File::create(self.state.join("guards").join(&name))?;
+        let index = self.state.join(&name);
+        let git = Git::at(&self.root).with_index(index.clone(), guard)?;
+        let edited = git
+            .run(&["read-tree", tree])
+            .and_then(|_| git.run_with(&["update-index", "-z", "--index-info"], changes))
+            .and_then(|_| git.write_tree());
+        let _ = fs::remove_file(index);
+        edited
+    }
+
     /// A throwaway commit holding `tree` as one change on top of `base`.
     pub fn as_change(&self, tree: &str, base: &str) -> Result<String> {
         self.git
-            .commit_tree(tree, &[base], "fit: temporary\n", true)
+            .commit_tree(tree, &[base], "fit: temporary\n", By::Fit)
+    }
+
+    /// Three-way merge of trees, whatever their history.
+    pub fn merge_trees(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
+        let root = self
+            .git
+            .commit_tree(base, &[], "fit: temporary\n", By::Fit)?;
+        self.git.merge(
+            &self.as_change(ours, &root)?,
+            &self.as_change(theirs, &root)?,
+        )
     }
 
     /// Merge the change from `base` to `tree` into `tip`.
@@ -467,6 +613,16 @@ impl Repo {
         }
         self.git.merge(tip, &self.as_change(tree, base)?)
     }
+}
+
+/// The commit message that stores a checkpoint's facts.
+fn describe(meta: &Meta) -> Result<String> {
+    Ok(format!(
+        "{CHECKPOINT_PREFIX}{:?} checkpoint of {}\n\n{}\n",
+        meta.kind,
+        meta.workspace,
+        serde_json::to_string(meta)?
+    ))
 }
 
 fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {

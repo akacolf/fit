@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Compare ways for many agents to share one repository. See README.md.
+
+    bench/bench.py land    # throughput and test runs
+    bench/bench.py break   # does the target branch ever break?
+    bench/bench.py lose    # what survives a wiped working tree?
+    bench/bench.py kill    # what survives kill -9 during a landing?
+
+Needs only Python 3, git and fit; Jujutsu is included if there is a `jj`.
+No AI is involved: the agents are scripts, so anyone can repeat this.
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# The project's test suite: takes a while, and fails if a bad file is present or
+# if both halves of a pair are, which stands for two changes that merge cleanly
+# but do not work together.
+CHECK = """#!/bin/sh
+echo run >> "$1"
+sleep "$2"
+for f in bad-*; do test ! -e "$f" || exit 1; done
+for f in left-*; do
+  test ! -e "$f" || test ! -e "right-${f#left-}" || exit 1
+done
+"""
+
+
+def run(cwd, *args, ok=True, env=None):
+    p = subprocess.run(
+        [str(a) for a in args], cwd=cwd, text=True, errors="replace", env=env,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    if ok and p.returncode:
+        raise RuntimeError(f"{args} failed in {cwd}:\n{p.stdout}")
+    return p
+
+
+def git(cwd, *args, ok=True):
+    return run(cwd, "git", *args, ok=ok).stdout.strip()
+
+
+class Setup:
+    """A repository of `files` files, with a workspace for each agent."""
+
+    def __init__(self, opts, files=200):
+        self.opts = opts
+        self.home = Path(tempfile.mkdtemp(prefix="fit-bench-")).resolve()
+        self.repo = self.home / "proj"
+        self.log = self.home / "runs"
+        self.log.touch()
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        for key, value in {
+            "user.name": "Bench", "user.email": "bench@example.com",
+            "commit.gpgsign": "false", "gc.auto": "0",
+        }.items():
+            git(self.repo, "config", key, value)
+        for i in range(files):
+            d = self.repo / f"d{i % 20}"
+            d.mkdir(exist_ok=True)
+            (d / f"{i}.txt").write_text(f"{i}\n" * 20)
+        (self.repo / "check.sh").write_text(CHECK)
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "init")
+        # Nobody has main checked out, so no tool has to update files there.
+        git(self.repo, "checkout", "-q", "--detach")
+        self.lock = threading.Lock()
+
+    def check(self, seconds):
+        return f"sh check.sh '{self.log}' {seconds}"
+
+    def runs(self):
+        return len(self.log.read_text().splitlines())
+
+    def tips(self):
+        """Every commit main has pointed at since the start."""
+        log = git(self.repo, "reflog", "show", "--format=%H", "main").split()
+        return list(dict.fromkeys(log))[:-1]
+
+    def broken(self, commit):
+        files = set(git(self.repo, "ls-tree", "--name-only", commit).split())
+        return any(f.startswith("bad-") for f in files) or any(
+            f.startswith("left-") and f"right-{f[5:]}" in files for f in files
+        )
+
+    def close(self):
+        shutil.rmtree(self.home, ignore_errors=True)
+
+
+# --- strategies. prepare() is not timed; land() is, and says if it landed.
+
+
+class GitRetry:
+    name = "git: rebase, test, retry if main moved"
+
+    def __init__(self, s):
+        self.s = s
+
+    def prepare(self, i, file):
+        ws = self.s.home / f"w{i}"
+        with self.s.lock:
+            git(self.s.repo, "worktree", "add", "-q", "--detach", ws, "main")
+        (ws / file).write_text("x\n")
+        git(ws, "add", "-A")
+        git(ws, "commit", "-qm", file)
+        return ws
+
+    def attempt(self, ws, check):
+        base = git(ws, "rev-parse", "main")
+        git(ws, "rebase", "-q", base)
+        if run(ws, "sh", "-c", check, ok=False).returncode:
+            return False
+        head = git(ws, "rev-parse", "HEAD")
+        moved = run(ws, "git", "update-ref", "refs/heads/main", head, base, ok=False)
+        return True if moved.returncode == 0 else None
+
+    def land(self, ws, check):
+        while (done := self.attempt(ws, check)) is None:
+            pass
+        return done
+
+
+class GitLock(GitRetry):
+    name = "git: one at a time under a lock"
+
+    def __init__(self, s):
+        super().__init__(s)
+        self.turn = threading.Lock()
+
+    def land(self, ws, check):
+        with self.turn:
+            return self.attempt(ws, check)
+
+
+class GitTestFirst(GitRetry):
+    name = "git: test the branch, then merge"
+
+    def __init__(self, s):
+        super().__init__(s)
+        self.turn = threading.Lock()
+
+    def land(self, ws, check):
+        if run(ws, "sh", "-c", check, ok=False).returncode:
+            return False
+        with self.turn:
+            return self.attempt(ws, "true")
+
+
+class JjLock:
+    name = "jj: one at a time under a lock"
+
+    def __init__(self, s):
+        self.s = s
+        self.turn = threading.Lock()
+        config = s.home / "jj.toml"
+        config.write_text('[user]\nname = "Bench"\nemail = "bench@example.com"\n')
+        self.env = {**os.environ, "JJ_CONFIG": str(config)}
+        self.jj(s.repo, "git", "init", "--colocate")
+
+    def jj(self, cwd, *args):
+        return run(cwd, self.s.opts.jj, *args, env=self.env)
+
+    def prepare(self, i, file):
+        ws = self.s.home / f"w{i}"
+        with self.s.lock:
+            self.jj(self.s.repo, "workspace", "add", "-r", "main", ws)
+        (ws / file).write_text("x\n")
+        self.jj(ws, "describe", "-m", file)
+        return ws
+
+    def land(self, ws, check):
+        with self.turn:
+            self.jj(ws, "rebase", "-s", "@", "-d", "main")
+            if run(ws, "sh", "-c", check, ok=False).returncode:
+                return False
+            self.jj(ws, "bookmark", "set", "main", "-r", "@")
+            return True
+
+
+class FitPlain:
+    name = "fit land (not tested)"
+    extra = ()
+
+    def __init__(self, s):
+        self.s = s
+
+    def prepare(self, i, file):
+        run(self.s.repo, self.s.opts.fit, "spawn", f"w{i}", "--onto", "main")
+        ws = self.s.home / "proj.fit" / f"w{i}"
+        (ws / file).write_text("x\n")
+        return ws
+
+    def land(self, ws, check):
+        p = run(ws, self.s.opts.fit, "land", "-m", "x", *self.args(check), ok=False)
+        if p.returncode not in (0, 4):
+            raise RuntimeError(p.stdout)
+        return p.returncode == 0
+
+    def args(self, _check):
+        return ()
+
+
+class FitVerify(FitPlain):
+    name = "fit land --verify"
+
+    def args(self, check):
+        return ("--verify", check)
+
+
+def race(opts, strategy, files, seconds):
+    """All agents finish at the same moment and want to land."""
+    s = Setup(opts)
+    try:
+        way = strategy(s)
+        with ThreadPoolExecutor(4) as pool:
+            spaces = list(pool.map(way.prepare, range(len(files)), files))
+        barrier = threading.Barrier(len(files) + 1)
+
+        def agent(ws):
+            barrier.wait()
+            return way.land(ws, s.check(seconds))
+
+        with ThreadPoolExecutor(len(files)) as pool:
+            lands = [pool.submit(agent, ws) for ws in spaces]
+            barrier.wait()
+            start = time.monotonic()
+            landed = sum(bool(f.result()) for f in lands)
+            took = time.monotonic() - start
+        tips = s.tips()
+        return {
+            "strategy": way.name, "agents": len(files), "landed": landed,
+            "seconds": round(took, 1), "test_runs": s.runs(),
+            "main_states": len(tips), "broken_states": sum(map(s.broken, tips)),
+        }
+    finally:
+        s.close()
+
+
+def bench_land(opts):
+    ways = [GitRetry, GitLock] + ([JjLock] if opts.jj else []) + [FitVerify]
+    ways = [w for w in ways if not opts.only or opts.only in w.name]
+    rows = []
+    for n in opts.agents:
+        files = [f"good-{i}" for i in range(n)]
+        for i in range(opts.bad if n > opts.bad else 0):
+            files[(i * 7 + 3) % n] = f"bad-{i}"
+        for way in ways:
+            rows.append(race(opts, way, files, opts.test_seconds))
+            show(rows[-1:], len(rows) == 1)
+    return rows
+
+
+def bench_break(opts):
+    files = [f"{side}-{i}" for i in range(4) for side in ("left", "right")]
+    ways = [GitTestFirst, GitLock] + ([JjLock] if opts.jj else [])
+    rows = []
+    for way in ways + [FitPlain, FitVerify]:
+        rows.append(race(opts, way, files, 0.1))
+        show(rows[-1:], len(rows) == 1)
+    return rows
+
+
+# --- losing work
+
+
+def wiped(opts, way, seed):
+    """Seconds of work gone after someone runs `git reset --hard` and `clean`."""
+    s = Setup(opts)
+    watcher = None
+    try:
+        rng = random.Random(seed)
+        repo, fit = s.repo, opts.fit
+        if way == "jj":
+            jj = JjLock(s)
+        if way == "fit watch":
+            watcher = subprocess.Popen(
+                [fit, "watch"], cwd=repo, stdout=subprocess.DEVNULL)
+            time.sleep(1)
+        # Work goes on for a while after the last commit or command.
+        end = time.monotonic() + rng.uniform(4, 9)
+        first = time.monotonic()
+        written = []
+        while time.monotonic() < end:
+            written.append(time.monotonic())
+            (repo / "work.txt").write_text(f"work item {len(written) - 1};\n")
+            time.sleep(0.1)
+        if way == "fit save before each command":
+            run(repo, fit, "save")
+        git(repo, "reset", "-q", "--hard")
+        git(repo, "clean", "-fdq")
+        wiped_at = time.monotonic()
+        if way == "jj":
+            jj.jj(repo, "status")
+        if watcher:
+            watcher.kill()
+            watcher.wait()
+        # Be generous: count whatever is in the object store, reachable or not.
+        objects = git(repo, "cat-file", "--batch-all-objects", "--batch", "--buffer")
+        found = [int(n) for n in re.findall(r"^work item (\d+);$", objects, re.M)]
+        kept = written[max(found) + 1] if found and max(found) + 1 < len(written) else None
+        lost = 0 if found and kept is None else wiped_at - (kept or first)
+        return {"lost": lost, "worked": wiped_at - first}
+    finally:
+        if watcher and watcher.poll() is None:
+            watcher.kill()
+        s.close()
+
+
+def bench_lose(opts):
+    ways = ["git"] + (["jj"] if opts.jj else [])
+    ways += ["fit watch", "fit save before each command"]
+    rows = []
+    for way in ways:
+        # Few at a time, or they would mostly measure each other.
+        with ThreadPoolExecutor(3) as pool:
+            all_ = list(pool.map(lambda i: wiped(opts, way, i), range(opts.trials)))
+        lost = [r["lost"] for r in all_]
+        rows.append({
+            "strategy": way, "trials": len(all_),
+            "median_seconds_worked": round(statistics.median(r["worked"] for r in all_), 1),
+            "median_seconds_lost": round(statistics.median(lost), 1),
+            "most_seconds_lost": round(max(lost), 1),
+        })
+        show(rows[-1:], len(rows) == 1)
+    return rows
+
+
+def killed(opts, seed):
+    """Kill three verified landings at once at a random moment, then retry."""
+    s = Setup(opts)
+    try:
+        way = FitVerify(s)
+        spaces = [way.prepare(i, f"good-{i}") for i in range(3)]
+        lands = [
+            subprocess.Popen(
+                [opts.fit, "land", "-m", "x", "--verify", s.check(0.3)], cwd=ws,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            for ws in spaces
+        ]
+        time.sleep(random.Random(seed).uniform(0.5, 6))
+        for p in lands:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass  # it had finished; macOS says EPERM until it is waited for
+            p.wait()
+        survived = git(s.repo, "rev-list", "--count", "main") != "1"
+        problems = []
+        for i, ws in enumerate(spaces):
+            if not (ws / f"good-{i}").exists():
+                problems.append(f"work of agent {i} is gone")
+            p = run(ws, opts.fit, "--json", "land", "-m", "again",
+                    "--verify", s.check(0), ok=False)
+            if p.returncode:
+                problems.append(f"agent {i} cannot land: {p.stdout.strip()}")
+        files = git(s.repo, "ls-tree", "--name-only", "main").split()
+        problems += [f"good-{i} is not on main" for i in range(3) if f"good-{i}" not in files]
+        if (fsck := run(s.repo, "git", "fsck", "--strict", ok=False)).returncode:
+            problems.append(f"fsck: {fsck.stdout}")
+        return problems, survived
+    finally:
+        s.close()
+
+
+def bench_kill(opts):
+    with ThreadPoolExecutor(2) as pool:
+        all_ = list(pool.map(lambda i: killed(opts, i), range(opts.trials)))
+    for i, (problems, _) in enumerate(all_):
+        for p in problems:
+            print(f"trial {i}: {p}")
+    rows = [{
+        "strategy": FitVerify.name, "trials": len(all_),
+        "killed_after_something_landed": sum(s for _, s in all_),
+        "trials_with_problems": sum(bool(p) for p, _ in all_),
+    }]
+    show(rows, True)
+    return rows
+
+
+def show(rows, header):
+    if header:
+        print("| " + " | ".join(k.replace("_", " ") for k in rows[0]) + " |")
+        print("|" + " --- |" * len(rows[0]))
+    for r in rows:
+        print("| " + " | ".join(str(v) for v in r.values()) + " |", flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    p.add_argument("what", choices=["land", "break", "lose", "kill"])
+    p.add_argument("--fit", default=str(ROOT / "target/release/fit"))
+    p.add_argument("--jj", default=shutil.which("jj"))
+    p.add_argument("--agents", type=int, nargs="+", default=[1, 5, 20])
+    p.add_argument("--bad", type=int, default=0, help="changes that fail the tests (land)")
+    p.add_argument("--only", help="strategies whose name contains this (land)")
+    p.add_argument("--test-seconds", type=float, default=1)
+    p.add_argument("--trials", type=int, default=12)
+    p.add_argument("--json", help="also write the results to this file")
+    opts = p.parse_args()
+    opts.fit = str(Path(opts.fit).resolve())
+    if opts.jj:
+        opts.jj = str(Path(opts.jj).resolve())
+    rows = globals()[f"bench_{opts.what}"](opts)
+    if opts.json:
+        Path(opts.json).write_text(json.dumps(rows, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -7,6 +7,8 @@
 
 use crate::error::{Error, Result};
 use git2::{DiffOptions, ObjectType, Oid, Repository, Signature};
+use std::collections::BTreeSet;
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -44,6 +46,8 @@ fn real_apple_git() -> Option<PathBuf> {
 pub struct Git {
     dir: PathBuf,
     index: Option<PathBuf>,
+    /// Lock on the private index. Git processes inherit it, see `with_index`.
+    guard: Option<File>,
     /// Opened on first use; `None` if this repository needs the git command.
     lib: OnceLock<Option<Mutex<Repository>>>,
 }
@@ -55,6 +59,45 @@ pub enum Expect<'a> {
     Missing,
     Id(&'a str),
 }
+
+/// Who a new commit is by.
+#[derive(Clone, Copy)]
+pub enum By<'a> {
+    /// fit itself, for its own bookkeeping.
+    Fit,
+    /// Whoever git says is running this command.
+    User,
+    /// `Name <email>` of the author and of the committer.
+    Someone(&'a str, &'a str),
+}
+
+/// One version of a conflicting file. Stage 1 is the common base, 2 is ours and
+/// 3 is theirs.
+pub struct Stage {
+    pub stage: u8,
+    pub mode: String,
+    pub blob: String,
+    pub path: String,
+}
+
+/// Where a line came from.
+pub struct Blame {
+    pub commit: String,
+    pub path: String,
+    pub line: usize,
+    pub text: String,
+}
+
+/// Variables that are set when fit runs inside a git hook, and would redirect
+/// any git started from here.
+pub const REDIRECTING_VARS: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+    "GIT_OBJECT_DIRECTORY",
+];
 
 /// A commit as stored, without interpreting it.
 pub struct RawCommit {
@@ -73,14 +116,28 @@ impl Git {
         Self {
             dir: dir.as_ref().to_path_buf(),
             index: None,
+            guard: None,
             lib: OnceLock::new(),
         }
     }
 
     /// Use a private index, so the agent's own staging area is never touched.
-    pub fn with_index(mut self, index: PathBuf) -> Self {
+    ///
+    /// If fit is killed, a git it started can live on and still be writing the
+    /// index. Each git therefore holds `guard` open as its standard input, and
+    /// the lock lasts until the last of them is gone. So once we have the lock,
+    /// a leftover `.lock` file belongs to nobody and would only block us.
+    pub fn with_index(mut self, index: PathBuf, guard: File) -> Result<Self> {
+        guard.lock()?;
+        let mut stale = index.clone().into_os_string();
+        stale.push(".lock");
+        match std::fs::remove_file(stale) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
         self.index = Some(index);
-        self
+        self.guard = Some(guard);
+        Ok(self)
     }
 
     /// Run `f` in-process. `None` means: ask the git command instead.
@@ -97,15 +154,7 @@ impl Git {
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(program());
         cmd.arg("-C").arg(&self.dir).args(args);
-        // These are set when fit runs inside a git hook and would redirect us.
-        for var in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-            "GIT_COMMON_DIR",
-            "GIT_PREFIX",
-            "GIT_OBJECT_DIRECTORY",
-        ] {
+        for var in REDIRECTING_VARS {
             cmd.env_remove(var);
         }
         cmd.env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0");
@@ -117,8 +166,12 @@ impl Git {
 
     /// Run git and return the output whatever the exit status.
     pub fn output(&self, args: &[&str]) -> Result<Output> {
+        let stdin = match &self.guard {
+            Some(guard) => Stdio::from(guard.try_clone()?),
+            None => Stdio::null(),
+        };
         self.command(args)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .output()
             .map_err(|e| Error::new("git_missing", format!("could not run git: {e}")))
     }
@@ -128,6 +181,11 @@ impl Git {
         let out = self.output(args)?;
         check(args, &out)?;
         Ok(text(&out.stdout))
+    }
+
+    /// Like `run`, with `input` on standard input.
+    pub fn run_with(&self, args: &[&str], input: &[u8]) -> Result<String> {
+        feed(self.command(args), args, input)
     }
 
     pub fn succeeds(&self, args: &[&str]) -> Result<bool> {
@@ -273,15 +331,15 @@ impl Git {
         self.run(&["write-tree"])
     }
 
-    /// Create a commit object. With `as_fit`, it is authored by fit itself.
+    /// Create a commit object.
     pub fn commit_tree(
         &self,
         tree: &str,
         parents: &[&str],
         message: &str,
-        as_fit: bool,
+        by: By,
     ) -> Result<String> {
-        if as_fit {
+        if let By::Fit = by {
             let id = self.fast(|r| {
                 let fit = Signature::now("fit", "fit@localhost")?;
                 let tree = r.find_tree(Oid::from_str(tree)?)?;
@@ -297,7 +355,7 @@ impl Git {
             }
         }
         let mut args = vec!["commit-tree"];
-        if !as_fit
+        if !matches!(by, By::Fit)
             && self
                 .output(&["config", "--type=bool", "--get", "commit.gpgsign"])?
                 .stdout
@@ -311,27 +369,83 @@ impl Git {
         args.extend(["-F", "-", tree]);
 
         let mut cmd = self.command(&args);
-        if as_fit {
-            for role in ["AUTHOR", "COMMITTER"] {
-                cmd.env(format!("GIT_{role}_NAME"), "fit")
-                    .env(format!("GIT_{role}_EMAIL"), "fit@localhost");
+        let people = match by {
+            By::User => None,
+            By::Fit => Some(("fit <fit@localhost>", "fit <fit@localhost>")),
+            By::Someone(author, committer) => Some((author, committer)),
+        };
+        if let Some((author, committer)) = people {
+            for (role, person) in [("AUTHOR", author), ("COMMITTER", committer)] {
+                let (name, email) = person
+                    .trim_end_matches('>')
+                    .rsplit_once(" <")
+                    .unwrap_or((person, ""));
+                cmd.env(format!("GIT_{role}_NAME"), name)
+                    .env(format!("GIT_{role}_EMAIL"), email);
             }
         }
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        // Dropping stdin at the end of the statement closes the pipe. A write
-        // error means git exited early, which the status check reports better.
-        let _ = child
-            .stdin
-            .take()
-            .expect("stdin is piped")
-            .write_all(message.as_bytes());
-        let out = child.wait_with_output()?;
+        feed(cmd, &args, message.as_bytes())
+    }
+
+    /// `Name <email>` that git would use for a role: `AUTHOR` or `COMMITTER`.
+    pub fn identity(&self, role: &str) -> Result<String> {
+        let ident = self.run(&["var", &format!("GIT_{role}_IDENT")])?;
+        // It ends in a time and a time zone.
+        let end = ident.rfind('>').map_or(ident.len(), |i| i + 1);
+        Ok(ident[..end].to_string())
+    }
+
+    /// The contents of a file as stored.
+    pub fn blob(&self, id: &str) -> Result<Vec<u8>> {
+        if let Some(bytes) = self.fast(|r| Ok(r.find_blob(Oid::from_str(id)?)?.content().to_vec()))
+        {
+            return Ok(bytes);
+        }
+        let args = ["cat-file", "blob", id];
+        let out = self.output(&args)?;
         check(&args, &out)?;
-        Ok(text(&out.stdout))
+        Ok(out.stdout)
+    }
+
+    /// `mode` and object id of a path in a tree, if it is there.
+    pub fn entry(&self, tree: &str, path: &str) -> Result<Option<(String, String)>> {
+        let args = ["--literal-pathspecs", "ls-tree", "-z", tree, "--", path];
+        let out = self.output(&args)?;
+        check(&args, &out)?;
+        Ok(split_nul(&out.stdout).first().and_then(|line| {
+            let mut words = line.split('\t').next()?.split(' ');
+            let mode = words.next()?.to_string();
+            Some((mode, words.nth(1)?.to_string()))
+        }))
+    }
+
+    /// Which commit last changed a line, following only first parents. Without
+    /// `rev`, start from the file on disk.
+    pub fn blame(&self, rev: Option<&str>, path: &str, line: usize) -> Result<Blame> {
+        let range = format!("{line},{line}");
+        let mut args = vec!["blame", "--porcelain", "--first-parent", "-L", &range];
+        args.extend(rev);
+        args.extend(["--", path]);
+        let out = self.run(&args)?;
+        let bad = || Error::new("git_failed", "git blame gave no answer");
+        let mut lines = out.lines();
+        let mut head = lines.next().ok_or_else(bad)?.split(' ');
+        let commit = head.next().ok_or_else(bad)?.to_string();
+        let line = head.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
+        let mut found = Blame {
+            commit,
+            line,
+            path: path.to_string(),
+            text: String::new(),
+        };
+        for l in lines {
+            if let Some(name) = l.strip_prefix("filename ") {
+                found.path = unquote(name);
+            } else if let Some(text) = l.strip_prefix('\t') {
+                found.text = text.to_string();
+            }
+        }
+        Ok(found)
     }
 
     /// Three-way merge of two commits, without touching any working tree.
@@ -356,8 +470,43 @@ impl Git {
             .ok_or_else(|| Error::new("git_failed", "git merge-tree returned nothing"))?;
         Ok(Merge {
             tree,
-            conflicts: fields.collect(),
+            conflicts: fields
+                .map(|path| real_name(&path, ours, theirs))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
         })
+    }
+
+    /// Every stored version of the files that conflict when merging.
+    pub fn conflict_stages(&self, ours: &str, theirs: &str) -> Result<Vec<Stage>> {
+        let args = [
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            "-z",
+            ours,
+            theirs,
+        ];
+        let out = self.output(&args)?;
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            check(&args, &out)?;
+        }
+        // After the tree: "<mode> <blob> <stage>\t<path>".
+        Ok(split_nul(&out.stdout)
+            .iter()
+            .skip(1)
+            .filter_map(|record| {
+                let (info, path) = record.split_once('\t')?;
+                let mut words = info.split(' ');
+                Some(Stage {
+                    mode: words.next()?.to_string(),
+                    blob: words.next()?.to_string(),
+                    stage: words.next()?.parse().ok()?,
+                    path: real_name(path, ours, theirs),
+                })
+            })
+            .collect())
     }
 
     pub fn changed_files(&self, from: &str, to: &str) -> Result<Vec<String>> {
@@ -446,9 +595,12 @@ fn open_in_process(dir: &Path) -> Option<Repository> {
 /// Flush refs to disk before they take effect, so that a power cut cannot leave
 /// a workspace pointing at nothing. libgit2 does not do this by default.
 fn with_fsync<T>(f: impl FnOnce() -> T) -> T {
+    // The setting is global, so only one thread at a time may rely on it.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let set = |on: std::ffi::c_int| {
         // SAFETY: the option takes one int. libgit2 is initialised, because a
-        // repository is open, and fit never updates refs from several threads.
+        // repository is open, and the lock above keeps other threads out.
         unsafe {
             libgit2_sys::git_libgit2_opts(
                 libgit2_sys::GIT_OPT_ENABLE_FSYNC_GITDIR as std::ffi::c_int,
@@ -460,6 +612,62 @@ fn with_fsync<T>(f: impl FnOnce() -> T) -> T {
     let result = f();
     set(0);
     result
+}
+
+/// Run a git command with something to read.
+fn feed(mut cmd: Command, args: &[&str], input: &[u8]) -> Result<String> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Dropping stdin at the end of the statement closes the pipe. A write error
+    // means git exited early, which the status check reports better.
+    let _ = child.stdin.take().expect("stdin is piped").write_all(input);
+    let out = child.wait_with_output()?;
+    check(args, &out)?;
+    Ok(text(&out.stdout))
+}
+
+/// Where a file and a directory have the same name, git calls the file
+/// `name~<commit>`. Our commits are temporary, so that would mean nothing.
+fn real_name(path: &str, ours: &str, theirs: &str) -> String {
+    match path.rsplit_once('~') {
+        Some((name, id)) if id == ours || id == theirs => name.to_string(),
+        _ => path.to_string(),
+    }
+}
+
+/// Undo git's quoting of unusual file names, as in `"caf\\303\\251"`.
+fn unquote(name: &str) -> String {
+    let Some(inner) = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) else {
+        return name.to_string();
+    };
+    let mut out = Vec::new();
+    let mut bytes = inner.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        out.push(match bytes.next() {
+            Some(b'a') => 7,
+            Some(b'b') => 8,
+            Some(b't') => b'\t',
+            Some(b'n') => b'\n',
+            Some(b'v') => 11,
+            Some(b'f') => 12,
+            Some(b'r') => b'\r',
+            // Three octal digits.
+            Some(d @ b'0'..=b'3') => {
+                let mut digit = || bytes.next().map_or(0, |d| d.wrapping_sub(b'0') & 7);
+                ((d - b'0') << 6) | (digit() << 3) | digit()
+            }
+            Some(other) => other,
+            None => break,
+        });
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn check(args: &[&str], out: &Output) -> Result<()> {

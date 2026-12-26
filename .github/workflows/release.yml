@@ -54,7 +54,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - run: gh release create "$TAG" --verify-tag --title "fit $TAG" --notes-file "docs/releases/$TAG.md" dist/* install.sh
+      - run: gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "docs/releases/$TAG.md" dist/* install.sh
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}

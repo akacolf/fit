@@ -1,0 +1,497 @@
+//! `land --verify`: only ever move the target branch to files that passed.
+//!
+//! There is no server. Every `land --verify` files a request and then waits for
+//! one lock. Whoever gets it serves the oldest request together with all others
+//! that can share a test run, so by the time the rest get the lock, most find
+//! their answer waiting.
+//!
+//! A batch is merged into one candidate and tested once, in a checkout of its
+//! own. If that fails, the batch is split in two and each half is tried, which
+//! singles out the bad change in a few runs and lands the others.
+//!
+//! A request file stays locked while its process lives, so requests of killed
+//! processes are recognised and thrown away.
+
+use crate::commands::{check_warm, clone_path, conflict, short};
+use crate::error::{Error, Result};
+use crate::git::{By, Git};
+use crate::repo::{Repo, Verify, Workspace};
+use crate::verify::{Outcome, run_logged};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// How often to test again because someone else moved the target meanwhile.
+const ATTEMPTS: usize = 10;
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Request {
+    pub ws: Workspace,
+    /// The checkpoint to land, with its files and base.
+    pub head: String,
+    pub tree: String,
+    pub base: String,
+    pub message: String,
+    pub command: String,
+    pub timeout_secs: u64,
+    pub author: String,
+    pub committer: String,
+}
+
+impl Request {
+    fn shares_a_run_with(&self, other: &Request) -> bool {
+        self.ws.target == other.ws.target
+            && self.command == other.command
+            && self.timeout_secs == other.timeout_secs
+            && self.ws.warm == other.ws.warm
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "snake_case")]
+pub enum Answer {
+    Landed {
+        commit: String,
+        tree: String,
+        /// How many changes were tested together.
+        batch: usize,
+    },
+    Nothing,
+    Refused {
+        code: String,
+        message: String,
+        details: Value,
+    },
+}
+
+impl Answer {
+    fn refuse(e: Error) -> Self {
+        Answer::Refused {
+            code: e.code.into(),
+            message: e.message,
+            details: e.details,
+        }
+    }
+
+    /// Turn a refusal back into the error it was.
+    pub fn into_error(code: &str, message: String, details: Value) -> Error {
+        let code = ["conflict", "verify_failed", "changed_during_verify"]
+            .into_iter()
+            .find(|c| *c == code)
+            .unwrap_or("target_busy");
+        Error::new(code, message).with(details)
+    }
+}
+
+/// A filed request. Its files go away with it.
+struct Ticket {
+    path: PathBuf,
+    _alive: File,
+}
+
+impl Ticket {
+    fn file(repo: &Repo, request: &Request) -> Result<Self> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let id = format!("{now:024}-{}-{}", std::process::id(), request.ws.name);
+        let queue = repo.state.join("queue");
+        let path = queue.join(format!("{id}.json"));
+        let tmp = queue.join(format!("{id}.tmp"));
+        // Lock it before it can be seen, or it would look abandoned.
+        let alive = File::create(&tmp)?;
+        alive.lock()?;
+        fs::write(&tmp, serde_json::to_vec(request)?)?;
+        fs::rename(&tmp, &path)?;
+        Ok(Self {
+            path,
+            _alive: alive,
+        })
+    }
+
+    fn answer(&self) -> Result<Option<Answer>> {
+        match fs::read(self.path.with_extension("answer")) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(self.path.with_extension("answer"));
+    }
+}
+
+/// Queue a request and return once it has been decided.
+pub fn submit(repo: &Repo, request: &Request) -> Result<Answer> {
+    let ticket = Ticket::file(repo, request)?;
+    let _turn = repo.lock("_queue")?;
+    loop {
+        if let Some(answer) = ticket.answer()? {
+            return Ok(answer);
+        }
+        serve(repo)?;
+    }
+}
+
+struct Waiting {
+    path: PathBuf,
+    request: Request,
+}
+
+impl Waiting {
+    fn reply(&self, answer: &Answer) -> Result<()> {
+        let tmp = self.path.with_extension("answer-tmp");
+        fs::write(&tmp, serde_json::to_vec(answer)?)?;
+        fs::rename(tmp, self.path.with_extension("answer"))?;
+        Ok(())
+    }
+
+    fn answered(&self) -> bool {
+        self.path.with_extension("answer").exists()
+    }
+}
+
+/// Undecided requests of living processes, oldest first.
+fn waiting(repo: &Repo) -> Result<Vec<Waiting>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(repo.state.join("queue"))? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let Ok(file) = File::open(&path) else {
+            continue; // withdrawn just now
+        };
+        if file.try_lock().is_ok() {
+            let _ = fs::remove_file(path.with_extension("answer"));
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let request = serde_json::from_slice(&bytes)?;
+        let w = Waiting { path, request };
+        if !w.answered() {
+            found.push(w);
+        }
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
+}
+
+/// Decide the oldest request and all that can be tested along with it.
+fn serve(repo: &Repo) -> Result<()> {
+    let mut all = waiting(repo)?.into_iter();
+    let first = all
+        .next()
+        .ok_or_else(|| Error::new("io", "the landing request disappeared"))?;
+    let request = first.request.clone();
+    let mut batch = vec![first];
+    batch.extend(all.filter(|w| w.request.shares_a_run_with(&request)));
+    let tip = repo.branch_tip(&request.ws.target)?;
+    let mut round = Round {
+        repo,
+        site: TestSite::create(repo, &tip)?,
+        request,
+        known: HashMap::new(),
+    };
+    round.settle(batch)
+}
+
+/// One change on its way into the target.
+struct Candidate {
+    waiting: Waiting,
+    tree: String,
+}
+
+enum Advance {
+    /// The commits, one per candidate.
+    Done(Vec<String>),
+    /// Someone else moved the target; the test result is for the wrong files.
+    Outdated,
+    Blocked(Error),
+}
+
+struct Round<'a> {
+    repo: &'a Repo,
+    site: TestSite<'a>,
+    /// Target, command and so on, which the whole batch has in common.
+    request: Request,
+    /// Results by tree, so that splitting never repeats a run.
+    known: HashMap<String, std::result::Result<(), Error>>,
+}
+
+impl Round<'_> {
+    /// Land or refuse every request in `list`.
+    fn settle(&mut self, mut list: Vec<Waiting>) -> Result<()> {
+        let mut outdated = 0;
+        while outdated < ATTEMPTS {
+            list.retain(|w| !w.answered());
+            if list.is_empty() {
+                return Ok(());
+            }
+            let tip = self.repo.branch_tip(&self.request.ws.target)?;
+            let (mut chosen, mut later) = self.combine(&tip, list)?;
+            let Some(last) = chosen.last() else {
+                return Ok(()); // each was answered without a test
+            };
+
+            let tree = last.tree.clone();
+            let verdict = match self.test(&tip, &tree)? {
+                Ok(()) => match self.advance(&tip, &chosen)? {
+                    Advance::Done(commits) => {
+                        let batch = chosen.len();
+                        for (c, commit) in chosen.into_iter().zip(commits) {
+                            c.waiting.reply(&Answer::Landed {
+                                commit,
+                                tree: c.tree,
+                                batch,
+                            })?;
+                        }
+                        list = later;
+                        continue;
+                    }
+                    Advance::Outdated => {
+                        outdated += 1;
+                        list = chosen.into_iter().map(|c| c.waiting).collect();
+                        list.append(&mut later);
+                        continue;
+                    }
+                    Advance::Blocked(e) => e,
+                },
+                Err(e) => e,
+            };
+
+            if chosen.len() == 1 {
+                // On its own, on top of the real target: this one is to blame.
+                chosen.remove(0).waiting.reply(&Answer::refuse(verdict))?;
+                list = later;
+                continue;
+            }
+            let second = chosen.split_off(chosen.len() / 2);
+            self.settle(chosen.into_iter().map(|c| c.waiting).collect())?;
+            list = second.into_iter().map(|c| c.waiting).collect();
+            list.append(&mut later);
+            return self.settle(list);
+        }
+        for w in list.iter().filter(|w| !w.answered()) {
+            w.reply(&Answer::refuse(Error::new(
+                "target_busy",
+                format!(
+                    "nothing was landed: {} kept moving during the tests; try again",
+                    self.request.ws.target
+                ),
+            )))?;
+        }
+        Ok(())
+    }
+
+    /// Merge requests on top of each other. What does not fit on top of the
+    /// others is returned for later: they may yet fail and not land at all.
+    fn combine(&self, tip: &str, list: Vec<Waiting>) -> Result<(Vec<Candidate>, Vec<Waiting>)> {
+        let repo = self.repo;
+        let mut at = tip.to_string();
+        let mut at_tree = repo.git.tree_of(tip)?;
+        let (mut chosen, mut later) = (Vec::new(), Vec::new());
+        for w in list {
+            let merge = repo.merge_change(&at, &w.request.tree, &w.request.base)?;
+            if merge.conflicts.is_empty() && merge.tree != at_tree {
+                at = repo.as_change(&merge.tree, &at)?;
+                at_tree = merge.tree.clone();
+                chosen.push(Candidate {
+                    waiting: w,
+                    tree: merge.tree,
+                });
+            } else if !chosen.is_empty() {
+                later.push(w);
+            } else if merge.conflicts.is_empty() {
+                w.reply(&Answer::Nothing)?;
+            } else {
+                let what = format!(
+                    "nothing was landed: merging into {}",
+                    self.request.ws.target
+                );
+                w.reply(&Answer::refuse(conflict(&what, merge.conflicts, tip)))?;
+            }
+        }
+        Ok((chosen, later))
+    }
+
+    /// Whether these files pass, as they would be on the target.
+    fn test(&mut self, tip: &str, tree: &str) -> Result<std::result::Result<(), Error>> {
+        if let Some(verdict) = self.known.get(tree) {
+            return Ok(verdict.clone());
+        }
+        let commit = self.repo.as_change(tree, tip)?;
+        self.site.check_out(&commit, &self.request.ws.warm)?;
+        let command = &self.request.command;
+        let outcome = run_logged(
+            &self.site.path,
+            command,
+            Duration::from_secs(self.request.timeout_secs),
+            &self.repo.state.join("verify.log"),
+        )?;
+        let changed = self.site.changed_files(&commit)?;
+        let verdict = judge(command, &outcome, changed, tip);
+        self.known.insert(tree.to_string(), verdict.clone());
+        Ok(verdict)
+    }
+
+    /// Commit the tested candidates and move the target to the last of them.
+    fn advance(&self, tip: &str, chosen: &[Candidate]) -> Result<Advance> {
+        let repo = self.repo;
+        let target = &self.request.ws.target;
+        let _lock = repo.lock_repo()?;
+        if repo.branch_tip(target)? != tip {
+            return Ok(Advance::Outdated);
+        }
+        let mut commits: Vec<String> = Vec::new();
+        for c in chosen {
+            let r = &c.waiting.request;
+            let parent = commits.last().map_or(tip, String::as_str);
+            let by = By::Someone(&r.author, &r.committer);
+            commits.push(repo.git.commit_tree(&c.tree, &[parent], &r.message, by)?);
+        }
+        for (c, commit) in chosen.iter().zip(&commits) {
+            let r = &c.waiting.request;
+            let verify = Verify {
+                command: r.command.clone(),
+                exit_code: 0,
+            };
+            repo.record_landing(&r.ws, &r.head, commit, &c.tree, &r.message, Some(verify))?;
+        }
+        let last = commits.last().expect("a batch is never empty");
+        if let Err(e) = repo.advance_branch(target, tip, last) {
+            commits.iter().for_each(|c| repo.forget_landing(c));
+            return Ok(Advance::Blocked(e));
+        }
+        Ok(Advance::Done(commits))
+    }
+}
+
+fn judge(
+    command: &str,
+    outcome: &Outcome,
+    changed: Vec<String>,
+    tip: &str,
+) -> std::result::Result<(), Error> {
+    let details = json!({
+        "command": command,
+        "exit_code": outcome.exit_code,
+        "timed_out": outcome.timed_out,
+        "output": outcome.output,
+        "target_commit": tip,
+        "files": changed,
+    });
+    if outcome.exit_code != 0 || outcome.timed_out {
+        let how = if outcome.timed_out {
+            "took too long".to_string()
+        } else {
+            format!("exited with {}", outcome.exit_code)
+        };
+        let message = format!(
+            "nothing was landed: merged onto {}, `{command}` {how}",
+            short(tip)
+        );
+        return Err(Error::new("verify_failed", message).with(details));
+    }
+    if !changed.is_empty() {
+        let message = format!(
+            "nothing was landed: `{command}` passed, but changed the files it was testing: {}",
+            changed.join(", ")
+        );
+        return Err(Error::new("changed_during_verify", message).with(details));
+    }
+    Ok(())
+}
+
+/// A throwaway checkout to run tests in, next to the workspaces.
+struct TestSite<'a> {
+    repo: &'a Repo,
+    path: PathBuf,
+}
+
+const SITE_PREFIX: &str = "_verify-";
+
+impl<'a> TestSite<'a> {
+    fn create(repo: &'a Repo, commit: &str) -> Result<Self> {
+        let home = repo.workspace_home();
+        fs::create_dir_all(&home)?;
+        let _lock = repo.lock_repo()?;
+        // We hold the queue lock, so any that exist were left by a killed fit.
+        // Not reusing them matters: its tests may still be running in there.
+        for entry in fs::read_dir(&home)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(SITE_PREFIX) {
+                remove(repo, &entry.path());
+            }
+        }
+        let path = home.join(format!("{SITE_PREFIX}{}", std::process::id()));
+        let shown = path.to_string_lossy();
+        let args = [
+            "worktree", "add", "--quiet", "--detach", "--", &shown, commit,
+        ];
+        if let Err(e) = repo.git.run(&args) {
+            remove(repo, &path);
+            return Err(e);
+        }
+        Ok(Self { repo, path })
+    }
+
+    /// Hold exactly the files of `commit` plus fresh copies of warm paths.
+    fn check_out(&self, commit: &str, warm: &[PathBuf]) -> Result<()> {
+        let git = Git::at(&self.path);
+        git.run(&["checkout", "--quiet", "--force", "--detach", commit])?;
+        git.run(&["clean", "-ffdxq"])?;
+        for path in warm {
+            // It may be gone from the main tree, or no longer be ignored.
+            if check_warm(self.repo, path).is_ok() {
+                clone_path(&self.repo.root.join(path), &self.path.join(path))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tracked files that differ from `commit`.
+    fn changed_files(&self, commit: &str) -> Result<Vec<String>> {
+        let out = Git::at(&self.path).run(&[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            "-z",
+            commit,
+        ])?;
+        Ok(out
+            .split('\0')
+            .filter(|f| !f.is_empty())
+            .map(String::from)
+            .collect())
+    }
+}
+
+impl Drop for TestSite<'_> {
+    fn drop(&mut self) {
+        let _lock = self.repo.lock_repo();
+        remove(self.repo, &self.path);
+        // Only works if there are no workspaces in it.
+        let _ = fs::remove_dir(self.repo.workspace_home());
+    }
+}
+
+fn remove(repo: &Repo, path: &Path) {
+    let shown = path.to_string_lossy();
+    let args = ["worktree", "remove", "--force", "--force", "--", &shown];
+    if repo.git.run(&args).is_err() {
+        let _ = fs::remove_dir_all(path);
+        let _ = repo.git.run(&["worktree", "prune"]);
+    }
+}

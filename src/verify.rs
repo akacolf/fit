@@ -1,0 +1,112 @@
+//! Running a test command.
+
+use crate::error::Result;
+use crate::git::REDIRECTING_VARS;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+/// How much of the output to keep for whoever has to fix the failure.
+const TAIL: u64 = 4000;
+
+#[derive(Clone)]
+pub struct Outcome {
+    pub exit_code: i32,
+    pub timed_out: bool,
+    /// The end of what the command printed.
+    pub output: String,
+}
+
+fn shell(dir: &Path, command: &str) -> Command {
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(dir)
+        .stdin(Stdio::null());
+    for var in REDIRECTING_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+fn code(status: ExitStatus) -> i32 {
+    // No code means the command was killed by a signal.
+    status.code().unwrap_or(-1)
+}
+
+/// Run a command, showing its output on stderr so that stdout stays
+/// machine-readable.
+pub fn run_shown(dir: &Path, command: &str) -> Result<i32> {
+    let status = shell(dir, command)
+        .stdout(Stdio::from(std::io::stderr()))
+        .status()?;
+    Ok(code(status))
+}
+
+/// Run a command, collecting its output in the file `log`.
+pub fn run_logged(dir: &Path, command: &str, limit: Duration, log: &Path) -> Result<Outcome> {
+    let file = File::create(log)?;
+    let mut child = shell(dir, command)
+        .stdout(Stdio::from(file.try_clone()?))
+        .stderr(Stdio::from(file))
+        .spawn()?;
+    let start = Instant::now();
+    let mut pause = Duration::from_millis(5);
+    let (status, timed_out) = loop {
+        if let Some(status) = child.try_wait()? {
+            break (status, false);
+        }
+        if start.elapsed() >= limit {
+            kill_tree(child.id());
+            break (child.wait()?, true);
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(100));
+    };
+    let output = tail(log)?;
+    let _ = fs::remove_file(log);
+    Ok(Outcome {
+        exit_code: code(status),
+        timed_out,
+        output,
+    })
+}
+
+fn tail(log: &Path) -> Result<String> {
+    let mut file = File::open(log)?;
+    let size = file.metadata()?.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(TAIL)))?;
+    let mut bytes = Vec::new();
+    file.take(TAIL).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).trim_end().to_string())
+}
+
+/// Kill a process and everything it started. The command is not put in a
+/// process group of its own, because then Ctrl-C would no longer reach it.
+fn kill_tree(root: u32) {
+    let listing = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid="])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    let pairs: Vec<(u32, u32)> = listing
+        .lines()
+        .filter_map(|l| {
+            let mut n = l.split_whitespace().map(str::parse);
+            Some((n.next()?.ok()?, n.next()?.ok()?))
+        })
+        .collect();
+    let mut doomed = vec![root];
+    let mut i = 0;
+    while let Some(&parent) = doomed.get(i) {
+        doomed.extend(pairs.iter().filter(|p| p.1 == parent).map(|p| p.0));
+        i += 1;
+    }
+    let _ = Command::new("kill")
+        .arg("-KILL")
+        .args(doomed.iter().map(u32::to_string))
+        .stderr(Stdio::null())
+        .status();
+}

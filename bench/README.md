@@ -1,0 +1,94 @@
+# Benchmarks
+
+```sh
+cargo build --release
+bench/bench.py land --agents 1 5 20    # throughput and test runs
+bench/bench.py break                   # does the branch ever break?
+bench/bench.py lose                    # what survives a wiped working tree?
+bench/bench.py kill                    # what survives kill -9 during a landing?
+```
+
+This needs Python 3 and git. Jujutsu is included if `jj` is installed, or with
+`--jj <path>`. The agents are scripts, not AI, so runs are cheap and repeatable.
+
+Results below: fit 0.3.0-dev, git 2.50.1, jj 0.48.0, on an old dual-core Mac where
+starting a process takes about 80 ms. `land` and `break` are single runs. Expect
+other times elsewhere; the number of test runs should be much the same.
+
+## Landing at once
+
+All agents finish at the same moment. The repository has 200 files and the test
+suite sleeps for one second, so parallel test runs do not slow each other down,
+which favours the retry strategy.
+
+| Strategy | Agents | Time | Test runs |
+| --- | ---: | ---: | ---: |
+| git: rebase, test, retry if main moved | 1 | 2.4 s | 1 |
+| git: one at a time under a lock | 1 | 2.4 s | 1 |
+| jj: one at a time under a lock | 1 | 1.7 s | 1 |
+| **fit land --verify** | 1 | **3.4 s** | 1 |
+| git: rebase, test, retry if main moved | 5 | 14.8 s | 15 |
+| git: one at a time under a lock | 5 | 11.9 s | 5 |
+| jj: one at a time under a lock | 5 | 9.1 s | 5 |
+| **fit land --verify** | 5 | **7.5 s** | 2 |
+| git: rebase, test, retry if main moved | 20 | 143.3 s | 210 |
+| git: one at a time under a lock | 20 | 48.4 s | 20 |
+| jj: one at a time under a lock | 20 | 37.2 s | 20 |
+| **fit land --verify** | 20 | **17.8 s** | 2 |
+| git: one at a time under a lock | 50 | 169.6 s | 50 |
+| **fit land --verify** | 50 | **43.3 s** | 2 |
+
+With 2 of 20 changes failing the tests (`--agents 20 --bad 2`):
+
+| Strategy | Landed | Time | Test runs |
+| --- | ---: | ---: | ---: |
+| git: one at a time under a lock | 18 | 46.8 s | 20 |
+| **fit land --verify** | 18 | **36.7 s** | 9 |
+
+**Where fit is slower:** a single agent, because fit makes a clean checkout for the
+tests while the others test in the agent's own directory. Every failing change also
+costs extra runs, so the more changes fail, the smaller the gain.
+
+## Breaking the branch
+
+Eight agents in four pairs. The two changes of a pair merge without a conflict but
+fail the tests together. This is made up to provoke the problem and says nothing
+about how often it happens in real projects.
+
+| Strategy | Landed | Broken states of main | Test runs |
+| --- | ---: | ---: | ---: |
+| git: test the branch, then merge | 8 | 6 of 8 | 8 |
+| `fit land` without tests | 8 | 5 of 8 | 0 |
+| git: one at a time under a lock | 4 | 0 | 8 |
+| jj: one at a time under a lock | 4 | 0 | 8 |
+| **fit land --verify** | 4 | **0** | 9 |
+
+Testing under a lock is just as safe as fit. What fit adds is speed.
+
+## Losing work
+
+Someone edits for 4 to 9 seconds and then `git reset --hard` and `git clean -fd`
+wipe the working tree. Counted as kept is anything in the object store, reachable
+or not. 9 trials each.
+
+| | Median lost | Most lost |
+| --- | ---: | ---: |
+| git | 6.1 s, everything | 9.3 s |
+| jj | 6.1 s, everything | 9.2 s |
+| fit watch | 1.9 s | 2.1 s |
+| `fit save` before each command | 0 s | 0 s |
+
+jj saves whenever a jj command runs, and none ran here between the edits and the
+wipe. It can also save on file changes with Watchman, which was not tested.
+
+## Being killed
+
+Three verified landings are killed with `kill -9` at a random moment and then tried
+again. A trial fails if work is missing, a landing is stuck or `git fsck` complains.
+
+16 trials, of which 9 were killed after something had landed: no failures.
+
+## Not measured
+
+- GitButler, and real agents on real tasks, for example with CooperBench.
+- Large repositories and real test suites.

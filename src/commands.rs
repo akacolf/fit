@@ -1,10 +1,12 @@
 use crate::error::{Error, Result};
-use crate::git::{Expect, Git};
+use crate::git::{By, Expect, Git};
+use crate::queue::{self, Answer, Request};
 use crate::repo::{Checkpoint, Kind, Meta, Repo, Verify, Workspace, validate_name};
+use crate::verify::run_shown;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// What a command prints: JSON for agents, text for people.
@@ -13,7 +15,7 @@ pub struct Report {
     pub text: String,
 }
 
-fn report(json: Value, text: impl Into<String>) -> Result<Report> {
+pub fn report(json: Value, text: impl Into<String>) -> Result<Report> {
     Ok(Report {
         json,
         text: text.into(),
@@ -24,17 +26,21 @@ pub fn short(id: &str) -> &str {
     &id[..id.len().min(10)]
 }
 
-fn conflict(what: &str, files: Vec<String>) -> Error {
+/// `target_commit` is the version of the target that the files conflict with.
+pub fn conflict(what: &str, files: Vec<String>, target_commit: &str) -> Error {
     Error::new(
         "conflict",
-        format!("{what} conflicts in: {}", files.join(", ")),
+        format!(
+            "{what} conflicts in: {} (see `fit conflicts`)",
+            files.join(", ")
+        ),
     )
-    .with(json!({ "files": files }))
+    .with(json!({ "files": files, "target_commit": target_commit }))
 }
 
 /// Apply `f` to every item on a few threads, keeping the order. Each workspace
 /// needs its own git processes, so waiting for them one by one is wasteful.
-fn in_parallel<T: Sync, R: Send>(
+pub fn in_parallel<T: Sync, R: Send>(
     items: &[T],
     f: impl Fn(&T) -> Result<R> + Sync,
 ) -> Result<Vec<R>> {
@@ -118,12 +124,7 @@ pub fn spawn(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
 
     let path = match args.path {
         Some(p) => cwd.join(p),
-        None => {
-            let dir = repo.root.file_name().unwrap_or_default().to_string_lossy();
-            repo.root
-                .with_file_name(format!("{dir}.fit"))
-                .join(&args.name)
-        }
+        None => repo.workspace_home().join(&args.name),
     };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -138,8 +139,9 @@ pub fn spawn(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
         path: fs::canonicalize(&path)?,
         target,
         agent: args.agent,
+        warm: args.warm,
     };
-    let created = populate(repo, &ws, &base, origin.as_ref(), &args.warm);
+    let created = populate(repo, &ws, &base, origin.as_ref());
     let head = match created {
         Ok(head) => head,
         Err(e) => {
@@ -170,7 +172,6 @@ fn populate(
     ws: &Workspace,
     base: &str,
     origin: Option<&Checkpoint>,
-    warm: &[PathBuf],
 ) -> Result<Checkpoint> {
     repo.init_index(ws, base)?;
     let base_tree = repo.git.tree_of(base)?;
@@ -183,7 +184,7 @@ fn populate(
         }
         None => (base_tree, base),
     };
-    for dir in warm {
+    for dir in &ws.warm {
         clone_path(&repo.root.join(dir), &ws.path.join(dir))?;
     }
     let head = repo.write(ws, &tree, &[parent], None, Meta::new(ws, Kind::Spawn, base))?;
@@ -191,7 +192,7 @@ fn populate(
     Ok(head)
 }
 
-fn check_warm(repo: &Repo, path: &Path) -> Result<()> {
+pub fn check_warm(repo: &Repo, path: &Path) -> Result<()> {
     let shown = path.display();
     if path.components().count() == 0
         || !path.components().all(|c| matches!(c, Component::Normal(_)))
@@ -221,7 +222,7 @@ fn check_warm(repo: &Repo, path: &Path) -> Result<()> {
 }
 
 /// Copy a path, sharing disk blocks where the filesystem supports it.
-fn clone_path(from: &Path, to: &Path) -> Result<()> {
+pub fn clone_path(from: &Path, to: &Path) -> Result<()> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -305,12 +306,22 @@ pub fn checkpoint(repo: &Repo, ws: &Workspace, args: CheckpointArgs) -> Result<R
     let tree = repo.snapshot(ws)?;
     drop(lock); // tests can be slow; do not block other commands meanwhile
 
-    let verify = args
-        .verify
-        .map(|command| run_verify(ws, command))
-        .transpose()?;
+    let mut verify = None;
+    if let Some(command) = args.verify {
+        let exit_code = run_shown(&ws.path, &command)?;
+        verify = Some(Verify { command, exit_code });
+    }
 
     let _lock = repo.lock(&ws.name)?;
+    // The result only counts for files that stayed the same all along.
+    let mut changed = Vec::new();
+    if verify.is_some() {
+        let now = repo.snapshot(ws)?;
+        if now != tree {
+            changed = repo.git.changed_files(&tree, &now)?;
+        }
+    }
+    let verify = verify.filter(|_| changed.is_empty());
     let head = repo.head(ws)?;
     if head.meta.base != base {
         return Err(Error::new(
@@ -320,12 +331,28 @@ pub fn checkpoint(repo: &Repo, ws: &Workspace, args: CheckpointArgs) -> Result<R
     }
     let adds_info = |new: &Option<String>, old: &Option<String>| new.is_some() && new != old;
     let is_new = tree != head.tree
+        || head.meta.kind == Kind::Watch
         || verify.is_some()
         || adds_info(&args.message, &head.meta.message)
         || adds_info(&args.agent, &head.meta.agent)
         || adds_info(&args.model, &head.meta.model)
         || adds_info(&args.prompt, &head.meta.prompt);
+    let untested = |saved: &Checkpoint| {
+        Error::new(
+            "changed_during_verify",
+            format!(
+                "saved {}, but it does not count as tested: these files changed during the run: {} \
+                 (git-ignore them if the command creates them)",
+                short(&saved.id),
+                changed.join(", ")
+            ),
+        )
+        .with(json!({ "checkpoint": saved, "files": changed }))
+    };
     if !is_new {
+        if !changed.is_empty() {
+            return Err(untested(&head));
+        }
         let text = format!("no changes since {}", short(&head.id));
         return report(json!({ "checkpoint": head, "created": false }), text);
     }
@@ -338,6 +365,9 @@ pub fn checkpoint(repo: &Repo, ws: &Workspace, args: CheckpointArgs) -> Result<R
     meta.verify = verify;
     let new = repo.append(ws, &head, &tree, meta)?;
 
+    if !changed.is_empty() {
+        return Err(untested(&new));
+    }
     if let Some(v) = new.meta.verify.as_ref().filter(|v| v.exit_code != 0) {
         return Err(Error::new(
             "verify_failed",
@@ -359,24 +389,20 @@ pub fn checkpoint(repo: &Repo, ws: &Workspace, args: CheckpointArgs) -> Result<R
     report(json!({ "checkpoint": new, "created": true }), text)
 }
 
-fn run_verify(ws: &Workspace, command: String) -> Result<Verify> {
-    // Output goes to stderr so that stdout stays machine-readable.
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg(&command)
-        .current_dir(&ws.path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(std::io::stderr()))
-        .status()?;
-    Ok(Verify {
-        command,
-        // No code means the command was killed by a signal.
-        exit_code: status.code().unwrap_or(-1),
-    })
-}
+/// Enough history for any question about a single workspace.
+const DEEP: usize = 10_000;
 
-pub fn log(repo: &Repo, ws: &Workspace, limit: usize) -> Result<Report> {
-    let history = repo.history(ws, limit)?;
+pub fn log(repo: &Repo, ws: &Workspace, limit: usize, all: bool) -> Result<Report> {
+    // Background saves would drown out the rest.
+    let all = all || ws.is_main();
+    let mut history = repo.history(ws, if all { limit } else { DEEP })?;
+    let mut hidden = 0;
+    if !all {
+        let before = history.len();
+        history.retain(|c| c.meta.kind != Kind::Watch);
+        hidden = before - history.len();
+        history.truncate(limit);
+    }
     let mut text = String::new();
     for c in &history {
         let kind = format!("{:?}", c.meta.kind).to_lowercase();
@@ -392,7 +418,13 @@ pub fn log(repo: &Repo, ws: &Workspace, limit: usize) -> Result<Report> {
         };
         text += &format!("{}  {kind:<6}{verify} {note}\n", short(&c.id));
     }
-    report(json!({ "checkpoints": history }), text)
+    if hidden > 0 {
+        text += &format!("({hidden} background saves not shown; use --all)\n");
+    }
+    report(
+        json!({ "checkpoints": history, "hidden_saves": hidden }),
+        text,
+    )
 }
 
 /// Follow undo checkpoints to the checkpoint whose state they restored.
@@ -424,7 +456,7 @@ pub fn undo(repo: &Repo, ws: &Workspace, steps: usize, to: Option<String>) -> Re
             let mut at = resolve(repo, before)?;
             let mut tree = head.tree.clone();
             for _ in 0..steps {
-                while at.tree == tree {
+                while at.tree == tree || (at.meta.kind == Kind::Watch && !ws.is_main()) {
                     if at.meta.kind == Kind::Spawn {
                         return Err(Error::new("nothing_to_undo", "already at the start"));
                     }
@@ -446,14 +478,19 @@ pub fn undo(repo: &Repo, ws: &Workspace, steps: usize, to: Option<String>) -> Re
             .update_ref(&Repo::ws_ref(&ws.name), &head.id, Expect::Id(&new.id))?;
         return Err(e);
     }
-    if goal.meta.base != head.meta.base {
+    // In the main working tree, which commit is checked out is not ours to change.
+    if goal.meta.base != head.meta.base && !ws.is_main() {
         repo.set_base(ws, &goal.meta.base)?;
     }
 
+    let place = if ws.is_main() {
+        "--main".to_string()
+    } else {
+        format!("--workspace {}", ws.name)
+    };
     let text = format!(
-        "restored {}\n  to reverse this: fit undo --workspace {} --to {}",
+        "restored {}\n  to reverse this: fit undo {place} --to {}",
         short(&goal.id),
-        ws.name,
         short(&head.id)
     );
     report(
@@ -602,38 +639,201 @@ pub fn sync(repo: &Repo, ws: &Workspace) -> Result<Report> {
         return Err(conflict(
             &format!("nothing was changed: syncing with {}", ws.target),
             merge.conflicts,
+            &tip,
         ));
     }
-    // Files before base, for the reason given in `undo`.
-    repo.switch_files(ws, &head.tree, &merge.tree)?;
-    let new = repo.append(ws, &head, &merge.tree, Meta::new(ws, Kind::Sync, &tip))?;
-    repo.set_base(ws, &tip)?;
+    let new = move_to(repo, ws, &head, &merge.tree, &tip)?;
     report(
         json!({ "synced": true, "base": tip, "head": new.id }),
         format!("synced with {} at {}", ws.target, short(&tip)),
     )
 }
 
-pub fn land(repo: &Repo, ws: &Workspace, message: &str, verified: bool) -> Result<Report> {
-    if message.trim().is_empty() {
+/// Give a workspace the files `tree`, which have the target's `base` merged in.
+pub fn move_to(
+    repo: &Repo,
+    ws: &Workspace,
+    head: &Checkpoint,
+    tree: &str,
+    base: &str,
+) -> Result<Checkpoint> {
+    // Files before base, for the reason given in `undo`.
+    repo.switch_files(ws, &head.tree, tree)?;
+    let new = repo.append(ws, head, tree, Meta::new(ws, Kind::Sync, base))?;
+    repo.set_base(ws, base)?;
+    Ok(new)
+}
+
+pub struct Land {
+    pub message: String,
+    pub verified: bool,
+    pub verify: Option<String>,
+    pub timeout_secs: u64,
+}
+
+fn nothing_to_land(ws: &Workspace) -> Result<Report> {
+    report(
+        json!({ "landed": false, "target": ws.target }),
+        "nothing to land",
+    )
+}
+
+pub fn land(repo: &Repo, ws: &Workspace, args: Land) -> Result<Report> {
+    if args.message.trim().is_empty() {
         return Err(Error::new("empty_message", "the commit message is empty"));
     }
+    let message = format!("{}\n", args.message.trim_end());
+    match args.verify {
+        Some(command) => land_tested(repo, ws, message, command, args.timeout_secs),
+        None => land_now(repo, ws, &message, args.verified),
+    }
+}
+
+fn land_tested(
+    repo: &Repo,
+    ws: &Workspace,
+    message: String,
+    command: String,
+    timeout_secs: u64,
+) -> Result<Report> {
+    let head = {
+        // Released before the tests, so the agent can go on working.
+        let _lock = repo.lock(&ws.name)?;
+        repo.autosave(ws)?.0
+    };
+    if head.tree == repo.git.tree_of(&head.meta.base)? {
+        return nothing_to_land(ws);
+    }
+    let answer = queue::submit(
+        repo,
+        &Request {
+            ws: ws.clone(),
+            head: head.id.clone(),
+            tree: head.tree.clone(),
+            base: head.meta.base.clone(),
+            message,
+            command: command.clone(),
+            timeout_secs,
+            author: repo.git.identity("AUTHOR")?,
+            committer: repo.git.identity("COMMITTER")?,
+        },
+    )?;
+    let (commit, tree, batch) = match answer {
+        Answer::Landed {
+            commit,
+            tree,
+            batch,
+        } => (commit, tree, batch),
+        Answer::Nothing => return nothing_to_land(ws),
+        Answer::Refused {
+            code,
+            message,
+            details,
+        } => {
+            if let Some(output) = details["output"].as_str().filter(|o| !o.is_empty()) {
+                eprintln!("{output}");
+            }
+            return Err(Answer::into_error(&code, message, details));
+        }
+    };
+    let _lock = repo.lock(&ws.name)?;
+    let verify = Verify {
+        command,
+        exit_code: 0,
+    };
+    let advanced = match repo.find(&ws.name)? {
+        Some(ws) => repo.autosave(&ws).and_then(|(now, _)| {
+            // Moving on to the landed commit is only right for what was sent
+            // plus later edits. After an undo past a sync, or in a new
+            // workspace of the same name, files that others landed would be
+            // missing, and the next landing would delete them.
+            if now.meta.base != head.meta.base || !repo.git.is_ancestor(&head.id, &now.id)? {
+                return Err(Error::new(
+                    "workspace_changed",
+                    "it was synced, undone or replaced during the tests",
+                ));
+            }
+            follow(repo, &ws, &now, &head.tree, &commit, &tree)
+        }),
+        None => Ok(()), // dropped meanwhile
+    };
+    landed(ws, &head, &commit, advanced, Some((verify, batch)))
+}
+
+/// Move a workspace whose files `sent` have landed as `commit` with files `tree`
+/// onto that commit, keeping what was edited since.
+fn follow(
+    repo: &Repo,
+    ws: &Workspace,
+    now: &Checkpoint,
+    sent: &str,
+    commit: &str,
+    tree: &str,
+) -> Result<()> {
+    let mut goal = tree.to_string();
+    if now.tree != sent {
+        let merge = repo.merge_trees(sent, tree, &now.tree)?;
+        if !merge.conflicts.is_empty() {
+            return Err(conflict("newer edits", merge.conflicts, commit));
+        }
+        goal = merge.tree;
+    }
+    repo.switch_files(ws, &now.tree, &goal)?;
+    repo.append(ws, now, &goal, Meta::new(ws, Kind::Land, commit))?;
+    repo.set_base(ws, commit)
+}
+
+/// The work has landed. Trouble after that is a warning, not a failure.
+fn landed(
+    ws: &Workspace,
+    head: &Checkpoint,
+    commit: &str,
+    advanced: Result<()>,
+    tested: Option<(Verify, usize)>,
+) -> Result<Report> {
+    let warning = advanced.err().map(|e| {
+        format!(
+            "landed, but the workspace was not moved forward (run sync): {}",
+            e.message
+        )
+    });
+    let mut text = format!("landed {} on {}", short(commit), ws.target);
+    if let Some((v, batch)) = &tested {
+        text += &format!(", tested with `{}`", v.command);
+        if *batch > 1 {
+            text += &format!(" together with {} other changes", batch - 1);
+        }
+    }
+    if let Some(w) = &warning {
+        text += &format!("\nwarning: {w}");
+    }
+    let (verify, batch) = tested.unzip();
+    report(
+        json!({
+            "landed": true,
+            "commit": commit,
+            "target": ws.target,
+            "checkpoint": head.id,
+            "verify": verify,
+            "batch": batch,
+            "warning": warning,
+        }),
+        text,
+    )
+}
+
+fn land_now(repo: &Repo, ws: &Workspace, message: &str, verified: bool) -> Result<Report> {
     let _ws_lock = repo.lock(&ws.name)?;
     let _repo_lock = repo.lock_repo()?;
 
     let tip = repo.branch_tip(&ws.target)?;
     let (head, _) = repo.autosave(ws)?;
     let base = &head.meta.base;
-    let nothing = || {
-        report(
-            json!({ "landed": false, "target": ws.target }),
-            "nothing to land",
-        )
-    };
     if head.tree == repo.git.tree_of(base)? {
-        return nothing();
+        return nothing_to_land(ws);
     }
 
+    let mut proof = None;
     if verified {
         // Only exact matches count: what was tested is what gets landed.
         if tip != *base {
@@ -646,11 +846,12 @@ pub fn land(repo: &Repo, ws: &Workspace, message: &str, verified: bool) -> Resul
             ));
         }
         let latest = repo
-            .history(ws, 1000)?
+            .history(ws, DEEP)?
             .into_iter()
             .filter(|c| c.tree == head.tree)
             .find_map(|c| c.meta.verify);
-        if latest.is_none_or(|v| v.exit_code != 0) {
+        proof = latest.filter(|v| v.exit_code == 0);
+        if proof.is_none() {
             return Err(Error::new(
                 "not_verified",
                 "these exact files have no passing checkpoint --verify",
@@ -663,57 +864,23 @@ pub fn land(repo: &Repo, ws: &Workspace, message: &str, verified: bool) -> Resul
         return Err(conflict(
             &format!("nothing was landed: merging into {}", ws.target),
             merge.conflicts,
+            &tip,
         ));
     }
     if merge.tree == repo.git.tree_of(&tip)? {
-        return nothing();
+        return nothing_to_land(ws);
     }
 
-    let message = format!("{}\n", message.trim_end());
     let commit = repo
         .git
-        .commit_tree(&merge.tree, &[&tip], &message, false)?;
-    match repo.checkout_of(&ws.target)? {
-        // Fast-forwarding also updates the files there, and git refuses if
-        // that would overwrite local edits.
-        Some(dir) => Git::at(dir)
-            .run(&["merge", "--ff-only", "--no-autostash", "--quiet", &commit])
-            .map(drop)
-            .map_err(|e| Error::new("target_busy", format!("nothing was landed: {}", e.message)))?,
-        None => {
-            let branch = format!("refs/heads/{}", ws.target);
-            repo.git
-                .run(&["update-ref", "-m", "fit land", &branch, &commit, &tip])?;
-        }
+        .commit_tree(&merge.tree, &[&tip], message, By::User)?;
+    repo.record_landing(ws, &head.id, &commit, &merge.tree, message, proof)?;
+    if let Err(e) = repo.advance_branch(&ws.target, &tip, &commit) {
+        repo.forget_landing(&commit);
+        return Err(e);
     }
-
-    // The work has landed. Trouble from here on is a warning, not a failure.
-    let advanced = (|| {
-        repo.switch_files(ws, &head.tree, &merge.tree)?;
-        repo.append(ws, &head, &merge.tree, Meta::new(ws, Kind::Land, &commit))?;
-        repo.set_base(ws, &commit)
-    })();
-    let warning = advanced.err().map(|e| {
-        format!(
-            "landed, but the workspace was not moved forward (run sync): {}",
-            e.message
-        )
-    });
-
-    let mut text = format!("landed {} on {}", short(&commit), ws.target);
-    if let Some(w) = &warning {
-        text += &format!("\nwarning: {w}");
-    }
-    report(
-        json!({
-            "landed": true,
-            "commit": commit,
-            "target": ws.target,
-            "checkpoint": head.id,
-            "warning": warning,
-        }),
-        text,
-    )
+    let advanced = follow(repo, ws, &head, &head.tree, &commit, &merge.tree);
+    landed(ws, &head, &commit, advanced, None)
 }
 
 pub fn drop_workspace(repo: &Repo, ws: &Workspace) -> Result<Report> {

@@ -361,3 +361,913 @@ fn many_agents_can_land_at_once() {
         assert_eq!(read(&s.repo, &format!("{i}.txt")), "x");
     }
 }
+
+/// How many git processes one fit command starts.
+fn git_processes(s: &Sandbox, dir: &Path, args: &[&str]) -> usize {
+    let trace = s.repo.with_file_name("trace");
+    let _ = fs::remove_file(&trace);
+    let out = fit_command(dir, args)
+        .env("GIT_TRACE2_EVENT", &trace)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "fit {args:?}");
+    fs::read_to_string(&trace)
+        .unwrap_or_default()
+        .matches("\"event\":\"start\"")
+        .count()
+}
+
+#[test]
+fn everyday_commands_start_few_git_processes() {
+    if std::env::var_os("FIT_GIT_ONLY").is_some() {
+        return;
+    }
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "x.txt", "x");
+    assert_eq!(git_processes(&s, &ws, &["checkpoint"]), 1);
+    assert_eq!(git_processes(&s, &ws, &["checkpoint"]), 1);
+    assert_eq!(git_processes(&s, &ws, &["list"]), 1);
+    assert_eq!(git_processes(&s, &ws, &["overlaps"]), 1);
+    assert_eq!(git_processes(&s, &ws, &["log"]), 0);
+}
+
+#[test]
+fn edits_right_after_spawn_are_noticed() {
+    let s = Sandbox::new();
+    for i in 0..5 {
+        let ws = s.spawn(&format!("w{i}"));
+        // Same size and nearly the same time as the file git just wrote.
+        write(&ws, "b.txt", "c\n");
+        assert_eq!(fit(&ws, &["checkpoint"])["created"], true);
+    }
+    let list = fit(&s.repo, &["list"]);
+    let rows = list["workspaces"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["name"], format!("w{i}"));
+        assert_eq!(row["changed_files"], serde_json::json!(["b.txt"]));
+        assert_eq!(row["behind"], 0);
+    }
+    let overlaps = fit(&s.repo, &["overlaps"]);
+    assert_eq!(overlaps["overlaps"].as_array().unwrap().len(), 10);
+}
+
+#[test]
+fn git_and_fit_agree_on_checkpoints() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    fs::create_dir_all(ws.join("deep/er")).unwrap();
+    write(&ws, "deep/er/ü.txt", "x");
+    fs::remove_file(ws.join("a.txt")).unwrap();
+    std::os::unix::fs::symlink("deep", ws.join("link")).unwrap();
+    // A file that becomes a link is one changed file, not two.
+    fs::remove_file(ws.join("b.txt")).unwrap();
+    std::os::unix::fs::symlink("deep", ws.join("b.txt")).unwrap();
+    let made = fit(&ws, &["checkpoint"]);
+    let tree = made["checkpoint"]["tree"].as_str().unwrap();
+    git(&ws, &["add", "-A"]);
+    assert_eq!(git(&ws, &["write-tree"]), tree);
+    git(&s.repo, &["fsck", "--strict"]);
+    let list = fit(&s.repo, &["list"]);
+    assert_eq!(
+        list["workspaces"][0]["changed_files"],
+        serde_json::json!(["a.txt", "b.txt", "deep/er/ü.txt", "link"])
+    );
+}
+
+#[test]
+fn ref_hooks_still_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    let log = s.repo.with_file_name("hook.log");
+    let hook = s.repo.join(".git/hooks/reference-transaction");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, format!("#!/bin/sh\ncat >> '{}'\n", log.display())).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    write(&ws, "x.txt", "x");
+    fit(&ws, &["checkpoint"]);
+    assert!(fs::read_to_string(log).unwrap().contains("refs/fit/ws/one"));
+}
+
+#[test]
+fn repositories_only_git_can_read_still_work() {
+    let s = Sandbox::new();
+    // Not every supported git has reftable.
+    let migrated = Command::new("git")
+        .arg("-C")
+        .arg(&s.repo)
+        .args(["refs", "migrate", "--ref-format=reftable"])
+        .output()
+        .unwrap();
+    if !migrated.status.success() {
+        return;
+    }
+    let ws = s.spawn("one");
+    write(&ws, "x.txt", "x");
+    fit(&ws, &["checkpoint"]);
+    fit(&ws, &["undo"]);
+    assert!(!ws.join("x.txt").exists());
+    write(&ws, "y.txt", "y");
+    fit(&ws, &["land", "-m", "y"]);
+    assert_eq!(read(&s.repo, "y.txt"), "y");
+}
+
+// --- verified landing
+
+/// Start a command in the background and collect its exit code and JSON later.
+fn start(dir: &Path, args: &[&str]) -> std::process::Child {
+    fit_command(dir, args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+fn finish(child: std::process::Child) -> (i32, Value) {
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code().unwrap(),
+        serde_json::from_slice(&out.stdout).unwrap(),
+    )
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..600 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("gave up waiting until {what}");
+}
+
+/// Requests waiting to be landed.
+fn queued(s: &Sandbox) -> usize {
+    fs::read_dir(s.repo.join(".git/fit/queue"))
+        .unwrap()
+        .filter(|e| {
+            let path = e.as_ref().unwrap().path();
+            path.extension().is_some_and(|x| x == "json")
+        })
+        .count()
+}
+
+#[test]
+fn files_edited_during_verification_do_not_count_as_tested() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "n.txt", "bad");
+    // The command itself makes the files good.
+    let e = fit_err(
+        &ws,
+        &["checkpoint", "--verify", "printf good > n.txt"],
+        "changed_during_verify",
+    );
+    assert_eq!(e["error"]["details"]["files"][0], "n.txt");
+    assert_eq!(e["error"]["details"]["checkpoint"]["verify"], Value::Null);
+    write(&ws, "n.txt", "bad");
+    fit_err(&ws, &["land", "--verified", "-m", "x"], "not_verified");
+
+    // Someone else makes them good while the command runs.
+    let started = s.repo.with_file_name("started");
+    let go = s.repo.with_file_name("go");
+    let command = format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; grep -q good n.txt",
+        started.display(),
+        go.display()
+    );
+    let run = start(&ws, &["checkpoint", "--verify", &command]);
+    wait_until("the test runs", || started.exists());
+    write(&ws, "n.txt", "good");
+    fs::write(&go, "").unwrap();
+    let (code, json) = finish(run);
+    assert_eq!(code, 4);
+    assert_eq!(json["error"]["code"], "changed_during_verify");
+    write(&ws, "n.txt", "bad");
+    fit_err(&ws, &["land", "--verified", "-m", "x"], "not_verified");
+}
+
+#[test]
+fn land_verify_tests_the_merged_result() {
+    let s = Sandbox::new();
+    // Each is fine alone, and they merge cleanly, but not both may exist.
+    let check = "test ! -e x || test ! -e y";
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    write(&one, "x", "");
+    write(&two, "y", "");
+    let out = fit(&one, &["land", "-m", "x", "--verify", check]);
+    assert_eq!(out["landed"], true);
+    assert_eq!(out["verify"]["command"], check);
+    assert_eq!(out["warning"], Value::Null);
+
+    let tip = git(&s.repo, &["rev-parse", "main"]);
+    let shown = format!("echo why it failed; {check}");
+    let (code, json) = fit_raw(&two, &["land", "-m", "y", "--verify", &shown]);
+    assert_eq!(code, 4);
+    assert_eq!(json["error"]["code"], "verify_failed");
+    assert_eq!(json["error"]["details"]["output"], "why it failed");
+    assert_eq!(git(&s.repo, &["rev-parse", "main"]), tip);
+    assert!(two.join("y").exists() && !two.join("x").exists());
+
+    // Nothing is left behind.
+    assert_eq!(queued(&s), 0);
+    assert_eq!(
+        git(&s.repo, &["worktree", "list"]).lines().count(),
+        3,
+        "main, one and two"
+    );
+    assert_eq!(git(&s.repo, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn land_verify_ignores_what_is_not_in_the_commit() {
+    let s = Sandbox::new();
+    fs::create_dir(s.repo.join("cache")).unwrap();
+    write(&s.repo, "cache/dep", "from main");
+    let out = fit(&s.repo, &["spawn", "one", "--warm", "cache"]);
+    let ws = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    write(&ws, "n.txt", "n");
+    write(&ws, "cache/only-here", "forgotten dependency");
+    let land = |verify| ["land", "-m", "n", "--verify", verify];
+    fit_err(&ws, &land("test -e cache/only-here"), "verify_failed");
+    // A command may not repair the files it is testing either.
+    fit_err(&ws, &land("echo fixed > b.txt"), "changed_during_verify");
+    // Warmed paths are there, and new files such as reports are fine.
+    let ok = "echo r > report.txt; test \"$(cat cache/dep)\" = 'from main'";
+    assert_eq!(fit(&ws, &land(ok))["landed"], true);
+    assert!(!s.repo.join("report.txt").exists());
+}
+
+#[test]
+fn land_verify_stops_commands_that_hang() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "n.txt", "n");
+    let args = [
+        "land",
+        "-m",
+        "n",
+        "--verify",
+        "sleep 98765 & wait",
+        "--verify-timeout",
+        "1",
+    ];
+    let e = fit_err(&ws, &args, "verify_failed");
+    assert_eq!(e["error"]["details"]["timed_out"], true);
+    let left = Command::new("pgrep").args(["-f", "^sleep 98765"]).output();
+    assert!(left.unwrap().stdout.is_empty(), "the command lives on");
+}
+
+#[test]
+fn a_batch_shares_runs_and_singles_out_the_bad_change() {
+    let s = Sandbox::new();
+    let runs = s.repo.with_file_name("runs");
+    let go = s.repo.with_file_name("go");
+    let command = format!(
+        "echo run >> '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; test ! -e bad.txt",
+        runs.display(),
+        go.display()
+    );
+    let names: Vec<String> = (0..8).map(|i| format!("w{i}")).collect();
+    let spaces: Vec<PathBuf> = names.iter().map(|n| s.spawn(n)).collect();
+    for (i, ws) in spaces.iter().enumerate() {
+        let file = if i == 5 {
+            "bad.txt".into()
+        } else {
+            format!("{i}.txt")
+        };
+        write(ws, &file, "x");
+    }
+    let land = |i: usize| start(&spaces[i], &["land", "-m", &names[i], "--verify", &command]);
+    // Hold up the first until all others are in the queue.
+    let mut lands = vec![land(0)];
+    wait_until("the first is being tested", || runs.exists());
+    lands.extend((1..8).map(land));
+    wait_until("all are queued", || queued(&s) == 8);
+    fs::write(&go, "").unwrap();
+
+    for (i, child) in lands.into_iter().enumerate() {
+        let (code, json) = finish(child);
+        assert_eq!(code, if i == 5 { 4 } else { 0 }, "{i}: {json}");
+        assert_eq!(s.repo.join(format!("{i}.txt")).exists(), i != 5);
+    }
+    assert!(!s.repo.join("bad.txt").exists());
+    assert_eq!(git(&s.repo, &["rev-list", "--count", "main"]), "8");
+    // One for the first, then 7 -> 3 + 4 -> 2 + 2 -> 1 + 1, some of them known.
+    let runs = fs::read_to_string(runs).unwrap().lines().count();
+    assert!(runs <= 7, "{runs} runs");
+}
+
+#[test]
+fn a_change_that_only_conflicts_with_a_failing_one_still_lands() {
+    let s = Sandbox::new();
+    let go = s.repo.with_file_name("go");
+    let begun = s.repo.with_file_name("begun");
+    let command = format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; test \"$(cat b.txt)\" != bad",
+        begun.display(),
+        go.display()
+    );
+    let (first, bad, good) = (s.spawn("first"), s.spawn("bad"), s.spawn("good"));
+    write(&first, "f.txt", "f");
+    write(&bad, "b.txt", "bad\n");
+    write(&good, "b.txt", "good\n");
+    let land = |ws: &Path| start(ws, &["land", "-m", "x", "--verify", &command]);
+    let a = land(&first);
+    wait_until("the first is being tested", || begun.exists());
+    let b = land(&bad);
+    wait_until("the bad one is queued", || queued(&s) == 2);
+    let c = land(&good);
+    wait_until("the good one is queued", || queued(&s) == 3);
+    fs::write(&go, "").unwrap();
+    assert_eq!(finish(a).0, 0);
+    assert_eq!(finish(b).1["error"]["code"], "verify_failed");
+    assert_eq!(finish(c).0, 0);
+    assert_eq!(read(&s.repo, "b.txt"), "good\n");
+}
+
+#[test]
+fn a_moved_target_is_tested_again_and_later_edits_are_kept() {
+    let s = Sandbox::new();
+    let go = s.repo.with_file_name("go");
+    let begun = s.repo.with_file_name("begun");
+    // Fails once landed work and this change come together.
+    let command = format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; test ! -e rival.txt",
+        begun.display(),
+        go.display()
+    );
+    for rival in [false, true] {
+        let ws = s.spawn(if rival { "two" } else { "one" });
+        write(&ws, "a.txt", &format!("{rival}\n2\n3\n4\n5\n6\n7\n8\n9\n"));
+        let run = start(&ws, &["land", "-m", "x", "--verify", &command]);
+        wait_until("it is being tested", || begun.exists());
+        // The workspace is not locked meanwhile.
+        write(
+            &ws,
+            "a.txt",
+            &format!("{rival}\n2\n3\n4\n5\n6\n7\n8\nlater\n"),
+        );
+        fit(&ws, &["checkpoint", "-m", "later"]);
+        if rival {
+            write(&s.repo, "rival.txt", "r");
+            git(&s.repo, &["add", "."]);
+            git(&s.repo, &["commit", "-q", "-m", "rival"]);
+        }
+        fs::write(&go, "").unwrap();
+        let (code, json) = finish(run);
+        assert_eq!(code, if rival { 4 } else { 0 }, "{json}");
+        assert!(read(&ws, "a.txt").ends_with("later\n"));
+        assert!(!read(&s.repo, "a.txt").contains("later"));
+        if !rival {
+            assert_eq!(json["warning"], Value::Null);
+            let list = fit(&s.repo, &["list"]);
+            assert_eq!(list["workspaces"][0]["behind"], 0);
+            assert_eq!(git(&ws, &["diff", "--stat"]).lines().count(), 2);
+        }
+        fs::remove_file(&go).unwrap();
+        fs::remove_file(&begun).unwrap();
+    }
+}
+
+#[test]
+fn a_killed_landing_does_not_block_the_queue() {
+    let s = Sandbox::new();
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    write(&one, "1.txt", "1");
+    write(&two, "2.txt", "2");
+    let begun = s.repo.with_file_name("begun");
+    let command = format!("touch '{}'; sleep 5", begun.display());
+    let mut run = start(&one, &["land", "-m", "1", "--verify", &command]);
+    wait_until("it is being tested", || begun.exists());
+    run.kill().unwrap();
+    run.wait().unwrap();
+    fit(&two, &["land", "-m", "2", "--verify", "true"]);
+    assert_eq!(git(&s.repo, &["rev-list", "--count", "main"]), "2");
+    assert_eq!(queued(&s), 0);
+    let left = fs::read_dir(s.repo.with_file_name("proj.fit")).unwrap();
+    assert_eq!(left.count(), 2, "only the two workspaces");
+    fit(&one, &["land", "-m", "1", "--verify", "true"]);
+}
+
+#[test]
+fn land_verify_keeps_each_authors_name() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "n.txt", "n");
+    let out = fit_command(&ws, &["land", "-m", "n", "--verify", "true"])
+        .env("GIT_AUTHOR_NAME", "Agent Smith")
+        .env("GIT_AUTHOR_EMAIL", "smith@example.com")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        git(&s.repo, &["log", "-1", "--format=%an|%ae|%cn"]),
+        "Agent Smith|smith@example.com|Tester"
+    );
+}
+
+#[test]
+fn land_verify_refuses_to_overwrite_local_edits() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "b.txt", "agent\n");
+    write(&s.repo, "b.txt", "human\n");
+    fit_err(&ws, &["land", "-m", "x", "--verify", "true"], "target_busy");
+    assert_eq!(read(&s.repo, "b.txt"), "human\n");
+    assert_eq!(git(&s.repo, &["for-each-ref", "refs/fit/landed"]), "");
+}
+
+// --- background saves
+
+#[test]
+fn background_saves_are_a_net_that_undo_skips() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "f.txt", "v1");
+    fit(&ws, &["checkpoint", "-m", "v1"]);
+    let mut lost = Value::Null;
+    for v in ["draft 1", "draft 2"] {
+        write(&ws, "f.txt", v);
+        let saved = fit(&ws, &["save"]);
+        assert_eq!(saved["saved"], true);
+        lost = saved["checkpoint"]["id"].clone();
+    }
+    assert_eq!(fit(&ws, &["save"])["saved"], false);
+    let log = fit(&ws, &["log"]);
+    assert_eq!(log["hidden_saves"], 2);
+    assert_eq!(log["checkpoints"].as_array().unwrap().len(), 2);
+    let all = fit(&ws, &["log", "--all"]);
+    assert_eq!(all["checkpoints"].as_array().unwrap().len(), 4);
+
+    git(&ws, &["clean", "-fdq"]);
+    assert!(!ws.join("f.txt").exists());
+    fit(&ws, &["undo", "--to", lost.as_str().unwrap()]);
+    assert_eq!(read(&ws, "f.txt"), "draft 2");
+    fit(&ws, &["undo"]);
+    assert_eq!(read(&ws, "f.txt"), "v1");
+
+    // An explicit checkpoint of files that were already saved still counts.
+    write(&ws, "f.txt", "v3");
+    fit(&ws, &["save"]);
+    assert_eq!(fit(&ws, &["checkpoint"])["created"], true);
+    assert_eq!(fit(&ws, &["checkpoint"])["created"], false);
+    write(&ws, "f.txt", "v4");
+    fit(&ws, &["undo"]);
+    assert_eq!(read(&ws, "f.txt"), "v3");
+}
+
+#[test]
+fn undoing_a_sync_returns_to_work_that_was_only_saved() {
+    let s = Sandbox::new();
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    write(&two, "two.txt", "2");
+    fit(&two, &["land", "-m", "two"]);
+    write(&one, "one.txt", "1");
+    fit(&one, &["save"]);
+    fit(&one, &["sync"]);
+    fit(&one, &["undo"]);
+    assert_eq!(read(&one, "one.txt"), "1");
+    assert!(!one.join("two.txt").exists());
+}
+
+#[test]
+fn watch_rescues_the_main_working_tree() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    let mut watch = fit_command(&s.repo, &["watch", "--interval", "1"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let saved = |args: &[&str], n: usize| {
+        let log = fit(&s.repo, args);
+        log["checkpoints"].as_array().unwrap().len() >= n
+    };
+    write(&s.repo, "b.txt", "days of work\n");
+    write(&s.repo, "new.txt", "never added\n");
+    git(&s.repo, &["add", "b.txt"]);
+    write(&ws, "w.txt", "w");
+    wait_until("both are saved", || {
+        saved(&["log", "--main"], 2) && saved(&["log", "-w", "one", "--all"], 2)
+    });
+    fit_err(&s.repo, &["watch"], "already_watching");
+    watch.kill().unwrap();
+    watch.wait().unwrap();
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    assert_eq!(git(&s.repo, &["diff", "--cached", "--name-only"]), "b.txt");
+
+    git(&s.repo, &["reset", "-q", "--hard"]);
+    git(&s.repo, &["clean", "-fdq"]);
+    assert_eq!(read(&s.repo, "b.txt"), "b\n");
+    fit(&s.repo, &["undo", "--main"]);
+    assert_eq!(read(&s.repo, "b.txt"), "days of work\n");
+    assert_eq!(read(&s.repo, "new.txt"), "never added\n");
+    assert_eq!(git(&s.repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&s.repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+}
+
+#[test]
+fn main_can_be_restored_after_its_branch_moved() {
+    let s = Sandbox::new();
+    write(&s.repo, "b.txt", "committed\n");
+    git(&s.repo, &["commit", "-qam", "second"]);
+    write(&s.repo, "b.txt", "unsaved\n");
+    fit(&s.repo, &["save"]);
+    git(&s.repo, &["reset", "-q", "--hard", "HEAD~1"]);
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    fit(&s.repo, &["undo", "--main"]);
+    assert_eq!(read(&s.repo, "b.txt"), "unsaved\n");
+    assert_eq!(git(&s.repo, &["rev-parse", "HEAD"]), head);
+    fit_err(&s.repo, &["spawn", "_main"], "invalid_name");
+    assert_eq!(fit(&s.repo, &["list"])["workspaces"][0], Value::Null);
+}
+
+#[test]
+fn an_index_lock_left_by_a_killed_git_is_cleared() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    fs::write(s.repo.join(".git/fit/index/one.lock"), "").unwrap();
+    write(&ws, "n.txt", "n");
+    assert_eq!(fit(&ws, &["checkpoint"])["created"], true);
+}
+
+// --- conflicts
+
+#[test]
+fn a_conflict_can_be_shown_resolved_and_landed() {
+    let s = Sandbox::new();
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    write(&one, "b.txt", "from one\n");
+    write(&one, "a.txt", "ONE\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    write(&two, "b.txt", "from two\n");
+    write(&two, "a.txt", "1\n2\n3\n4\n5\n6\n7\n8\nTWO\n");
+    fit(&one, &["land", "-m", "one"]);
+    fit_err(&two, &["sync"], "conflict");
+
+    let c = fit(&two, &["conflicts"]);
+    assert_eq!(c["files"].as_array().unwrap().len(), 1);
+    let f = &c["files"][0];
+    assert_eq!(f["path"], "b.txt");
+    assert_eq!(f["base"], "b\n");
+    assert_eq!(f["target"], "from one\n");
+    assert_eq!(f["workspace"], "from two\n");
+    let merged = f["merged"].as_str().unwrap();
+    assert!(merged.contains("<<<<<<< target\nfrom one\n"), "{merged}");
+    assert!(merged.contains("from two\n>>>>>>> workspace"), "{merged}");
+    let at = c["target_commit"].as_str().unwrap();
+
+    // Meanwhile the target changes the same file again.
+    write(&one, "b.txt", "from one, revised\n");
+    fit(&one, &["land", "-m", "one again"]);
+
+    fit_err(&two, &["resolve", "--at", at, "a.txt"], "not_in_conflict");
+    write(&two, "b.txt", merged);
+    fit_err(
+        &two,
+        &["resolve", "--at", at, "b.txt"],
+        "unresolved_markers",
+    );
+    write(&two, "b.txt", "from one and two\n");
+    let r = fit(&two, &["resolve", "--at", at, "b.txt"]);
+    assert_eq!(r["behind"], 1);
+    assert_eq!(read(&two, "a.txt"), "ONE\n2\n3\n4\n5\n6\n7\n8\nTWO\n");
+
+    // The revision was not part of the resolution, so it is not lost silently.
+    fit_err(&two, &["land", "-m", "two"], "conflict");
+    let c = fit(&two, &["conflicts"]);
+    assert_eq!(c["files"][0]["target"], "from one, revised\n");
+    write(&two, "b.txt", "all of it\n");
+    let at = c["target_commit"].as_str().unwrap();
+    fit(&two, &["resolve", "--at", at, "b.txt"]);
+    fit(&two, &["land", "-m", "two"]);
+    assert_eq!(read(&s.repo, "b.txt"), "all of it\n");
+    assert_eq!(fit(&two, &["conflicts"])["files"][0], Value::Null);
+}
+
+#[test]
+fn deleted_and_binary_files_can_be_resolved() {
+    let s = Sandbox::new();
+    fs::write(s.repo.join("img"), b"\0base").unwrap();
+    git(&s.repo, &["add", "."]);
+    git(&s.repo, &["commit", "-qm", "img"]);
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    write(&one, "a.txt", "edited\n");
+    write(&one, "b.txt", "edited\n");
+    fs::write(one.join("img"), b"\0one").unwrap();
+    fit(&one, &["land", "-m", "one"]);
+    fs::remove_file(two.join("a.txt")).unwrap();
+    fs::remove_file(two.join("b.txt")).unwrap();
+    fs::write(two.join("img"), b"\0two").unwrap();
+
+    let c = fit(&two, &["conflicts"]);
+    let paths: Vec<_> = (0..3).map(|i| c["files"][i]["path"].clone()).collect();
+    assert_eq!(paths, ["a.txt", "b.txt", "img"]);
+    assert_eq!(c["files"][0]["workspace"], Value::Null);
+    assert_eq!(c["files"][0]["merged"], Value::Null);
+    assert_eq!(c["files"][2]["binary"], true);
+    let at = c["target_commit"].as_str().unwrap();
+    let e = fit_err(&two, &["resolve", "--at", at, "a.txt"], "conflict");
+    assert_eq!(e["error"]["details"]["files"][0], "b.txt");
+
+    let typo = ["resolve", "--at", at, "a.txt", "b.txt", "img", "nope"];
+    // Keep one deletion, take back the other.
+    write(&two, "b.txt", "edited\n");
+    fit_err(&two, &typo, "not_in_conflict");
+    fit(&two, &["resolve", "--at", at, "a.txt", "b.txt", "img"]);
+    fit(&two, &["land", "-m", "two"]);
+    assert!(!s.repo.join("a.txt").exists());
+    assert_eq!(read(&s.repo, "b.txt"), "edited\n");
+    assert_eq!(fs::read(s.repo.join("img")).unwrap(), b"\0two");
+}
+
+#[test]
+fn resolving_needs_a_commit_of_the_target() {
+    let s = Sandbox::new();
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    write(&one, "b.txt", "1\n");
+    write(&two, "b.txt", "2\n");
+    let own = fit(&two, &["checkpoint"]);
+    fit(&one, &["land", "-m", "one"]);
+    let id = own["checkpoint"]["id"].as_str().unwrap();
+    fit_err(
+        &two,
+        &["resolve", "--at", id, "b.txt"],
+        "wrong_target_commit",
+    );
+    assert_eq!(read(&two, "b.txt"), "2\n");
+}
+
+// --- why
+
+#[test]
+fn why_finds_the_prompt_behind_a_line() {
+    let s = Sandbox::new();
+    let out = fit(&s.repo, &["spawn", "one", "--agent", "claude"]);
+    let one = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    let two = s.spawn("two");
+    // Work by someone else lands first and moves the lines.
+    write(&two, "a.txt", "zero\n1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    fit(&two, &["land", "-m", "Add zero"]);
+
+    write(&one, "a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\nten\n");
+    fit(&one, &["save"]); // before there is an explanation
+    let first = fit(
+        &one,
+        &[
+            "checkpoint",
+            "-m",
+            "ten",
+            "--prompt",
+            "count on",
+            "--model",
+            "m1",
+            "--verify",
+            "true",
+        ],
+    );
+    write(&one, "a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\nten\neleven\n");
+    let second = fit(&one, &["checkpoint", "-m", "eleven", "--prompt", "go on"]);
+
+    let w = fit(&one, &["why", "a.txt:10"]);
+    assert_eq!(w["status"], "checkpointed");
+    assert_eq!(w["prompt"], "count on");
+    assert_eq!(w["agent"], "claude");
+    assert_ne!(
+        w["checkpoint"], first["checkpoint"]["id"],
+        "it was saved earlier"
+    );
+    write(&one, "new.txt", "unsaved\n");
+    assert_eq!(fit(&one, &["why", "new.txt:1"])["status"], "unsaved");
+    fs::remove_file(one.join("new.txt")).unwrap();
+
+    // Undoing and redoing does not hide where it came from.
+    fit(&one, &["undo", "--steps", "2"]);
+    fit(
+        &one,
+        &["undo", "--to", second["checkpoint"]["id"].as_str().unwrap()],
+    );
+    let landed = fit(&one, &["land", "-m", "Count to eleven", "--verify", "true"]);
+    for dir in [&s.repo, &one] {
+        let w = fit(dir, &["why", "a.txt:11"]);
+        assert_eq!(w["text"], "ten");
+        assert_eq!(w["status"], "landed");
+        assert_eq!(w["commit"], landed["commit"]);
+        assert_eq!(w["commit_message"], "Count to eleven");
+        assert_eq!(
+            (&w["prompt"], &w["model"]),
+            (&"count on".into(), &"m1".into())
+        );
+        assert_eq!(w["verify"]["exit_code"], 0);
+        let w = fit(dir, &["why", "a.txt:12"]);
+        assert_eq!(w["prompt"], "go on");
+        assert_eq!(w["checkpoint"], second["checkpoint"]["id"]);
+        assert_eq!(fit(dir, &["why", "a.txt:1"])["workspace"], "two");
+        assert_eq!(fit(dir, &["why", "a.txt:2"])["status"], "committed");
+    }
+
+    // It still works once the workspace is gone.
+    fit(&one, &["drop"]);
+    assert_eq!(fit(&s.repo, &["why", "a.txt:12"])["prompt"], "go on");
+    fit_err(&s.repo, &["why", "a.txt:99"], "unknown_line");
+    fit_err(&s.repo, &["why", "a.txt"], "bad_location");
+    fit_err(&s.repo, &["why", "nope.txt:1"], "unknown_file");
+}
+
+// --- workspaces that change while their landing is being tested
+
+/// Land `ws` with a test command that waits; do `meanwhile`; let it finish.
+fn land_during(s: &Sandbox, ws: &Path, meanwhile: impl FnOnce()) -> Value {
+    let go = s.repo.with_file_name("go");
+    let begun = s.repo.with_file_name("begun");
+    let command = format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done",
+        begun.display(),
+        go.display()
+    );
+    let run = start(ws, &["land", "-m", "x", "--verify", &command]);
+    wait_until("it is being tested", || begun.exists());
+    meanwhile();
+    fs::write(&go, "").unwrap();
+    let (code, json) = finish(run);
+    assert_eq!(code, 0, "{json}");
+    json
+}
+
+#[test]
+fn undoing_a_sync_during_a_landing_never_reverts_others() {
+    let s = Sandbox::new();
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    write(&one, "mine.txt", "m");
+    let mine = fit(&one, &["checkpoint", "-m", "mine"]);
+    write(&two, "theirs.txt", "t");
+    fit(&two, &["land", "-m", "theirs"]);
+    fit(&one, &["sync"]);
+    write(&one, "more.txt", "+");
+    let out = land_during(&s, &one, || {
+        let id = mine["checkpoint"]["id"].as_str().unwrap();
+        fit(&one, &["undo", "--to", id]);
+    });
+    assert!(out["warning"].as_str().unwrap().contains("run sync"));
+    write(&one, "next.txt", "n");
+    fit(&one, &["land", "-m", "next"]);
+    for file in ["mine.txt", "theirs.txt", "more.txt", "next.txt"] {
+        assert!(s.repo.join(file).exists(), "{file} was reverted");
+    }
+}
+
+#[test]
+fn a_new_workspace_of_the_same_name_is_left_alone() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "old.txt", "o");
+    let out = land_during(&s, &ws, || {
+        fit(&ws, &["drop"]);
+        s.spawn("one");
+    });
+    assert!(out["warning"].as_str().unwrap().contains("run sync"));
+    write(&ws, "new.txt", "n");
+    fit(&ws, &["land", "-m", "new"]);
+    assert!(s.repo.join("old.txt").exists() && s.repo.join("new.txt").exists());
+}
+
+#[test]
+fn syncing_during_a_landing_is_fine() {
+    let s = Sandbox::new();
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    write(&two, "theirs.txt", "t");
+    write(&one, "a.txt", "ONE\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    let out = land_during(&s, &one, || {
+        fit(&two, &["land", "-m", "theirs"]);
+        fit(&one, &["sync"]);
+    });
+    assert!(out["warning"].as_str().unwrap().contains("run sync"));
+    fit(&one, &["sync"]);
+    assert_eq!(fit(&one, &["land", "-m", "again"])["landed"], false);
+    assert_eq!(read(&s.repo, "theirs.txt"), "t");
+}
+
+#[test]
+fn many_failures_in_a_row_do_not_use_up_the_good_change() {
+    let s = Sandbox::new();
+    let spaces: Vec<PathBuf> = (0..12).map(|i| s.spawn(&format!("w{i}"))).collect();
+    let go = s.repo.with_file_name("go");
+    let begun = s.repo.with_file_name("begun");
+    // All change the same line, so none can be tested along with another.
+    let command = format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; grep -q good b.txt",
+        begun.display(),
+        go.display()
+    );
+    let mut lands = Vec::new();
+    for (i, ws) in spaces.iter().enumerate() {
+        let text = if i == 11 {
+            "good".into()
+        } else {
+            format!("bad {i}")
+        };
+        write(ws, "b.txt", &text);
+        lands.push(start(ws, &["land", "-m", "x", "--verify", &command]));
+        wait_until("it is queued", || queued(&s) == i + 1);
+    }
+    wait_until("the first is being tested", || begun.exists());
+    fs::write(&go, "").unwrap();
+    for (i, child) in lands.into_iter().enumerate() {
+        let (code, json) = finish(child);
+        assert_eq!(code, if i == 11 { 0 } else { 4 }, "{i}: {json}");
+    }
+    assert_eq!(read(&s.repo, "b.txt"), "good");
+}
+
+#[test]
+fn why_handles_unusual_file_names() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    let names = ["café.txt", "tab\there.txt", "quo\"te\\.txt", "a b.txt"];
+    for name in names {
+        write(&ws, name, "line\n");
+    }
+    fit(&ws, &["checkpoint", "--prompt", "odd names"]);
+    fit(&ws, &["land", "-m", "x"]);
+    for name in names {
+        let w = fit(&s.repo, &["why", &format!("{name}:1")]);
+        assert_eq!(w["prompt"], "odd names", "{name}");
+    }
+}
+
+#[test]
+fn a_file_against_a_directory_is_explained() {
+    let s = Sandbox::new();
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    fs::create_dir(one.join("x")).unwrap();
+    write(&one, "x/inner.txt", "i");
+    fit(&one, &["land", "-m", "directory"]);
+    write(&two, "x", "file");
+    let e = fit_err(&two, &["sync"], "conflict");
+    assert_eq!(e["error"]["details"]["files"], serde_json::json!(["x"]));
+    let c = fit(&two, &["conflicts"]);
+    assert_eq!(c["files"][0]["path"], "x");
+    assert_eq!(c["files"][0]["workspace"], "file");
+    assert_eq!(c["files"][0]["file_and_directory"], true);
+    let at = c["target_commit"].as_str().unwrap();
+    fit_err(&two, &["resolve", "--at", at, "x"], "file_and_directory");
+    // As the message says: move it, and there is no conflict any more.
+    fs::rename(two.join("x"), two.join("y")).unwrap();
+    fit(&two, &["sync"]);
+    assert_eq!(read(&two, "x/inner.txt"), "i");
+    assert_eq!(read(&two, "y"), "file");
+}
+
+#[test]
+fn conflicting_submodules_can_be_shown_and_resolved() {
+    let s = Sandbox::new();
+    // Submodules at three commits, without needing their contents.
+    let point = |dir: &Path, digit: &str| {
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let info = format!("160000,{},sub", digit.repeat(40));
+        git(dir, &["update-index", "--add", "--cacheinfo", &info]);
+    };
+    point(&s.repo, "1");
+    git(&s.repo, &["commit", "-qm", "sub"]);
+    // fit takes submodules from the files, so make real repositories.
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    for (ws, name) in [(&one, "one"), (&two, "two")] {
+        let sub = ws.join("sub");
+        git(&sub, &["init", "-q"]);
+        git(&sub, &["config", "user.name", "T"]);
+        git(&sub, &["config", "user.email", "t@example.com"]);
+        git(&sub, &["commit", "-q", "--allow-empty", "-m", name]);
+    }
+    fit(&one, &["land", "-m", "one"]);
+    let c = fit(&two, &["conflicts"]);
+    assert_eq!(c["files"][0]["path"], "sub");
+    assert_eq!(c["files"][0]["binary"], true);
+    let at = c["target_commit"].as_str().unwrap();
+    fit(&two, &["resolve", "--at", at, "sub"]);
+    fit(&two, &["land", "-m", "two"]);
+    let own = git(&two.join("sub"), &["rev-parse", "HEAD"]);
+    assert_eq!(git(&s.repo, &["rev-parse", "main:sub"]), own);
+}
+
+#[test]
+fn resolving_a_renamed_file_never_deletes_it() {
+    let s = Sandbox::new();
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    fs::rename(one.join("a.txt"), one.join("c.txt")).unwrap();
+    write(&one, "c.txt", "1\n2\n3\n4\nONE\n6\n7\n8\n9\n");
+    fit(&one, &["land", "-m", "rename"]);
+    write(&two, "a.txt", "1\n2\n3\n4\nTWO\n6\n7\n8\n9\n");
+    let c = fit(&two, &["conflicts"]);
+    assert_eq!(c["files"][0]["path"], "c.txt");
+    let at = c["target_commit"].as_str().unwrap();
+    let resolve = ["resolve", "--at", at, "c.txt"];
+    fit_err(&two, &resolve, "missing_file");
+    assert!(read(&two, "a.txt").contains("TWO"));
+    write(&two, "c.txt", "1\n2\n3\n4\nBOTH\n6\n7\n8\n9\n");
+    fs::remove_file(two.join("a.txt")).unwrap();
+    fit(&two, &resolve);
+    fit(&two, &["land", "-m", "two"]);
+    assert!(read(&s.repo, "c.txt").contains("BOTH"));
+    assert!(!s.repo.join("a.txt").exists());
+}

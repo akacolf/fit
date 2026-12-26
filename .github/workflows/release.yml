@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # A rehearsal: builds and checks the packages, and publishes nothing.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/check-install.sh
+      - install.sh
+      - Cargo.toml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      # The Linux binaries need at least the glibc they were built with, so build
+      # them on the oldest Ubuntu there is.
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable && rustup target add "$TARGET"
+      - name: Read the version, and check that a tag matches it
+        run: |
+          tag="v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          [ "$GITHUB_REF_TYPE" != tag ] || [ "$GITHUB_REF_NAME" = "$tag" ]
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+      - run: cargo test --locked
+      - name: Test without the in-process shortcuts
+        run: cargo test --locked
+        env:
+          FIT_GIT_ONLY: "1"
+      - run: cargo build --release --locked --target "$TARGET"
+      - run: |
+          name="fit-$TAG-$TARGET"
+          mkdir "$name"
+          cp "target/$TARGET/release/fit" README.md LICENSE "$name"
+          tar -czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: fit-*.tar.gz*
+          if-no-files-found: error
+
+  check:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, container: "ubuntu:22.04" }
+          - { os: ubuntu-latest, container: "debian:12" }
+          - { os: ubuntu-latest }
+          - { os: ubuntu-24.04-arm, container: "ubuntu:22.04" }
+          - { os: ubuntu-24.04-arm, container: "debian:12" }
+          - { os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    steps:
+      - if: matrix.container
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates git
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: sh .github/scripts/check-install.sh "$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)" dist
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "docs/releases/$TAG.md" dist/* install.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}

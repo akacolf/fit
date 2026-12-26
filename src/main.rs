@@ -1,16 +1,22 @@
 mod commands;
+mod conflicts;
 mod error;
 mod git;
+mod queue;
 mod repo;
+mod verify;
+mod watch;
+mod why;
 
 use clap::{Args, Parser, Subcommand};
-use commands::{CheckpointArgs, Report, Spawn};
-use error::Result;
-use repo::Repo;
+use commands::{CheckpointArgs, Land, Report, Spawn};
+use error::{Error, Result};
+use repo::{Repo, Workspace};
 use serde_json::json;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 /// Version control for coding agents, on top of git.
 #[derive(Parser)]
@@ -33,6 +39,16 @@ struct Target {
     /// Workspace name [default: the one you are in]
     #[arg(short, long)]
     workspace: Option<String>,
+}
+
+/// Like `Target`, for commands that also work on the main working tree.
+#[derive(Args)]
+struct Place {
+    #[command(flatten)]
+    target: Target,
+    /// Use what `save` and `watch` recorded of the main working tree
+    #[arg(long, conflicts_with = "workspace")]
+    main: bool,
 }
 
 #[derive(Subcommand)]
@@ -78,19 +94,30 @@ enum Cmd {
     /// Show a workspace's checkpoints
     Log {
         #[command(flatten)]
-        target: Target,
+        place: Place,
         #[arg(short = 'n', long, default_value_t = 50)]
         limit: usize,
+        /// Include background saves
+        #[arg(long)]
+        all: bool,
     },
     /// Go back to an earlier state; can itself be undone
     Undo {
         #[command(flatten)]
-        target: Target,
+        place: Place,
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
         steps: u16,
         /// Go to this checkpoint instead
         #[arg(long, value_name = "CHECKPOINT", conflicts_with = "steps")]
         to: Option<String>,
+    },
+    /// Save the working tree you are in, as a safety net that undo skips
+    Save,
+    /// Keep saving all workspaces and the main working tree until stopped
+    Watch {
+        /// Seconds between looks
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..))]
+        interval: u64,
     },
     /// Show everything a workspace changed since its base
     Diff {
@@ -104,6 +131,27 @@ enum Cmd {
         #[command(flatten)]
         target: Target,
     },
+    /// Show both sides of every conflict with the target branch
+    Conflicts {
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Sync, keeping the workspace's version of files you have merged by hand
+    Resolve {
+        #[command(flatten)]
+        target: Target,
+        /// The target commit you merged with, as shown by `conflicts`
+        #[arg(long, value_name = "COMMIT")]
+        at: String,
+        /// Files, relative to the top of the workspace
+        #[arg(required = true)]
+        files: Vec<String>,
+    },
+    /// Show the agent, prompt and test run behind a line
+    Why {
+        #[arg(value_name = "FILE:LINE")]
+        spot: String,
+    },
     /// Turn the workspace's changes into one commit on its target branch
     Land {
         #[command(flatten)]
@@ -113,6 +161,17 @@ enum Cmd {
         /// Refuse unless exactly these files passed checkpoint --verify
         #[arg(long)]
         verified: bool,
+        /// Run this on the merged result first, and land only if it passes
+        #[arg(long, value_name = "COMMAND", conflicts_with = "verified")]
+        verify: Option<String>,
+        /// Seconds before a --verify run is stopped and counts as failed
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            default_value_t = 1800,
+            requires = "verify"
+        )]
+        verify_timeout: u64,
     },
     /// Remove a workspace, keeping its checkpoints
     Drop {
@@ -121,10 +180,16 @@ enum Cmd {
     },
 }
 
-fn run(command: Cmd) -> Result<Report> {
+fn run(command: Cmd, as_json: bool) -> Result<Report> {
     let cwd = std::env::current_dir()?;
     let repo = Repo::discover(&cwd)?;
     let pick = |t: Target| repo.select(t.workspace.as_deref());
+    let main_tree = || {
+        repo.main_tree()?
+            .ok_or_else(|| Error::new("no_main_tree", "there is no main working tree to save"))
+    };
+    let find =
+        |p: Place| -> Result<Workspace> { if p.main { main_tree() } else { pick(p.target) } };
     match command {
         Cmd::Spawn {
             name,
@@ -164,8 +229,22 @@ fn run(command: Cmd) -> Result<Report> {
                 verify,
             },
         ),
-        Cmd::Log { target, limit } => commands::log(&repo, &pick(target)?, limit),
-        Cmd::Undo { target, steps, to } => commands::undo(&repo, &pick(target)?, steps.into(), to),
+        Cmd::Log { place, limit, all } => commands::log(&repo, &find(place)?, limit, all),
+        Cmd::Undo { place, steps, to } => commands::undo(&repo, &find(place)?, steps.into(), to),
+        Cmd::Save => {
+            let here = if repo.cwd_top == repo.root {
+                main_tree()?
+            } else {
+                pick(Target { workspace: None })?
+            };
+            watch::save(&repo, &here)
+        }
+        Cmd::Watch { interval } => watch::watch(&repo, Duration::from_secs(interval), as_json),
+        Cmd::Conflicts { target } => conflicts::show(&repo, &pick(target)?),
+        Cmd::Resolve { target, at, files } => {
+            conflicts::resolve(&repo, &pick(target)?, &at, &files)
+        }
+        Cmd::Why { spot } => why::why(&repo, &cwd, &spot),
         Cmd::Diff { target } => commands::diff(&repo, &pick(target)?),
         Cmd::Overlaps => commands::overlaps(&repo),
         Cmd::Sync { target } => commands::sync(&repo, &pick(target)?),
@@ -173,14 +252,25 @@ fn run(command: Cmd) -> Result<Report> {
             target,
             message,
             verified,
-        } => commands::land(&repo, &pick(target)?, &message, verified),
+            verify,
+            verify_timeout,
+        } => commands::land(
+            &repo,
+            &pick(target)?,
+            Land {
+                message,
+                verified,
+                verify,
+                timeout_secs: verify_timeout,
+            },
+        ),
         Cmd::Drop { target } => commands::drop_workspace(&repo, &pick(target)?),
     }
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let (out, code) = match run(cli.command) {
+    let (out, code) = match run(cli.command, cli.json) {
         Ok(r) if cli.json => {
             let mut value = r.json;
             value["ok"] = json!(true);

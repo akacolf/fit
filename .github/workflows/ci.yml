@@ -21,3 +21,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: Test without the in-process shortcuts
+        run: cargo test --locked
+        env:
+          FIT_GIT_ONLY: "1"

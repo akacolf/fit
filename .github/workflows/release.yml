@@ -70,7 +70,7 @@ jobs:
     container: ${{ matrix.container }}
     steps:
       - if: matrix.container
-        run: apt-get update && apt-get install -y --no-install-recommends git
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates git
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:

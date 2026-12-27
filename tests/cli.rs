@@ -1971,6 +1971,12 @@ fn the_checkout_for_tests_is_reused_and_clean() {
         fit(&ws, &["land", "-m", "n", "--verify", clean])["landed"],
         true
     );
+    // One that a killed fit left goes, although there is an idle one to use.
+    let old = s.repo.with_file_name("proj.fit").join("_verify-1-1");
+    fs::create_dir(&old).unwrap();
+    write(&ws, "k.txt", "k");
+    fit(&ws, &["land", "-m", "k", "--verify", "true"]);
+    assert!(!old.exists());
     assert_eq!(test_sites(&s), site);
 
     // A broken one is replaced.

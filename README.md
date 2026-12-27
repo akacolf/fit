@@ -175,7 +175,7 @@ the same time, so they should not need the same port or database.
 - The checkout is kept for the next landing, in `../<repo>.fit/_verify-*`, because
   writing all files again is slow. Before every run it is cleaned and all files get a
   new time, so build tools cannot mistake old output for current. Dropping the last
-  workspace removes it.
+  workspace removes it. One that a killed fit left behind goes at the next such landing.
 - When changes were tested together, the commits in between were not tested one by
   one. Every state the branch itself pointed at was.
 - This covers landings with a test. `fit land` without one and `git commit` still
@@ -325,7 +325,8 @@ fit pull                                                # get the merged result
   none: that nothing failed does not mean that something was tested. While some are
   still running, `--watch` waits, and without it the `state` is `pending`.
 - `pr merge --delete-branch` keeps a branch that has newer commits, or that another
-  pull request is to be merged into.
+  pull request is to be merged into. If it deletes that one, it also deletes your local branch
+  of the same name, unless a workspace uses it or it has commits that were not merged.
 - With a remote called `upstream`, the commands are about that repository. Choose
   another one with `--repo OWNER/NAME`.
 - For GitHub Enterprise, set `GH_ENTERPRISE_TOKEN`. Other forges are not supported;

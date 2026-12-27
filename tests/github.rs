@@ -874,6 +874,46 @@ fn a_branch_with_later_commits_is_not_deleted() {
 }
 
 #[test]
+fn the_local_branch_of_a_merge_goes_too_if_nothing_needs_it() {
+    let s = Sandbox::new();
+    let has = |name: &str| !git(&s.repo, &["branch", "--list", name]).is_empty();
+    git(&s.repo, &["switch", "-q", "-c", "x"]);
+    let tip = s.commit("x.txt", "x\n");
+    let mut merged = pull(7, "x");
+    merged["merged_at"] = "2026-01-01".into();
+    merged["merge_commit_sha"] = "b".repeat(40).into();
+    merged["head"]["sha"] = tip.clone().into();
+    s.answer("GET repos/o/n/pulls/7", 200, merged);
+    let head = json!({ "object": { "sha": tip } });
+    s.answer("GET repos/o/n/git/ref/heads/x", 200, head);
+    s.answer("DELETE repos/o/n/git/refs/heads/x", 204, Value::Null);
+    s.list("repos/o/n/pulls?state=open&base=x", json!([]));
+    let merge = || s.fit(&["pr", "merge", "7", "--delete-branch"]);
+    let kept = |why: &str| {
+        let out = merge();
+        assert_eq!(out["branch_deleted"], true);
+        let because = out["local_branch"]["kept_because"].as_str().unwrap();
+        assert!(because.contains(why), "{because}");
+        assert!(has("x"));
+    };
+    kept("is checked out");
+    s.commit("later.txt", "later\n");
+    git(&s.repo, &["switch", "-q", "main"]);
+    kept("not merged");
+    git(&s.repo, &["branch", "-f", "x", &tip]);
+    s.fit(&["spawn", "one", "--onto", "x"]);
+    kept("workspaces land");
+    s.fit(&["drop", "-w", "one"]);
+
+    // Although no other branch has its commit, as after a squash.
+    let out = merge();
+    assert_eq!(out["local_branch"]["deleted"], true);
+    assert_eq!(out["local_branch"]["commit"], tip);
+    assert!(!has("x") && has("main"));
+    assert_eq!(merge()["local_branch"]["deleted"], false);
+}
+
+#[test]
 fn a_merge_is_only_reported_when_it_happened() {
     let s = Sandbox::new();
     let mut unknown = pull(7, "x");

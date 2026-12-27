@@ -411,7 +411,8 @@ files keep the times they have there. `land --verify` always
 gives the files it tests a new time.
 
 fit reads and writes repositories itself, with [libgit2](https://libgit2.org) and code of
-its own. It only starts git to talk to remotes and for `fit git`.
+its own. It talks to remotes with `curl` and `ssh`, and uses the passwords that git's
+credential helpers keep. Only `fit git` starts git.
 
 ## Good to know
 

@@ -3,6 +3,7 @@
 use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
 use crate::git::{Expect, Git, text};
+use crate::net;
 use crate::remote::{REMOTE_LOCK, branch_or_default, pick_remote};
 use crate::repo::Repo;
 use crate::sign;
@@ -165,7 +166,7 @@ pub fn change(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
         }
     };
     if let Some(remote) = &remote {
-        push(repo, remote, &format!("{full}:{full}"), &args.name)?;
+        push(repo, remote, true, &args.name)?;
     }
     let mut shown = format!(
         "{} {} at {}",
@@ -198,7 +199,7 @@ fn delete(
         ));
     }
     if let Some(remote) = &remote {
-        push(repo, remote, &format!(":{full}"), name)?;
+        push(repo, remote, false, name)?;
     }
     if existing.is_some() {
         repo.git.delete_ref(full, None)?;
@@ -216,26 +217,27 @@ fn delete(
     )
 }
 
-fn push(repo: &Repo, remote: &str, what: &str, name: &str) -> Result<()> {
+/// Create a tag on a remote as it is here, or delete it there.
+fn push(repo: &Repo, remote: &str, create: bool, name: &str) -> Result<()> {
     let _lock = repo.lock(REMOTE_LOCK)?;
-    let out = repo
-        .git
-        .remote_output(&["push", "--porcelain", "--", remote, what])?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let rejected = text(&out.stdout).lines().any(|l| l.starts_with('!'));
-    Err(Error::new(
-        if rejected {
-            "push_rejected"
-        } else {
-            "remote_failed"
-        },
-        format!(
-            "{remote} did not accept the change to tag '{name}': {}",
-            text(&out.stderr)
-        ),
-    ))
+    let full = format!("refs/tags/{name}");
+    // The tag's own object if it has one, and not the commit it points to.
+    let new = create.then(|| repo.git.with(|r| Ok(r.refname_to_id(&full)?.to_string())));
+    let new = new.transpose()?;
+    let change = net::Change {
+        new: new.as_deref(),
+        name: &full,
+        lease: None,
+    };
+    net::push(&repo.git, remote, &change)
+        .map(drop)
+        .map_err(|e| {
+            let message = format!(
+                "{remote} did not accept the change to tag '{name}': {}",
+                e.message
+            );
+            Error::new(e.code, message)
+        })
 }
 
 #[cfg(test)]

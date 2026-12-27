@@ -9,7 +9,8 @@
 use crate::commands::{Report, in_parallel, report, short};
 use crate::conflicts::Settled;
 use crate::error::{Error, Result};
-use crate::git::{By, Merge, text};
+use crate::git::{By, Merge};
+use crate::net;
 use crate::repo::Repo;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -245,25 +246,15 @@ fn delete_there(repo: &Repo, remote: &str, name: &str, force: bool) -> Result<St
     }
     let _lock = repo.lock(REMOTE_LOCK)?;
     // Not if someone has pushed to it since we looked.
-    let lease = format!("--force-with-lease={theirs}:{tip}");
-    let args = [
-        "push",
-        "--quiet",
-        &lease,
-        "--",
-        remote,
-        &format!(":{theirs}"),
-    ];
-    let out = repo.git.remote_output(&args)?;
-    if !out.status.success() {
-        return Err(Error::new(
-            "push_rejected",
-            format!(
-                "'{name}' was not deleted on {remote}: {}",
-                text(&out.stderr)
-            ),
-        ));
-    }
+    let change = net::Change {
+        new: None,
+        name: &theirs,
+        lease: Some(&tip),
+    };
+    net::push(&repo.git, remote, &change).map_err(|e| {
+        let message = format!("'{name}' was not deleted on {remote}: {}", e.message);
+        Error::new(e.code, message)
+    })?;
     Ok(tip)
 }
 
@@ -404,16 +395,12 @@ fn tracked(repo: &Repo, remote: &str) -> Result<BTreeMap<String, String>> {
         .collect())
 }
 
-pub fn fetch(repo: &Repo, remote: Option<String>, prune: bool) -> Result<Report> {
+pub fn fetch(repo: &Repo, remote: Option<String>, prune: bool, unshallow: bool) -> Result<Report> {
     let remote = pick_remote(repo, remote, &[])?;
     let _lock = repo.lock(REMOTE_LOCK)?;
     let before = tracked(repo, &remote)?;
-    let mut args = vec!["fetch", "--quiet", "--no-write-fetch-head"];
-    if prune {
-        args.push("--prune");
-    }
-    args.extend(["--", &remote]);
-    repo.git.remote(&args)?;
+    let depth = if unshallow { net::ALL } else { 0 };
+    net::fetch(&repo.git, &remote, &[], prune, depth)?;
     let after = tracked(repo, &remote)?;
 
     let mut text = String::new();
@@ -579,25 +566,19 @@ pub fn fetch_one(repo: &Repo, remote: &str, theirs: &str, name: &str) -> Result<
     // and FETCH_HEAD is shared with everyone. So fetch into a ref of our own.
     let temporary = format!("refs/fit/fetch/{}", std::process::id());
     let _lock = repo.lock(REMOTE_LOCK)?;
-    repo.git
-        .remote(&[
-            "fetch",
-            "--quiet",
-            "--no-write-fetch-head",
-            "--",
-            remote,
-            &format!("+{theirs}:{temporary}"),
-        ])
-        .map_err(|e| {
-            if e.message.contains("couldn't find remote ref") {
-                Error::new("unknown_branch", format!("{remote} has no branch '{name}'"))
-            } else {
-                e
-            }
-        })?;
-    let id = repo.git.commit_id(&temporary);
+    net::fetch(
+        &repo.git,
+        remote,
+        &[&format!("+{theirs}:{temporary}")],
+        false,
+        0,
+    )?;
+    let id = repo
+        .git
+        .commit_id(&temporary)
+        .map_err(|_| Error::new("unknown_branch", format!("{remote} has no branch '{name}'")))?;
     repo.git.delete_ref(&temporary, None)?;
-    id
+    Ok(id)
 }
 
 /// The settings that say where a branch is pushed to.
@@ -630,54 +611,34 @@ pub fn push(
     let renamed = to != branch;
     let theirs = format!("refs/heads/{to}");
     let lock = repo.lock(REMOTE_LOCK)?;
-    let args = [
-        "push",
-        "--porcelain",
-        "--",
-        &remote,
-        &format!("{tip}:{theirs}"),
-    ];
-    let out = repo.git.remote_output(&args)?;
-    // "<flag>\t<from>:<to>\t<summary>", possibly among the output of hooks.
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let sent = format!("{tip}:{theirs}");
-    let status = stdout.lines().find_map(|line| {
-        let mut fields = line.splitn(3, '\t');
-        let flag = fields.next()?;
-        (fields.next()? == sent).then(|| (flag, fields.next().unwrap_or_default()))
-    });
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim_end().to_string();
-        let details = json!({ "branch": branch, "to": to, "remote": remote, "output": stderr });
+    let change = net::Change {
+        new: Some(&tip),
+        name: &theirs,
+        lease: None,
+    };
+    let pushed = net::push(&repo.git, &remote, &change).map_err(|e| {
+        let details = json!({
+            "branch": branch, "to": to, "remote": remote, "output": e.message,
+        });
         // `pull` gets the branch's upstream, which is not where this was going.
         let advice = if renamed {
             format!("choose another name, or push {to} itself")
         } else {
             format!("run fit pull {branch}")
         };
-        return Err(match status {
-            Some(("!", why)) if why.contains("(fetch first)") || why.contains("(non-fast-forward)") => {
-                Error::new(
-                    "behind_remote",
-                    format!(
-                        "nothing was pushed: {to} on {remote} has commits that {branch} lacks; {advice}"
-                    ),
-                )
-            }
-            Some(("!", why)) => Error::new(
-                "push_rejected",
-                format!("nothing was pushed: {why}\n{stderr}"),
+        let message = match e.code {
+            "behind_remote" => format!(
+                "nothing was pushed: {to} on {remote} has commits that {branch} lacks; {advice}"
             ),
-            _ => Error::new("remote_failed", format!("nothing was pushed: {stderr}")),
-        }
-        .with(details));
-    }
+            _ => format!("nothing was pushed: {}", e.message),
+        };
+        Error::new(e.code, message).with(details)
+    })?;
     if !renamed {
         set_upstream(repo, &branch, &remote)?;
     }
     drop(lock);
 
-    let pushed = status.is_none_or(|(flag, _)| flag != "=");
     let mut text = if renamed {
         let done = if pushed { "pushed" } else { "already there:" };
         format!("{done} {branch} as {to} on {remote} at {}", short(&tip))

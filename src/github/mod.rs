@@ -543,6 +543,25 @@ pub fn remote_for(repo: &Repo, site: &Site) -> Result<String> {
     ))
 }
 
+/// A token for this host that is meant for GitHub, to fetch and push with. A variable does
+/// not say which server it is for, so only GitHub itself gets it.
+pub fn own_token(host: &str) -> Option<String> {
+    if host == "github.com" || host.ends_with(".ghe.com") {
+        let tokens = ["GH_TOKEN", "GITHUB_TOKEN"].map(|name| std::env::var(name).ok());
+        let mut tokens = tokens.into_iter().flatten().map(|t| t.trim().to_string());
+        if let Some(token) = tokens.find(|t| !t.is_empty()) {
+            return Some(token);
+        }
+    }
+    let out = Command::new("gh")
+        .args(["auth", "token", "--hostname", host])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let token = crate::git::text(&out.stdout);
+    (out.status.success() && !token.is_empty()).then_some(token)
+}
+
 /// A token from the environment, from GitHub's own command line, or as a last
 /// resort the one that git pushes with.
 fn find_token(host: &str) -> Result<Option<String>> {
@@ -576,13 +595,7 @@ fn find_token(host: &str) -> Result<Option<String>> {
         return Ok(None); // whatever git has may be for another kind of server
     }
     let git = crate::git::Git::at(std::env::current_dir()?);
-    let asked = format!("protocol=https\nhost={host}\n\n");
-    let found = git.credential(asked.as_bytes()).unwrap_or_default();
-    Ok(found
-        .lines()
-        .find_map(|line| line.strip_prefix("password="))
-        .filter(|token| usable(token))
-        .map(String::from))
+    Ok(crate::credential::password(&git, host).filter(|token| usable(token)))
 }
 
 /// Other people wrote most of this. Keep it from steering the terminal.

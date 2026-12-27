@@ -1,6 +1,7 @@
 //! The hooks that people have set up for git, run the way git runs them.
 
 use crate::error::{Error, Result};
+use crate::git::text;
 use git2::Repository;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -30,14 +31,34 @@ fn top(repo: &Repository) -> &Path {
 /// Run a hook with `input`. `true` if it passed, or if there is none.
 /// What it prints goes to standard error, as our own output is for programs to read.
 pub fn run(repo: &Repository, name: &str, args: &[&str], input: &str) -> Result<bool> {
+    call(repo, name, args, input, false).map(|(passed, _)| passed)
+}
+
+/// Run a hook, and also return what it said.
+pub fn ask(repo: &Repository, name: &str, args: &[&str], input: &str) -> Result<(bool, String)> {
+    call(repo, name, args, input, true)
+}
+
+fn call(
+    repo: &Repository,
+    name: &str,
+    args: &[&str],
+    input: &str,
+    listen: bool,
+) -> Result<(bool, String)> {
     let Some(hook) = find(repo, name) else {
-        return Ok(true);
+        return Ok((true, String::new()));
     };
     let start = |mut cmd: Command| -> std::io::Result<Child> {
         cmd.args(args)
             .current_dir(top(repo))
             .stdin(Stdio::piped())
             .stdout(std::io::stderr())
+            .stderr(if listen {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            })
             .spawn()
     };
     let mut child = match start(Command::new(&hook)) {
@@ -60,7 +81,8 @@ pub fn run(repo: &Repository, name: &str, args: &[&str], input: &str) -> Result<
         Err(e) if e.kind() != ErrorKind::BrokenPipe => return Err(e.into()),
         _ => {}
     }
-    Ok(child.wait()?.success())
+    let out = child.wait_with_output()?;
+    Ok((out.status.success(), text(&out.stderr)))
 }
 
 /// Change refs, telling the hook that wants to know. Each change is the name with

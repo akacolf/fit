@@ -4,6 +4,7 @@ use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
 use crate::files;
 use crate::git::{By, Expect, Git};
+use crate::net;
 use crate::repo::{Kind, Repo};
 use serde_json::{Value, json};
 use std::fs;
@@ -136,13 +137,9 @@ pub fn clone(cwd: &Path, args: Clone) -> Result<Report> {
         None => directory_for(&args.url)
             .ok_or_else(|| Error::new("bad_arguments", "say which directory to clone into"))?,
     };
-    let mut all = vec!["clone".to_string(), "--quiet".into()];
-    all.extend(args.branch.map(|b| format!("--branch={b}")));
-    all.extend(args.depth.map(|d| format!("--depth={d}")));
-    all.extend(["--".into(), args.url.clone(), dir.clone()]);
-    let all: Vec<&str> = all.iter().map(String::as_str).collect();
-    Git::at(cwd).remote(&all)?;
-    let path = fs::canonicalize(cwd.join(dir))?;
+    let path = cwd.join(dir);
+    net::clone(cwd, &args.url, &path, args.branch.as_deref(), args.depth)?;
+    let path = fs::canonicalize(path)?;
     let git = Git::at(&path);
     let commit = git.commit_id("HEAD").ok();
     let mut shown = format!("cloned into {}", path.display());

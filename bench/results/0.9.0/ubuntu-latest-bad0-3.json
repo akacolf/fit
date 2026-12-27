@@ -1,0 +1,90 @@
+{
+  "about": {
+    "fit": "fit 0.9.0",
+    "fit_sha256": "cf4739ad2847cdaea771f0b51df5cb806c39d17437195a348180fc3948140028",
+    "git": "git version 2.56.1",
+    "jj": "jj 0.48.0-7c41378fabc3603d72c4b77fc3ab77cc0aab1412",
+    "system": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43",
+    "machine": "x86_64",
+    "cpus": 4,
+    "load": 0.7,
+    "started": "2026-12-27T22:08:27Z",
+    "test_seconds": 1,
+    "bad": 0,
+    "run": "https://github.com/akacolf/fit/actions/runs/52178854651"
+  },
+  "rows": [
+    {
+      "strategy": "git: rebase, test, retry if main moved",
+      "agents": 1,
+      "landed": 1,
+      "seconds": 1.0,
+      "test_runs": 1,
+      "main_states": 1,
+      "broken_states": 0
+    },
+    {
+      "strategy": "git: one at a time under a lock",
+      "agents": 1,
+      "landed": 1,
+      "seconds": 1.0,
+      "test_runs": 1,
+      "main_states": 1,
+      "broken_states": 0
+    },
+    {
+      "strategy": "jj: one at a time under a lock",
+      "agents": 1,
+      "landed": 1,
+      "seconds": 1.1,
+      "test_runs": 1,
+      "main_states": 1,
+      "broken_states": 0
+    },
+    {
+      "strategy": "fit land --verify",
+      "agents": 1,
+      "landed": 1,
+      "seconds": 1.1,
+      "test_runs": 1,
+      "main_states": 1,
+      "broken_states": 0
+    },
+    {
+      "strategy": "git: rebase, test, retry if main moved",
+      "agents": 20,
+      "landed": 20,
+      "seconds": 20.8,
+      "test_runs": 210,
+      "main_states": 20,
+      "broken_states": 0
+    },
+    {
+      "strategy": "git: one at a time under a lock",
+      "agents": 20,
+      "landed": 20,
+      "seconds": 20.4,
+      "test_runs": 20,
+      "main_states": 20,
+      "broken_states": 0
+    },
+    {
+      "strategy": "jj: one at a time under a lock",
+      "agents": 20,
+      "landed": 20,
+      "seconds": 21.6,
+      "test_runs": 20,
+      "main_states": 20,
+      "broken_states": 0
+    },
+    {
+      "strategy": "fit land --verify",
+      "agents": 20,
+      "landed": 20,
+      "seconds": 2.3,
+      "test_runs": 2,
+      "main_states": 2,
+      "broken_states": 0
+    }
+  ]
+}

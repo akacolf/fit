@@ -6,14 +6,17 @@
     bench/bench.py lose    # what survives a wiped working tree?
     bench/bench.py kill    # what survives kill -9 during a landing?
     bench/bench.py scale   # how long do commands take in a big repository?
+    bench/bench.py summary results/*.json   # medians of several runs of land
 
 Needs only Python 3, git and fit; Jujutsu is included if there is a `jj`.
 No AI is involved: the agents are scripts, so anyone can repeat this.
 """
 
 import argparse
+import hashlib
 import json
 import os
+import platform
 import random
 import re
 import resource
@@ -472,6 +475,46 @@ def bench_scale(opts):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def about(opts):
+    """What a result needs for someone else to judge or repeat it."""
+    def version(*args):
+        return run(ROOT, *args).stdout.strip()
+
+    return {
+        "fit": version(opts.fit, "--version"),
+        "fit_sha256": hashlib.sha256(Path(opts.fit).read_bytes()).hexdigest(),
+        "git": version("git", "--version"),
+        "jj": version(opts.jj, "--version") if opts.jj else None,
+        "system": platform.platform(), "machine": platform.machine(),
+        "cpus": os.cpu_count(), "load": round(os.getloadavg()[0], 1),
+        "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "test_seconds": opts.test_seconds, "bad": opts.bad,
+        "run": os.environ.get("BENCH_RUN"),
+    }
+
+
+def summary(files):
+    """Medians and ranges of `land`, by system, over all result files."""
+    groups = {}
+    for file in files:
+        data = json.loads(Path(file).read_text())
+        for r in data["rows"]:
+            key = (data["about"]["system"].split("-")[0], r["agents"], data["about"]["bad"])
+            groups.setdefault(key, {}).setdefault(r["strategy"], []).append(r)
+    for (system, agents, bad), ways in sorted(groups.items()):
+        print(f"\n{system}, {agents} agents, {bad} failing\n")
+        print("| Strategy | Runs | Landed | Time, median | Time, range | Test runs, median "
+              "| Test runs, range | Broken states |")
+        print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for way, rows in ways.items():
+            took = [r["seconds"] for r in rows]
+            runs = [r["test_runs"] for r in rows]
+            landed = "/".join(map(str, sorted({r["landed"] for r in rows})))
+            print(f"| {way} | {len(rows)} | {landed} | {statistics.median(took):.1f} s "
+                  f"| {min(took):.1f}-{max(took):.1f} s | {statistics.median(runs):g} "
+                  f"| {min(runs)}-{max(runs)} | {sum(r['broken_states'] for r in rows)} |")
+
+
 def show(rows, header):
     if header:
         print("| " + " | ".join(k.replace("_", " ") for k in rows[0]) + " |")
@@ -482,7 +525,8 @@ def show(rows, header):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    p.add_argument("what", choices=["land", "break", "lose", "kill", "scale"])
+    p.add_argument("what", choices=["land", "break", "lose", "kill", "scale", "summary"])
+    p.add_argument("results", nargs="*", help="files written with --json (summary)")
     p.add_argument("--fit", default=str(ROOT / "target/release/fit"))
     p.add_argument("--jj", default=shutil.which("jj"))
     p.add_argument("--agents", type=int, nargs="+", default=[1, 5, 20])
@@ -493,12 +537,15 @@ def main():
     p.add_argument("--files", type=int, default=20000, help="size of the repository (scale)")
     p.add_argument("--json", help="also write the results to this file")
     opts = p.parse_args()
+    if opts.what == "summary":
+        return summary(opts.results)
     opts.fit = str(Path(opts.fit).resolve())
     if opts.jj:
         opts.jj = str(Path(opts.jj).resolve())
+    info = about(opts) if opts.json else None
     rows = globals()[f"bench_{opts.what}"](opts)
     if opts.json:
-        Path(opts.json).write_text(json.dumps(rows, indent=2) + "\n")
+        Path(opts.json).write_text(json.dumps({"about": info, "rows": rows}, indent=2) + "\n")
 
 
 if __name__ == "__main__":

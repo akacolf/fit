@@ -8,16 +8,17 @@ lands as one clean git commit, tested together with everything that landed
 before it. Your remote, CI and pull requests work as before, because underneath
 it is still a normal git repository.
 
-20 agents landing at the same moment, with a test suite that takes one second:
+20 agents landing at the same moment, with a test suite that takes one second. fit 0.9.0,
+medians of five Linux machines:
 
 | | Time | Test runs |
 | --- | ---: | ---: |
-| git: rebase, test, retry if main moved | 143 s | 210 |
-| git: one at a time under a lock | 48 s | 20 |
-| Jujutsu: one at a time under a lock | 37 s | 20 |
-| `fit land --verify` | 18 s | 2 |
+| git: rebase, test, retry if main moved | 20.8 s | 210 |
+| git: one at a time under a lock | 20.7 s | 20 |
+| Jujutsu: one at a time under a lock | 21.6 s | 20 |
+| `fit land --verify` | 2.3 s | 2 |
 
-[How this was measured, and where fit is slower](bench/README.md).
+[How this was measured, the raw data, and where fit is slower](bench/README.md).
 
 > **Status: early.** The commands and JSON output may change before 1.0.
 

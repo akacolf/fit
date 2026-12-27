@@ -14,7 +14,9 @@ still change before 1.0, so this is a good time to say what gets in your way.
 Remove private paths, names and tokens first: issues are public.
 
 **If the bug is a security problem**, such as leaked credentials or running a command that it should
-not, do not put the details in an issue. Open one that only asks for a private way to send them.
+not, do not open an issue.
+[Report it privately](https://github.com/akacolf/fit/security/advisories/new) instead: only you and
+the maintainers can see that.
 
 A case where fit loses work, or where you had to go back to git because fit could not do
 something, is always worth an issue.

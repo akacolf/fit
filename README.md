@@ -35,7 +35,7 @@ This checks the download's SHA-256 and puts `fit` in `~/.local/bin`. To choose a
 `FIT_INSTALL_DIR` for `sh`:
 
 ```sh
-curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.5.0 sh
+curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.6.0 sh
 ```
 
 You can also download a binary from the

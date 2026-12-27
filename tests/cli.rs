@@ -450,7 +450,11 @@ fn everyday_commands_start_few_git_processes() {
     let s = Sandbox::new();
     let ws = s.spawn("one");
     write(&ws, "x.txt", "x");
+    // Git writes the index again as long as a file is as new as the index, in seconds.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
     assert_eq!(git_processes(&s, &ws, &["checkpoint"]), 1);
+    // The first save without a change also has git store the trees, once.
+    assert_eq!(git_processes(&s, &ws, &["checkpoint"]), 2);
     assert_eq!(git_processes(&s, &ws, &["checkpoint"]), 1);
     assert_eq!(git_processes(&s, &ws, &["list"]), 1);
     assert_eq!(git_processes(&s, &ws, &["overlaps"]), 1);

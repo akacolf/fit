@@ -4,7 +4,7 @@ use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
 use crate::git::{Expect, Git, text};
 use crate::net;
-use crate::remote::{REMOTE_LOCK, branch_or_default, pick_remote};
+use crate::remote::{REMOTE_LOCK, default_branch, pick_remote};
 use crate::repo::Repo;
 use crate::sign;
 use crate::store;
@@ -157,7 +157,7 @@ pub fn change(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
                 Some(id) => id,
                 None => {
                     let how = "say what to tag with --at <commit>";
-                    repo.branch_tip(&branch_or_default(repo, cwd, None, how)?)?
+                    repo.branch_tip(&default_branch(repo, cwd, how)?)?
                 }
             };
             let target = match &args.message {

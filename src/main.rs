@@ -44,7 +44,6 @@ use clap::{Args, Parser, Subcommand};
 use commands::{CheckpointArgs, Land, Report, Spawn};
 use conflicts::Choice;
 use error::{Error, Result};
-use remote::NAME_IT;
 use repo::{Outside, Repo, Workspace};
 use serde_json::json;
 use std::io::Write;
@@ -931,7 +930,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
         } => check::check(
             &repo,
             &Check {
-                branch: remote::branch_or_default(&repo, &cwd, branch, NAME_IT)?,
+                branch: remote::branch_or_default(&repo, &cwd, branch)?,
                 command: match verify {
                     Some(command) => command,
                     None => repo.git.config(settings::VERIFY)?.ok_or_else(|| {

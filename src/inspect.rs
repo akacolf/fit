@@ -6,7 +6,7 @@ use crate::files;
 use crate::git::{Git, letters, patch};
 use crate::history;
 use crate::limit;
-use crate::remote::{NAME_IT, branch_or_default, distance};
+use crate::remote::{branch_or_default, distance};
 use crate::repo::Repo;
 use crate::store;
 use serde_json::{Value, json};
@@ -191,7 +191,7 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
     let here = Git::at(&repo.cwd_top);
     let range = match args.range {
         Some(range) => range,
-        None => match branch_or_default(repo, cwd, None, NAME_IT) {
+        None => match branch_or_default(repo, cwd, None) {
             Ok(branch) => repo.branch_tip(&branch)?,
             Err(_) => here.commit_id("HEAD")?,
         },

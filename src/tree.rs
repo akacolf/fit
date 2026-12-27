@@ -4,7 +4,7 @@
 use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
 use crate::git::{By, Expect, Git, text};
-use crate::remote::{NAME_IT, branch_or_default};
+use crate::remote::{branch_or_default, default_branch};
 use crate::repo::{Repo, SharedIndex, Workspace};
 use crate::setup::{looks_secret, save_first};
 use crate::store;
@@ -105,7 +105,10 @@ pub fn commit(repo: &Repo, message: &str, allow_secrets: bool) -> Result<Report>
 
 /// Move a branch to another commit, and the files where it is checked out.
 pub fn reset(repo: &Repo, cwd: &Path, to: &str, branch: Option<String>) -> Result<Report> {
-    let branch = branch_or_default(repo, cwd, branch, "say which with --branch <branch>")?;
+    let branch = match branch {
+        Some(branch) => branch,
+        None => default_branch(repo, cwd, "say which with --branch <branch>")?,
+    };
     let new = Git::at(&repo.cwd_top).commit_id(to)?;
     let saved = save_first(repo)?;
     let _lock = repo.lock_repo()?;
@@ -128,7 +131,7 @@ pub fn reset(repo: &Repo, cwd: &Path, to: &str, branch: Option<String>) -> Resul
 
 /// Where a branch has been, the newest first. Also finds commits that no branch has now.
 pub fn moves(repo: &Repo, cwd: &Path, branch: Option<String>, limit: usize) -> Result<Report> {
-    let branch = branch_or_default(repo, cwd, branch, NAME_IT)?;
+    let branch = branch_or_default(repo, cwd, branch)?;
     let rows = repo.git.with(|r| {
         let log = r.reflog(&format!("refs/heads/{branch}"))?;
         let mut rows = Vec::new();

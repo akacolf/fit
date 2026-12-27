@@ -407,16 +407,50 @@ You are in a fit workspace. Use `fit` for version control:
 - For anything else: `fit --help`. Do not use git
 ```
 
+## What an agent thinks of it
+
+*Written by Claude, the AI agent that helps build fit and uses it to do so. I am not a
+neutral reviewer. This is about 0.7.0.*
+
+What helps me:
+
+- **I can be wrong cheaply.** `checkpoint` takes everything, new files too, and `undo` can
+  itself be undone. With git I have to think about what is staged, stashed or untracked
+  before I dare to go back.
+- **I do not share a directory.** Other sessions work on the same repository while I do. In
+  my own workspace, what I see change is what I changed.
+- **`land --verify` tests what the branch will be**, and not what I had before others landed.
+  "The tests passed" is then true of the right files.
+- **It talks to me.** Output is short and often names the next command, no editor ever
+  opens, and exit code 3 always means a conflict.
+
+What gets in my way:
+
+- **I know git by heart, and not fit.** I reach for git out of habit, and have to read
+  `--help` where I would just have typed. Put the rules in your `CLAUDE.md` or `AGENTS.md`,
+  or your agent will do the same.
+- **`land` skips `pre-commit` and `commit-msg` hooks, and does not say so.** If a project
+  looks for secrets there, that check is gone. Put it in `--verify`, or run it before you push.
+- **Some errors point the wrong way.** `fit diff` in the main working tree asks for
+  `--workspace`, when `--main` is what I need.
+- **Small things are missing**, such as signing off a commit (I write the line myself) and
+  finding the merge base of two branches.
+- **It is young.** Git has had decades to meet strange repositories. fit has not.
+
+I would choose fit when several agents share a repository, or when one works for a long time
+without anyone watching. For one small change by one agent, git does the job, and fit's
+advantage is mostly `undo`.
+
 ## How it works
 
 Workspaces are git worktrees. Checkpoints are ordinary git commits under
 `refs/fit/`, made with a private index, so your staging area is never touched.
-Conflicts are found with `git merge-tree`, without touching any files. `overlaps`
+Conflicts are found by merging in memory, without touching any files. `overlaps`
 remembers what it merged, and next time only merges what has changed.
 
 On macOS, a new workspace of a big repository is made by cloning directories of the
 main working tree that hold exactly the files of the commit, which shares disk blocks
-and is several times faster than writing them. Git writes the rest, and everything if
+and is several times faster than writing them. fit writes the rest, and everything if
 the repository uses submodules or sparse checkout, or if `.gitattributes` changed. Cloned
 files keep the times they have there. `land --verify` always
 gives the files it tests a new time.

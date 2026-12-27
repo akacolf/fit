@@ -21,11 +21,13 @@ const PREFIX: &str = "_bisect-";
 struct Site<'a> {
     repo: &'a Repo,
     path: PathBuf,
+    /// Copies that every commit is tested with, also one that does not ignore them.
+    warm: &'a [PathBuf],
     _in_use: Lock,
 }
 
 impl<'a> Site<'a> {
-    fn create(repo: &'a Repo, commit: &str) -> Result<Self> {
+    fn create(repo: &'a Repo, commit: &str, warm: &'a [PathBuf]) -> Result<Self> {
         let home = repo.workspace_home();
         fs::create_dir_all(&home)?;
         let _lock = repo.lock_repo()?;
@@ -42,6 +44,7 @@ impl<'a> Site<'a> {
         let site = Self {
             repo,
             path: home.join(&name),
+            warm,
             _in_use: repo.lock(&name)?,
         };
         if worktree::add(&repo.git, &site.path, commit, &repo.root, &[])? {
@@ -57,7 +60,7 @@ impl<'a> Site<'a> {
     fn test(&self, commit: &str, command: &str, limit: Duration) -> Result<Outcome> {
         let git = Git::at(&self.path);
         // By force: the command may have changed files, such as a lock file.
-        files::reset(&git.open()?, oid(commit)?, false)?;
+        files::reset(&git.open()?, oid(commit)?, false, self.warm)?;
         let outcome = run_logged(&self.path, command, limit, &self.repo.state.join("logs"))?;
         if outcome.timed_out {
             return Err(Error::new(
@@ -129,7 +132,7 @@ pub fn bisect(repo: &Repo, args: Args) -> Result<Report> {
     for path in &args.warm {
         check_warm(repo, path)?;
     }
-    let site = Site::create(repo, &bad)?;
+    let site = Site::create(repo, &bad, &args.warm)?;
     for dir in &args.warm {
         clone_path(&repo.root.join(dir), &site.path.join(dir))?;
     }

@@ -863,6 +863,23 @@ fn bisect_copes_with_commands_that_misbehave() {
 }
 
 #[test]
+fn bisect_keeps_warm_paths_that_a_commit_does_not_ignore() {
+    let s = Sandbox::new();
+    let good = git(&s.repo, &["rev-parse", "main"]);
+    commit(&s.repo, "n.txt", "1\n");
+    commit(&s.repo, ".gitignore", "");
+    commit(&s.repo, "n.txt", "2\n");
+    commit(&s.repo, ".gitignore", "cache/\n");
+    let bad = commit(&s.repo, "n.txt", "bad\n");
+    commit(&s.repo, "b.txt", "later\n");
+    fs::create_dir(s.repo.join("cache")).unwrap();
+    write(&s.repo, "cache/tool", "");
+    let run = "test -e cache/tool && ! grep -q bad n.txt";
+    let args = ["bisect", "--good", &good, "--run", run, "--warm", "cache"];
+    assert_eq!(fit(&s.repo, &args)["first_bad"], bad);
+}
+
+#[test]
 fn git_is_answered_with_the_command_of_fit() {
     let s = Sandbox::new();
     write(&s.repo, "a.txt", "precious\n");

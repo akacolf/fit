@@ -125,7 +125,8 @@ Elsewhere, they are about the one that is checked out.
   commits you lack, it stops with `behind_remote`: run `fit pull`, then push again.
 - `pull` moves the branch, not your workspaces: run `fit sync` in those afterwards.
   If both sides have new commits, it makes a merge commit, so landed commits keep
-  their ids. The merged result is not tested.
+  their ids. The merged result is not tested. Like `push`, it uses the branch of the
+  same name; only if the remote has none does it use the configured upstream.
 - If the two sides conflict, `pull` changes nothing, exits with 3 and the code
   `pull_conflict`, and says which `git merge` to run. `fit conflicts` is not for this.
 - `pull <branch>` also gets a branch that only the remote has.

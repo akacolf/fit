@@ -1367,6 +1367,33 @@ fn push_goes_to_the_same_name_whatever_the_upstream() {
 }
 
 #[test]
+fn pull_gets_what_push_was_missing_whatever_the_upstream() {
+    let (s, hub, other) = Sandbox::shared();
+    git(
+        &s.repo,
+        &["checkout", "-q", "-b", "topic", "--track", "origin/main"],
+    );
+    // Until the remote has a branch of this name, the upstream is all there is.
+    let on_main = commit(&other, "m.txt", "m");
+    git(&other, &["push", "-q"]);
+    assert_eq!(fit(&s.repo, &["pull"])["commit"], on_main);
+
+    commit(&s.repo, "t.txt", "t");
+    fit(&s.repo, &["push"]);
+    git(&other, &["fetch", "-q"]);
+    git(&other, &["checkout", "-q", "topic"]);
+    commit(&other, "theirs.txt", "theirs");
+    git(&other, &["push", "-q", "origin", "topic"]);
+    commit(&s.repo, "ours.txt", "ours");
+
+    fit_err(&s.repo, &["push"], "behind_remote");
+    assert_eq!(fit(&s.repo, &["pull"])["result"], "merged");
+    assert_eq!(read(&s.repo, "theirs.txt"), "theirs");
+    assert_eq!(fit(&s.repo, &["push"])["pushed"], true);
+    assert_eq!(git(&hub, &["show", "topic:ours.txt"]), "ours");
+}
+
+#[test]
 fn pull_fast_forwards_the_branch_and_its_checkout() {
     let (s, _, other) = Sandbox::shared();
     let ws = s.spawn("one");

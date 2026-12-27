@@ -225,15 +225,22 @@ pub fn pull(
     check_branch_name(repo, &branch)?;
     let upstream_key = format!("branch.{branch}.remote");
     let remote = pick_remote(repo, remote, std::slice::from_ref(&upstream_key))?;
-    let mut theirs_ref = format!("refs/heads/{branch}");
-    if config(repo, &upstream_key)?.as_ref() == Some(&remote)
-        && let Some(merge) = config(repo, &format!("branch.{branch}.merge"))?
-    {
-        theirs_ref = merge;
+    let mut upstream = None;
+    if config(repo, &upstream_key)?.as_ref() == Some(&remote) {
+        upstream = config(repo, &format!("branch.{branch}.merge"))?;
     }
-    let theirs_name = theirs_ref.trim_start_matches("refs/heads/").to_string();
 
-    let theirs = fetch_one(repo, &remote, &theirs_ref, &theirs_name)?;
+    // The same name first, because that is where `push` sends it. The upstream can
+    // be another branch, such as the main one that this branch started from.
+    let mut theirs_name = branch.clone();
+    let same_name = format!("refs/heads/{branch}");
+    let theirs = match (fetch_one(repo, &remote, &same_name, &branch), upstream) {
+        (Err(e), Some(other)) if e.code == "unknown_branch" && other != same_name => {
+            theirs_name = other.trim_start_matches("refs/heads/").to_string();
+            fetch_one(repo, &remote, &other, &theirs_name)?
+        }
+        (found, _) => found?,
+    };
     let _lock = repo.lock_repo()?;
     let done = |how: &str, commit: &str, new: u64, text: String| {
         report(

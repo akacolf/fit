@@ -4,10 +4,20 @@ use serde_json::Value;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
 use tempfile::TempDir;
 
 fn write(dir: &Path, file: &str, text: &str) {
     fs::write(dir.join(file), text).unwrap();
+}
+
+/// Held by each test from start to end. Linux refuses to run a file that anyone
+/// has open for writing. A process started by one test briefly inherits the files
+/// that another is writing, so its copy of fit could be "busy" when it is run.
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    // A test that failed is no reason for the others to fail.
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A copy of fit in `bin`, and a `curl` that finds release `version`, whose
@@ -74,6 +84,7 @@ fn version_of(dir: &Path) -> String {
 #[test]
 fn update_replaces_the_binary() {
     // Not in a repository.
+    let _turn = one_at_a_time();
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
     let old = concat!("fit ", env!("CARGO_PKG_VERSION"));
@@ -91,6 +102,7 @@ fn update_replaces_the_binary() {
 
 #[test]
 fn update_leaves_a_working_fit_alone() {
+    let _turn = one_at_a_time();
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
     let old = concat!("fit ", env!("CARGO_PKG_VERSION"));

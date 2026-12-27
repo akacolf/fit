@@ -482,7 +482,19 @@ impl Repo {
     pub fn init_index(&self, ws: &Workspace, base: &str) -> Result<()> {
         // Git has just recorded the size and time of every file it wrote. With
         // a copy of that, the first snapshot need not read them all again.
-        let index = Git::at(&ws.path).fast(|r| Ok(r.path().join("index")));
+        let own = Git::at(&ws.path);
+        let index = own.fast(|r| Ok(r.path().join("index")));
+        if !ws.only.is_empty() {
+            // Only this index knows which files are absent on purpose. With any
+            // other, they would count as deleted.
+            let from = match index {
+                Some(path) => path,
+                None => own
+                    .run(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?
+                    .into(),
+            };
+            return Ok(copy_index(&from, &self.index_file(&ws.name))?);
+        }
         if index.is_some_and(|from| copy_index(&from, &self.index_file(&ws.name)).is_ok()) {
             return Ok(());
         }

@@ -87,6 +87,7 @@ fit drop                              # remove the workspace, keep its history
 | `status` | Show where you are, what changed and how far the remote is. |
 | `diff [<from>] [<to>]` | Show everything changed since the base, or between any two commits. |
 | `history [<range>]` | List commits, filtered by `--path`, `--author`, `--grep`, `--since` or `--until`. |
+| `base <commit> [<commit>]` | Print the newest commit that two branches have in common, as in `fit diff $(fit base main search) search`. |
 | `show <commit>[:<path>]` | Show a commit, or a file as it was in it. `--output <file>` writes a file of any kind. |
 | `files [<path>...]` | List the files that are not ignored, or those `--at` a commit. |
 | `grep <pattern> [<path>...]` | Find lines in those files, now or `--at` a commit. |

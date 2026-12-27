@@ -320,6 +320,27 @@ impl Git {
         self.with(|r| Ok(r.graph_descendant_of(oid(of)?, oid(ancestor)?)?))
     }
 
+    /// The commits that both have and that no other such commit is based on, newest first.
+    pub fn merge_bases(&self, one: &str, other: &str) -> Result<Vec<String>> {
+        self.with(|r| {
+            let found = match r.merge_bases(oid(one)?, oid(other)?) {
+                Err(e) if e.code() == store::ErrorCode::NotFound => return Ok(Vec::new()),
+                found => found?,
+            };
+            let mut all = Vec::new();
+            for id in found.iter() {
+                all.push((r.find_commit(*id)?.time().seconds(), id.to_string()));
+            }
+            all.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+            Ok(all.into_iter().map(|(_, id)| id).collect())
+        })
+    }
+
+    /// Whether the oldest commits here have parents that were left out.
+    pub fn is_shallow(&self) -> Result<bool> {
+        self.with(|r| Ok(r.is_shallow()))
+    }
+
     /// How many commits `tip` has that `base` does not.
     pub fn count_ahead(&self, base: &str, tip: &str) -> Result<u64> {
         if base == tip {

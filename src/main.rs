@@ -247,6 +247,18 @@ enum Cmd {
         #[arg(long, value_name = "DATE")]
         until: Option<String>,
     },
+    /// Print the newest commit that two branches or commits have in common
+    #[command(visible_alias = "merge-base")]
+    Base {
+        #[arg(value_name = "COMMIT")]
+        one: String,
+        /// [default: the branch you are on or land on]
+        #[arg(value_name = "COMMIT")]
+        other: Option<String>,
+        /// After merges in both directions there can be several: print them all
+        #[arg(long)]
+        all: bool,
+    },
     /// Show a commit, or as <commit>:<path> a file as it was
     Show {
         #[arg(value_name = "COMMIT[:PATH]")]
@@ -818,6 +830,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 until,
             },
         ),
+        Cmd::Base { one, other, all } => inspect::base(&repo, &cwd, &one, other, all),
         Cmd::Show { what, all, output } => match output {
             Some(file) => inspect::write_file(&repo, &cwd, &what, &file),
             None => inspect::show(&repo, &what, all),

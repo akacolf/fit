@@ -34,7 +34,7 @@ pub struct Which {
 #[derive(Args)]
 pub struct Body {
     /// Text, in Markdown
-    #[arg(short, long)]
+    #[arg(short, long, allow_hyphen_values = true)]
     body: Option<String>,
     /// Read the text from this file, or from standard input if it is `-`
     #[arg(long, value_name = "FILE", conflicts_with = "body")]

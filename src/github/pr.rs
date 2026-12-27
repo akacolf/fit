@@ -45,7 +45,7 @@ enum Cmd {
         /// Branch to push [default: the branch you are on or land on]
         branch: Option<String>,
         /// [default: the first line of the branch's newest commit]
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true)]
         title: Option<String>,
         #[command(flatten)]
         body: Body,
@@ -179,7 +179,7 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = Method::Merge)]
         method: Method,
         /// First line of the commit message
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true)]
         title: Option<String>,
         /// Rest of the commit message
         #[command(flatten)]
@@ -209,14 +209,14 @@ enum Cmd {
     Close {
         pr: String,
         /// Say why in a comment first
-        #[arg(short, long, value_name = "TEXT")]
+        #[arg(short, long, value_name = "TEXT", allow_hyphen_values = true)]
         comment: Option<String>,
     },
     /// Open a closed pull request again
     Reopen {
         pr: String,
         /// Say why in a comment first
-        #[arg(short, long, value_name = "TEXT")]
+        #[arg(short, long, value_name = "TEXT", allow_hyphen_values = true)]
         comment: Option<String>,
     },
 }

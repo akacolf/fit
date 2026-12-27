@@ -535,6 +535,12 @@ fn issues_are_told_apart_from_pull_requests() {
     fs::write(&file, "It\nbroke\t\"badly\"\n").unwrap();
     s.fit(&["issue", "open", "-t", "Broken", "--body-file", "report.md"]);
     assert_eq!(body(&s.sent()[1])["body"], "It\nbroke\t\"badly\"\n");
+
+    // A text may start like a list, or like an option.
+    s.fit(&["issue", "open", "-t", "-x fails", "--body", "- one\n- two"]);
+    let sent = body(s.sent().last().unwrap());
+    assert_eq!(sent["title"], "-x fails");
+    assert_eq!(sent["body"], "- one\n- two");
     s.answer(
         "DELETE repos/o/n/issues/4/labels/help%20wanted",
         200,

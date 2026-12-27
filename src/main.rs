@@ -110,7 +110,12 @@ enum Cmd {
         dir: Option<PathBuf>,
         #[arg(long, default_value = "main")]
         branch: String,
-        #[arg(short, long, default_value = "Initial commit")]
+        #[arg(
+            short,
+            long,
+            default_value = "Initial commit",
+            allow_hyphen_values = true
+        )]
         message: String,
         #[command(flatten)]
         signoff: SignOff,
@@ -177,7 +182,7 @@ enum Cmd {
     Checkpoint {
         #[command(flatten)]
         target: Target,
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true)]
         message: Option<String>,
         #[arg(long)]
         agent: Option<String>,
@@ -365,7 +370,7 @@ enum Cmd {
     Land {
         #[command(flatten)]
         target: Target,
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true)]
         message: String,
         #[command(flatten)]
         signoff: SignOff,
@@ -442,7 +447,7 @@ enum Cmd {
         /// [default: the branch you are on or land on]
         #[arg(long, value_name = "BRANCH")]
         into: Option<String>,
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true)]
         message: Option<String>,
         #[command(flatten)]
         signoff: SignOffMerge,
@@ -461,7 +466,7 @@ enum Cmd {
         /// What to tag [default: the branch you are on or land on]
         #[arg(long, value_name = "COMMIT", requires = "name")]
         at: Option<String>,
-        #[arg(short, long, requires = "name")]
+        #[arg(short, long, requires = "name", allow_hyphen_values = true)]
         message: Option<String>,
         #[arg(long, requires = "name", conflicts_with_all = ["at", "message"])]
         delete: bool,
@@ -499,7 +504,7 @@ Settings of fit, which options override:
     },
     /// Commit everything that changed in the main working tree
     Commit {
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true)]
         message: String,
         #[command(flatten)]
         signoff: SignOff,

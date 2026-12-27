@@ -35,7 +35,7 @@ enum Cmd {
         /// Files to attach
         files: Vec<PathBuf>,
         /// [default: the tag]
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true)]
         title: Option<String>,
         #[command(flatten)]
         body: Body,

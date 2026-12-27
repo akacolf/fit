@@ -380,10 +380,28 @@ pub fn clone(
     };
     let depth = depth.map_or(0, |d| i32::try_from(d).unwrap_or(ALL));
     let result = fill(&url, path, branch, depth);
-    if result.is_err() && created {
-        let _ = std::fs::remove_dir_all(path);
+    if result.is_err() {
+        // Leave nothing half-made, so the same command can be retried.
+        let _ = if created {
+            std::fs::remove_dir_all(path)
+        } else {
+            empty(path)
+        };
     }
     result
+}
+
+/// Remove everything in a directory that was empty before.
+fn empty(dir: &Path) -> std::io::Result<()> {
+    for found in std::fs::read_dir(dir)? {
+        let found = found?;
+        if found.file_type()?.is_dir() {
+            std::fs::remove_dir_all(found.path())?;
+        } else {
+            std::fs::remove_file(found.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn fill(url: &str, path: &Path, branch: Option<&str>, depth: i32) -> Result<()> {

@@ -810,6 +810,19 @@ fn a_tag_without_a_message_needs_no_signature() {
 }
 
 #[test]
+fn a_clone_that_failed_can_be_tried_again() {
+    let s = Sandbox::new();
+    let dir = s.repo.parent().unwrap();
+    fs::create_dir(dir.join("copy")).unwrap();
+    let from = s.repo.to_str().unwrap();
+    let args = ["clone", from, "copy", "--branch", "none"];
+    fit_err(dir, &args, "unknown_branch");
+    assert_eq!(fs::read_dir(dir.join("copy")).unwrap().count(), 0);
+    fit(dir, &["clone", from, "copy"]);
+    assert_eq!(read(&dir.join("copy"), "b.txt"), "b\n");
+}
+
+#[test]
 fn a_shallow_clone_is_not_mistaken_for_the_whole() {
     let s = Sandbox::new();
     commit(&s.repo, "c.txt", "c\n");

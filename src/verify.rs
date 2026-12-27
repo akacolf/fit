@@ -85,26 +85,33 @@ pub fn run_logged(dir: &Path, command: &str, limit: Duration, logs: &Path) -> Re
     let mut all_stopped = true;
     let (status, timed_out) = loop {
         if let Some(status) = child.try_wait()? {
-            break (status, false);
+            break (Some(status), false);
         }
         if start.elapsed() >= limit {
             all_stopped = kill_tree(child.id());
-            break (child.wait()?, true);
+            // Not for longer: if it may not be killed, it ends whenever it wants to.
+            let mut status = None;
+            soon(|| {
+                status = child.try_wait()?;
+                Ok(status.is_some())
+            })?;
+            break (status, true);
         }
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(100));
     };
     let output = tail(log)?;
-    let left_running = timed_out && !(all_stopped && is_free(log)?);
+    let left_running = timed_out
+        && !(all_stopped && status.is_some() && soon(|| Ok(File::open(log)?.try_lock().is_ok()))?);
     let quiet = !timed_out && File::open(log)?.try_lock().is_ok();
-    let failed = timed_out || !status.success();
+    let failed = timed_out || !status.is_some_and(|s| s.success());
     if failed {
         forget_old(logs);
     } else {
         let _ = fs::remove_file(log);
     }
     Ok(Outcome {
-        exit_code: code(status),
+        exit_code: status.map_or(-1, code),
         timed_out,
         output,
         log: failed.then(|| log.clone()),
@@ -113,11 +120,11 @@ pub fn run_logged(dir: &Path, command: &str, limit: Duration, logs: &Path) -> Re
     })
 }
 
-/// Whether nothing has the log open any more. Killed processes take a moment to go.
-fn is_free(log: &Path) -> Result<bool> {
+/// Whether something becomes true. Killed processes take a moment to go.
+fn soon(mut check: impl FnMut() -> Result<bool>) -> Result<bool> {
     let start = Instant::now();
     loop {
-        if File::open(log)?.try_lock().is_ok() {
+        if check()? {
             return Ok(true);
         }
         if start.elapsed() >= Duration::from_secs(2) {
@@ -164,8 +171,10 @@ fn kill_tree(root: u32) -> bool {
     // Each is stopped as soon as it is seen: by the time a list of all processes is
     // made, the last of them could have started the next one.
     let mut all = signal(root, libc::SIGSTOP);
-    loop {
-        let mut again = false;
+    let (mut again, mut first) = (true, true);
+    while again {
+        again = first;
+        first = false;
         let mut i = 0;
         while i < doomed.len() && start.elapsed() < CHASE {
             for child in children(doomed[i]) {
@@ -183,10 +192,8 @@ fn kill_tree(root: u32) -> bool {
             all = false;
             break;
         }
-        if !again {
-            break;
-        }
-        // One may have been in the middle of starting another when it was stopped.
+        // One may have been in the middle of starting another when it was stopped. So the
+        // last pass is always one that began a moment later and found nothing.
         std::thread::sleep(Duration::from_millis(10));
     }
     for process in doomed {

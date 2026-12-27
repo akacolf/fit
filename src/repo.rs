@@ -284,7 +284,7 @@ impl Repo {
     }
 
     /// Git in the working tree the command was run from.
-    pub fn here(&self) -> &Git {
+    pub fn git_here(&self) -> &Git {
         self.elsewhere.as_ref().unwrap_or(&self.git)
     }
 
@@ -578,7 +578,7 @@ impl Repo {
         }
         // Within the working tree that `here` has open, there is no need to open it again.
         if cwd.starts_with(&self.cwd_top) {
-            return Ok(self.here().current_branch());
+            return Ok(self.git_here().current_branch());
         }
         Ok(Git::at(cwd).current_branch())
     }

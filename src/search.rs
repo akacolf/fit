@@ -24,7 +24,7 @@ struct Found {
 
 /// The files at `paths`: those here that are not ignored, or those of a commit.
 fn find(repo: &Repo, at: Option<&str>, paths: &[String]) -> Result<Found> {
-    let here = repo.here();
+    let here = repo.git_here();
     // The files of a commit are in its trees. Those here are in the index of the snapshot.
     let (mut index, mut top) = (None, None);
     let tree = match at {

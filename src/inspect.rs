@@ -76,7 +76,7 @@ pub fn status(repo: &Repo) -> Result<Report> {
         );
     }
 
-    let here = repo.here();
+    let here = repo.git_here();
     let branch = here.current_branch();
     let head = here.commit_id("HEAD").ok();
     let changes = here.with(uncommitted)?;
@@ -206,7 +206,7 @@ fn not_an_option(rev: &str) -> Result<()> {
 }
 
 pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
-    let here = repo.here();
+    let here = repo.git_here();
     let range = match args.range {
         Some(range) => range,
         None => match branch_or_default(repo, cwd, None) {
@@ -352,7 +352,7 @@ pub fn write_file(repo: &Repo, cwd: &Path, what: &str, output: &Path) -> Result<
 }
 
 pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
-    let here = repo.here();
+    let here = repo.git_here();
     not_an_option(what)?;
     // A search such as `HEAD^{/fix: x}` or `:/text` has a colon of its own.
     if what.contains(':') && here.commit_id(what).is_err() {
@@ -465,7 +465,7 @@ pub fn diff(
     place: impl FnOnce() -> Result<crate::repo::Workspace>,
     args: Diff,
 ) -> Result<Report> {
-    let here = repo.here();
+    let here = repo.git_here();
     let commit = |rev: &str| {
         let is_path = std::fs::symlink_metadata(repo.cwd_top.join(rev)).is_ok();
         here.commit_id(rev)

@@ -15,7 +15,6 @@ use git2::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, OsStr, c_char};
 use std::fs::{File, Metadata};
-use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -185,6 +184,10 @@ impl Git {
     }
 
     /// A repository of one's own, to change its index.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn open(&self) -> Result<Repository> {
         filter::register();
         let none: [&str; 0] = [];
@@ -886,11 +889,6 @@ impl Git {
         cmd
     }
 
-    /// Run git, for commands that talk to a remote, whatever the exit status.
-    pub fn remote_output(&self, args: &[&str]) -> Result<Output> {
-        self.networked(args, Stdio::null())
-    }
-
     /// Run any git command for the user, who may be piping something into it.
     pub fn pass_through(&self, args: &[&str]) -> Result<Output> {
         self.networked(args, Stdio::inherit())
@@ -928,23 +926,6 @@ impl Git {
             cmd.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
         }
         Ok(cmd)
-    }
-
-    /// Run a command that talks to a remote, and require success.
-    pub fn remote(&self, args: &[&str]) -> Result<()> {
-        let out = self.remote_output(args)?;
-        check(args, &out).map_err(|e| Error::new("remote_failed", e.message))
-    }
-
-    /// Ask git's credential helpers for a sign-in, without letting any of them
-    /// open a window or a browser.
-    pub fn credential(&self, asked: &[u8]) -> Result<String> {
-        let args = ["-c", "core.askPass=", "credential", "fill"];
-        let mut cmd = self.command(&args);
-        cmd.env("GCM_INTERACTIVE", "never")
-            .env_remove("GIT_ASKPASS")
-            .env_remove("SSH_ASKPASS");
-        feed(cmd, &args, asked)
     }
 }
 
@@ -1384,32 +1365,6 @@ fn config_key(key: &str) -> String {
         ),
         _ => key.to_lowercase(),
     }
-}
-
-/// Run a git command with something to read.
-fn feed(mut cmd: Command, args: &[&str], input: &[u8]) -> Result<String> {
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    // Dropping stdin at the end of the statement closes the pipe. A write error
-    // means git exited early, which the status check reports better.
-    let _ = child.stdin.take().expect("stdin is piped").write_all(input);
-    let out = child.wait_with_output()?;
-    check(args, &out)?;
-    Ok(text(&out.stdout))
-}
-
-fn check(args: &[&str], out: &Output) -> Result<()> {
-    if out.status.success() {
-        return Ok(());
-    }
-    let stderr = text(&out.stderr);
-    Err(Error::new(
-        "git_failed",
-        format!("git {} failed: {stderr}", args[0]),
-    ))
 }
 
 pub fn text(bytes: &[u8]) -> String {

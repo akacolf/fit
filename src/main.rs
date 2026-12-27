@@ -5,6 +5,7 @@ mod clone;
 mod commands;
 mod conflicts;
 mod crash;
+mod credential;
 mod error;
 mod files;
 mod filter;
@@ -16,6 +17,7 @@ mod inspect;
 mod known;
 mod limit;
 mod merge;
+mod net;
 mod queue;
 mod remote;
 mod repo;
@@ -23,6 +25,7 @@ mod setup;
 mod sign;
 mod sparse;
 mod tags;
+mod transport;
 mod update;
 mod verify;
 mod watch;
@@ -461,6 +464,9 @@ enum Cmd {
         /// Forget the remote's branches that were deleted there
         #[arg(long)]
         prune: bool,
+        /// Also get the history that a shallow clone left out
+        #[arg(long)]
+        unshallow: bool,
     },
     /// Bring a remote's new commits into a branch, merging if both sides moved
     Pull {
@@ -831,7 +837,11 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             };
             setup::remote(&repo, what)
         }
-        Cmd::Fetch { remote, prune } => remote::fetch(&repo, remote, prune),
+        Cmd::Fetch {
+            remote,
+            prune,
+            unshallow,
+        } => remote::fetch(&repo, remote, prune, unshallow),
         Cmd::Pull { branch, remote } => remote::pull(&repo, &cwd, branch, remote),
         Cmd::Push { branch, to, remote } => remote::push(&repo, &cwd, branch, to, remote),
         Cmd::Drop { target } => commands::drop_workspace(&repo, &pick(target)?),

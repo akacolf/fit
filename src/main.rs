@@ -20,6 +20,7 @@ mod limit;
 mod merge;
 mod names;
 mod net;
+mod objects;
 mod queue;
 mod remote;
 mod repo;

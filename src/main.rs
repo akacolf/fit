@@ -191,6 +191,9 @@ enum Cmd {
         /// [default: the only remote, or origin]
         #[arg(long)]
         remote: Option<String>,
+        /// Forget the remote's branches that were deleted there
+        #[arg(long)]
+        prune: bool,
     },
     /// Bring a remote's new commits into a branch, merging if both sides moved
     Pull {
@@ -316,7 +319,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             Some(name) => remote::create_branch(&repo, &cwd, &name, from),
             None => remote::list_branches(&repo),
         },
-        Cmd::Fetch { remote } => remote::fetch(&repo, remote),
+        Cmd::Fetch { remote, prune } => remote::fetch(&repo, remote, prune),
         Cmd::Pull { branch, remote } => remote::pull(&repo, &cwd, branch, remote),
         Cmd::Push { branch, to, remote } => remote::push(&repo, &cwd, branch, to, remote),
         Cmd::Drop { target } => commands::drop_workspace(&repo, &pick(target)?),

@@ -63,6 +63,7 @@ enum Cmd {
         draft: bool,
     },
     /// Show a pull request with its reviews and checks
+    #[command(visible_alias = "view")]
     Show {
         /// [default: that of the branch you are on or land on]
         pr: Option<String>,

@@ -322,6 +322,7 @@ fit pull                                                # get the merged result
   have that, or else the password that git pushes to GitHub with.
 - `pr open` sends what has landed on your branch. If that is the main branch, offer
   it under another name: `fit pr open --to add-search`.
+- `view`, as in GitHub's `gh`, is another name for `show`.
 - Name a pull request by its number, its URL or its branch.
 - `pr merge` only merges the commit that it looked at, so not one that was pushed in
   the same moment. To fix the commit yourself, use `--at`.

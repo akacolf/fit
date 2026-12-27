@@ -18,6 +18,7 @@ pub struct Repos {
 #[derive(Subcommand)]
 enum Cmd {
     /// Show a repository
+    #[command(visible_alias = "view")]
     Show,
     /// Create a repository, private unless told otherwise, and add it as `origin`
     /// if there is no such remote

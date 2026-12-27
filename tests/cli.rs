@@ -1030,6 +1030,8 @@ fn a_save_without_changes_keeps_the_trees_for_the_next_one() {
     let ws = s.spawn("one");
     fs::create_dir(ws.join("deep")).unwrap();
     write(&ws, "deep/n.txt", "n");
+    // Git writes the index again as long as a file is as new as the index, in seconds.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
     fit(&ws, &["save"]);
     fit(&ws, &["save"]);
     let index = || fs::read(s.repo.join(".git/fit/index/one")).unwrap();

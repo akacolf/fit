@@ -7,6 +7,7 @@ use crate::commands::{Report, report, short};
 use crate::conflicts::{Choice, INCOMING, WORKSPACE, settle, versions};
 use crate::error::{Error, Result};
 use crate::git::{By, Git};
+use crate::limit;
 use crate::repo::{Kind, Meta, Repo, Workspace};
 use serde_json::json;
 use std::path::{Component, Path};
@@ -58,8 +59,17 @@ pub fn transfer(
         tree = match settle(repo, ws, &merge, &tree, choice, true)? {
             Ok(tree) => tree,
             Err(open) => {
-                let (mut files, _) = versions(repo, (&ours, WORKSPACE), (&theirs, INCOMING))?;
-                files.retain(|f| open.iter().any(|path| f["path"] == *path));
+                let (mut files, _) =
+                    versions(repo, (&ours, WORKSPACE), (&theirs, INCOMING), &open)?;
+                let omitted = limit::versions(&mut files, [WORKSPACE, INCOMING]);
+                let mut details = json!({ "commit": id, "files": open, "versions": files });
+                limit::note(
+                    &mut details,
+                    omitted,
+                    "the files in `omitted` are too long to show here: the workspace has your \
+                     version, fit show <commit>:<path> gives the one after the commit, and \
+                     fit show <commit>^:<path> the one before it",
+                );
                 return Err(Error::new(
                     code,
                     format!(
@@ -71,7 +81,7 @@ pub fn transfer(
                         open.join(" "),
                     ),
                 )
-                .with(json!({ "commit": id, "files": open, "versions": files })));
+                .with(details));
             }
         };
         let message = repo.git.run(&["log", "-1", "--format=%B", &id])?;

@@ -10,6 +10,7 @@ mod git;
 mod github;
 mod inspect;
 mod known;
+mod limit;
 mod merge;
 mod queue;
 mod remote;
@@ -178,6 +179,9 @@ enum Cmd {
         /// Only count the lines
         #[arg(long)]
         stat: bool,
+        /// With --json, also show files that make the patch very long
+        #[arg(long)]
+        all: bool,
     },
     /// List the commits of a branch, or of a range such as v1..main
     History {
@@ -202,6 +206,9 @@ enum Cmd {
     Show {
         #[arg(value_name = "COMMIT[:PATH]")]
         what: String,
+        /// With --json, also show files that make the patch very long
+        #[arg(long)]
+        all: bool,
     },
     /// Make the changes of a commit again, in a workspace
     Pick {
@@ -264,6 +271,11 @@ enum Cmd {
         /// Show those of the target branch with this branch or commit instead
         #[arg(long, value_name = "COMMIT")]
         with: Option<String>,
+        /// With --json, also show the contents of very long files
+        #[arg(long)]
+        all: bool,
+        /// Only these files, however long, relative to the top of the workspace
+        files: Vec<String>,
     },
     /// Sync, keeping the workspace's version of files you have merged by hand
     Resolve {
@@ -610,7 +622,12 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             watch::save(&repo, &here)
         }
         Cmd::Watch { interval } => watch::watch(&repo, Duration::from_secs(interval), as_json),
-        Cmd::Conflicts { target, with } => conflicts::show(&repo, &pick(target)?, with.as_deref()),
+        Cmd::Conflicts {
+            target,
+            with,
+            all,
+            files,
+        } => conflicts::show(&repo, &pick(target)?, with.as_deref(), &files, all),
         Cmd::Resolve { target, at, files } => {
             conflicts::resolve(&repo, &pick(target)?, &at, &files)
         }
@@ -622,6 +639,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             place,
             paths,
             stat,
+            all,
         } => inspect::diff(
             &repo,
             || find(place),
@@ -630,6 +648,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 to,
                 paths,
                 stat,
+                all,
             },
         ),
         Cmd::History {
@@ -653,7 +672,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 until,
             },
         ),
-        Cmd::Show { what } => inspect::show(&repo, &what),
+        Cmd::Show { what, all } => inspect::show(&repo, &what, all),
         Cmd::Pick {
             commits,
             target,

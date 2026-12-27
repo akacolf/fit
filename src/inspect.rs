@@ -3,6 +3,7 @@
 use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
 use crate::git::{Git, split_nul};
+use crate::limit;
 use crate::remote::{branch_or_default, distance};
 use crate::repo::Repo;
 use serde_json::{Value, json};
@@ -242,8 +243,38 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
     report(json!({ "range": range, "commits": commits }), text)
 }
 
+/// The part of a patch to show, without files that would make it too long unless `all`
+/// of it was asked for, and what was left out. `options` are those that
+/// `git diff-tree` made it with.
+fn short_patch(
+    git: &Git,
+    patch: &str,
+    all: bool,
+    options: &[&str],
+) -> Result<(String, Vec<Value>)> {
+    if all || !limit::is_long(patch) {
+        return Ok((patch.to_string(), Vec::new()));
+    }
+    let mut args = vec!["diff-tree", "-r", "-M", "--name-status", "-z"];
+    args.extend(options);
+    let out = git.output(&args)?;
+    if !out.status.success() {
+        return Err(Error::new("git_failed", crate::git::text(&out.stderr)));
+    }
+    let mut fields = split_nul(&out.stdout).into_iter();
+    let mut changes = Vec::new();
+    while let (Some(status), Some(mut path)) = (fields.next(), fields.next()) {
+        // Renamed: the old name comes first.
+        if status.starts_with(['R', 'C']) {
+            path = fields.next().unwrap_or(path);
+        }
+        changes.push((status, path));
+    }
+    Ok(limit::patch(patch, &changes))
+}
+
 /// A commit with its changes or, as `<commit>:<path>`, a file or directory in it.
-pub fn show(repo: &Repo, what: &str) -> Result<Report> {
+pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
     let here = Git::at(&repo.cwd_top);
     not_an_option(what)?;
     // A search such as `HEAD^{/fix: x}` or `:/text` has a colon of its own.
@@ -264,7 +295,8 @@ pub fn show(repo: &Repo, what: &str) -> Result<Report> {
     let before = here.tree_before(&id)?;
     let patch = here.run(&["diff-tree", "-r", "-p", "-M", "--no-ext-diff", &before, &id])?;
     commit["files"] = as_rows(&here.changes(&before, &id)?).into();
-    commit["patch"] = patch.clone().into();
+    let (kept, omitted) = short_patch(&here, &patch, all, &[&before, &id])?;
+    commit["patch"] = kept.into();
     let landing = repo.checkpoint(&Repo::landed_ref(&id)).ok();
     commit["landing"] = json!(landing);
 
@@ -287,7 +319,14 @@ pub fn show(repo: &Repo, what: &str) -> Result<Report> {
         "\n{}\n\n{patch}",
         commit["message"].as_str().unwrap_or_default()
     );
-    report(json!({ "commit": commit }), text)
+    let mut facts = json!({ "commit": commit });
+    limit::note(
+        &mut facts,
+        omitted,
+        "the patch leaves out the files in `omitted`: run fit show <commit>:<path> for the \
+         full contents of one, or add --all for the whole patch",
+    );
+    report(facts, text)
 }
 
 fn show_file(git: &Git, rev: &str, path: &str) -> Result<Report> {
@@ -339,6 +378,7 @@ pub struct Diff {
     pub to: Option<String>,
     pub paths: Vec<String>,
     pub stat: bool,
+    pub all: bool,
 }
 
 /// `place` is the working tree to compare, if two commits are not given.
@@ -385,6 +425,20 @@ pub fn diff(
     }
     let shown = crate::git::text(&out.stdout);
     let mut facts = json!({ "base": base, "files": files });
-    facts[if args.stat { "stat" } else { "patch" }] = shown.clone().into();
+    if args.stat {
+        facts["stat"] = shown.clone().into();
+    } else {
+        let mut options = vec![base.as_str(), new.as_str(), "--"];
+        options.extend(args.paths.iter().map(String::as_str));
+        let all = args.all || !args.paths.is_empty();
+        let (kept, omitted) = short_patch(&repo.git, &shown, all, &options)?;
+        facts["patch"] = kept.into();
+        limit::note(
+            &mut facts,
+            omitted,
+            "the patch leaves out the files in `omitted`: add --path <path> for all of one, \
+             or --all for everything",
+        );
+    }
     report(facts, shown)
 }

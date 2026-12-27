@@ -1227,6 +1227,65 @@ fn a_conflict_can_be_shown_resolved_and_landed() {
 }
 
 #[test]
+fn long_files_do_not_fill_the_answer() {
+    let s = Sandbox::new();
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    let long = |line: &str| format!("{line}\n").repeat(20_000);
+    write(&one, "a.txt", &long("from one"));
+    write(&one, "b.txt", "from one\n");
+    write(&two, "a.txt", &long("from two"));
+    write(&two, "b.txt", "from two\n");
+
+    let d = fit(&one, &["diff"]);
+    assert_eq!(d["files"], serde_json::json!(["a.txt", "b.txt"]));
+    assert_eq!(d["truncated"], true);
+    assert_eq!(d["omitted"].as_array().unwrap().len(), 1);
+    assert_eq!(d["omitted"][0]["path"], "a.txt");
+    assert!(d["omitted"][0]["bytes"].as_u64().unwrap() > 100_000);
+    assert!(d["hint"].as_str().unwrap().contains("--path"));
+    let patch = d["patch"].as_str().unwrap();
+    assert!(patch.starts_with("diff --git a/b.txt"), "{patch}");
+    for args in [&["diff", "--all"][..], &["diff", "--path", "a.txt"]] {
+        let d = fit(&one, args);
+        assert_eq!(d["truncated"], false);
+        assert_eq!(d["omitted"], serde_json::json!([]));
+        assert!(d["patch"].as_str().unwrap().len() > 100_000);
+    }
+
+    let landed = fit(&one, &["land", "-m", "one"]);
+    let id = landed["commit"].as_str().unwrap();
+    let shown = fit(&one, &["show", id]);
+    assert_eq!(shown["truncated"], true);
+    assert_eq!(shown["omitted"][0]["path"], "a.txt");
+    let whole = fit(&one, &["show", &format!("{id}:a.txt")]);
+    assert_eq!(whole["content"], long("from one"));
+    assert_eq!(fit(&one, &["show", id, "--all"])["truncated"], false);
+
+    // Both long versions can be had from what the error says.
+    let e = fit_err(&two, &["pick", id], "pick_conflict");
+    let details = &e["error"]["details"];
+    assert_eq!(details["truncated"], true);
+    assert_eq!(details["omitted"][0]["path"], "a.txt");
+    assert!(details["hint"].as_str().unwrap().contains("fit show"));
+
+    let c = fit(&two, &["conflicts"]);
+    assert_eq!(c["truncated"], true);
+    assert_eq!(c["omitted"][0]["path"], "a.txt");
+    let (a, b) = (&c["files"][0], &c["files"][1]);
+    assert_eq!((&a["path"], &a["omitted"]), (&"a.txt".into(), &true.into()));
+    // Null would say that the target has no such file.
+    assert!(a.get("target").is_none() && a.get("merged").is_none());
+    assert_eq!(b["target"], "from one\n");
+    let c = fit(&two, &["conflicts", "a.txt"]);
+    assert_eq!(c["files"].as_array().unwrap().len(), 1);
+    assert_eq!(c["truncated"], false);
+    assert_eq!(c["files"][0]["target"], long("from one"));
+    let all = fit(&two, &["conflicts", "--all"]);
+    assert_eq!(all["files"][0], c["files"][0]);
+    fit_err(&two, &["conflicts", "c.txt"], "not_in_conflict");
+}
+
+#[test]
 fn deleted_and_binary_files_can_be_resolved() {
     let s = Sandbox::new();
     fs::write(s.repo.join("img"), b"\0base").unwrap();

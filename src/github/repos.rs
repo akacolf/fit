@@ -28,7 +28,7 @@ enum Cmd {
         /// Anyone may see it
         #[arg(long)]
         public: bool,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         description: Option<String>,
     },
     /// Make a copy under your account, and add it as the remote `fork`

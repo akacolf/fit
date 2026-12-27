@@ -38,7 +38,7 @@ enum Cmd {
     Show { issue: String },
     /// Open an issue
     Open {
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true)]
         title: String,
         #[command(flatten)]
         body: Body,
@@ -73,14 +73,14 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = Reason::Completed)]
         reason: Reason,
         /// Say why in a comment first
-        #[arg(short, long, value_name = "TEXT")]
+        #[arg(short, long, value_name = "TEXT", allow_hyphen_values = true)]
         comment: Option<String>,
     },
     /// Open a closed issue again
     Reopen {
         issue: String,
         /// Say why in a comment first
-        #[arg(short, long, value_name = "TEXT")]
+        #[arg(short, long, value_name = "TEXT", allow_hyphen_values = true)]
         comment: Option<String>,
     },
 }
@@ -100,7 +100,7 @@ enum Reason {
 
 #[derive(Args)]
 pub struct Changes {
-    #[arg(short, long)]
+    #[arg(short, long, allow_hyphen_values = true)]
     pub title: Option<String>,
     #[command(flatten)]
     pub body: Body,

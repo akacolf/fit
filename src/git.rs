@@ -646,7 +646,7 @@ impl Git {
                 return Err(Error::new(
                     "shallow_clone",
                     format!(
-                        "the commit before {commit} is not in this shallow clone; run: fit fetch --unshallow"
+                        "the commit before {commit} is not in this shallow clone; run: fit git fetch --unshallow"
                     ),
                 ));
             }

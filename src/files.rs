@@ -95,8 +95,19 @@ fn changes(repo: &Repository, from: &Tree, to: &Tree) -> Result<Vec<Change>> {
         .collect())
 }
 
+/// Whether a link stands where a directory above this file has to be. What is behind it is
+/// not in the working tree, and not ours to change.
+fn behind_link(top: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .any(|dir| dir != Path::new("") && top.join(dir).is_symlink())
+}
+
 /// Whether the file on disk still is what the index says.
 fn unchanged(repo: &Repository, top: &Path, entry: &IndexEntry, stamp: (i32, u32)) -> Result<bool> {
+    if behind_link(top, as_path(&entry.path)) {
+        return Ok(false);
+    }
     let path = top.join(as_path(&entry.path));
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,

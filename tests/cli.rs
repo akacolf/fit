@@ -295,6 +295,34 @@ fn land_refuses_to_overwrite_local_edits() {
 }
 
 #[test]
+fn landing_never_reaches_through_a_link() {
+    let s = Sandbox::new();
+    fs::create_dir(s.repo.join("lib")).unwrap();
+    for file in ["lib/gone.txt", "lib/new.txt"] {
+        write(&s.repo, file, "old\n");
+    }
+    git(&s.repo, &["add", "."]);
+    git(&s.repo, &["commit", "-q", "-m", "lib"]);
+    let ws = s.spawn("one");
+
+    // Someone moves the directory away and puts a link in its place.
+    let away = s.repo.with_file_name("away");
+    fs::rename(s.repo.join("lib"), &away).unwrap();
+    std::os::unix::fs::symlink(&away, s.repo.join("lib")).unwrap();
+    for change in ["delete", "write"] {
+        match change {
+            "delete" => fs::remove_file(ws.join("lib/gone.txt")).unwrap(),
+            _ => write(&ws, "lib/new.txt", "new\n"),
+        }
+        fit_err(&ws, &["land", "-m", change], "target_busy");
+        assert!(s.repo.join("lib").is_symlink());
+        assert_eq!(read(&away, "gone.txt"), "old\n");
+        assert_eq!(read(&away, "new.txt"), "old\n");
+        fit(&ws, &["undo"]);
+    }
+}
+
+#[test]
 fn land_works_when_the_target_is_not_checked_out() {
     let s = Sandbox::new();
     git(&s.repo, &["branch", "side"]);

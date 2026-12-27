@@ -57,6 +57,13 @@ impl From<serde_json::Error> for Error {
 
 impl From<store::Error> for Error {
     fn from(e: store::Error) -> Self {
+        if e.message().contains("extension: 'link'") {
+            return Error::new(
+                "split_index",
+                "the index here is split in two files, which fit cannot read; to join them: git \
+                 update-index --no-split-index",
+            );
+        }
         Error::new("git_failed", e.message())
     }
 }

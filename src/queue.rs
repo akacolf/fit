@@ -560,8 +560,7 @@ impl<'a> TestSite<'a> {
     }
 
     fn create(repo: &'a Repo, commit: &str) -> Result<Self> {
-        let home = repo.workspace_home();
-        fs::create_dir_all(&home)?;
+        let home = repo.make_home()?;
         let _lock = repo.lock_repo()?;
         // Those that are neither idle nor in use were left by a killed fit.
         for entry in fs::read_dir(&home)? {

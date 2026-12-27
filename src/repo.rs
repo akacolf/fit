@@ -7,6 +7,7 @@
 use crate::crash::step;
 use crate::error::{Error, Result};
 use crate::git::{By, CHECKPOINT_PREFIX, Expect, Git, Merge, SKIP_WORKTREE, oid, tree_at};
+use crate::names;
 use crate::store;
 use crate::{files, hooks, worktree};
 use serde::{Deserialize, Serialize};
@@ -298,6 +299,21 @@ impl Repo {
     }
 
     // --- workspaces
+
+    /// Create the place for workspaces. If it is inside of another repository, as for a
+    /// submodule, that one should not take them for its own files.
+    pub fn make_home(&self) -> Result<PathBuf> {
+        let home = self.workspace_home();
+        if home.exists() {
+            return Ok(home);
+        }
+        fs::create_dir_all(&home)?;
+        let around = home.parent().map(|dir| Git::at(dir).open());
+        if around.is_some_and(|repo| repo.is_ok_and(|r| r.workdir().is_some())) {
+            fs::write(home.join(".gitignore"), "*\n")?;
+        }
+        Ok(home)
+    }
 
     /// Where workspaces go by default: `<repo>.fit`, next to the repository.
     pub fn workspace_home(&self) -> PathBuf {
@@ -745,11 +761,11 @@ impl Repo {
         }
         let (mut write, mut deleted) = (Vec::new(), Vec::new());
         for path in self.git.changed_files(&head.meta.base, &head.tree)? {
-            if fs::symlink_metadata(ws.path.join(&path)).is_ok() {
+            if fs::symlink_metadata(ws.path.join(names::path(&path))).is_ok() {
                 continue;
             }
             match self.git.entry(&head.tree, &path)? {
-                Some(_) => write.push(path),
+                Some(_) => write.push(names::path(&path)),
                 None => deleted.push(path),
             }
         }
@@ -760,7 +776,7 @@ impl Repo {
             let shared = SharedIndex::take(&ws.path)?;
             let mut index = shared.repo.index()?;
             for path in &deleted {
-                if let Some(mut entry) = index.get_path(Path::new(path), 0) {
+                if let Some(mut entry) = index.get_path(&names::path(path), 0) {
                     entry.flags_extended &= !SKIP_WORKTREE;
                     index.add(&entry)?;
                 }

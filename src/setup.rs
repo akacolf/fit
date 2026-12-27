@@ -53,10 +53,7 @@ pub fn init(cwd: &Path, dir: Option<&Path>, args: Init) -> Result<Report> {
     // Nothing of this is kept before the index is written.
     files::add_all(&repo)?;
     let mut index = repo.index()?;
-    let mut secrets: Vec<String> = index
-        .iter()
-        .map(|e| String::from_utf8_lossy(&e.path).into_owned())
-        .collect();
+    let mut secrets: Vec<String> = index.iter().map(|e| crate::names::shown(&e.path)).collect();
     secrets.retain(|path| looks_secret(path));
     if !secrets.is_empty() && !args.allow_secrets {
         // Once committed, they would stay in the history for everyone to read.

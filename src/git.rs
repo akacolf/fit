@@ -12,7 +12,7 @@ use crate::store::{
     DiffStatsFormat, Index, IndexEntry, IndexTime, MergeFileInput, MergeFileOptions, MergeOptions,
     ObjectFormat, ObjectType, Oid, Repository, RepositoryOpenFlags, Signature, Tree,
 };
-use crate::{files, filter, hooks, sign};
+use crate::{files, filter, hooks, names, sign};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, OsStr, c_char};
 use std::fs::{File, Metadata};
@@ -140,6 +140,30 @@ fn lossy(path: &[u8]) -> String {
     String::from_utf8_lossy(path).into_owned()
 }
 
+/// In a clone without all contents, say that this is why something was not found.
+fn lacking(repo: &Repository, e: Error) -> Error {
+    let partial = || {
+        let config = repo.config().and_then(|mut c| c.snapshot());
+        config.is_ok_and(|c| {
+            let mut found = c.entries(Some("^remote\\..*\\.(promisor|partialclonefilter)$"));
+            found
+                .as_mut()
+                .is_ok_and(|all| all.next().is_some_and(|e| e.is_ok()))
+        })
+    };
+    if e.code == "git_failed" && e.message.starts_with("object not found") && partial() {
+        return Error::new(
+            "partial_clone",
+            format!(
+                "this clone was made without all contents, and fit cannot get what is missing \
+                 here; make a complete one with fit clone ({})",
+                e.message
+            ),
+        );
+    }
+    e
+}
+
 impl Git {
     pub fn at(dir: impl AsRef<Path>) -> Self {
         Self {
@@ -211,7 +235,7 @@ impl Git {
             Some(repo) => repo,
             None => self.open()?,
         };
-        let result = f(&repo);
+        let result = f(&repo).map_err(|e| lacking(&repo, e));
         free().push(repo);
         result
     }
@@ -278,7 +302,19 @@ impl Git {
             format!("{rev}^{{commit}}")
         };
         self.fast(|r| Ok(r.revparse_single(&spec)?.id().to_string()))
-            .ok_or_else(|| Error::new("unknown_revision", format!("no such commit: {rev}")))
+            .ok_or_else(|| {
+                let current = self.current_branch();
+                let about_here =
+                    rev == "HEAD" || rev.strip_prefix("refs/heads/") == current.as_deref();
+                let why = match current {
+                    Some(branch) if about_here => format!(
+                        "there are no commits on {branch} yet; to make the first one: fit commit \
+                         -m <message>"
+                    ),
+                    _ => format!("no such commit: {rev}"),
+                };
+                Error::new("unknown_revision", why)
+            })
     }
 
     pub fn tree_of(&self, commit: &str) -> Result<String> {
@@ -597,13 +633,13 @@ impl Git {
     }
 
     /// The mode and id of a path in a tree.
-    fn find(&self, tree: &str, path: &str) -> Result<Option<(u32, Oid)>> {
+    fn find(&self, tree: &str, path: &[u8]) -> Result<Option<(u32, Oid)>> {
         let mut content = self.tree(tree)?;
-        let mut parts = path.split('/').peekable();
+        let mut parts = path.split(|b| *b == b'/').peekable();
         while let Some(part) = parts.next() {
             let found = items(&content, tree)?
                 .into_iter()
-                .find(|item| item.name == part.as_bytes())
+                .find(|item| item.name == part)
                 .map(|item| (item.mode, item.id, item.is_dir()));
             match found {
                 Some((mode, id, _)) if parts.peek().is_none() => return Ok(Some((mode, id))),
@@ -622,7 +658,7 @@ impl Git {
 
     /// `mode` and object id of a path in a tree, if it is there.
     pub fn entry(&self, tree: &str, path: &str) -> Result<Option<(String, String)>> {
-        let found = self.find(tree, path.trim_end_matches('/'))?;
+        let found = self.find(tree, &names::bytes(path.trim_end_matches('/')))?;
         Ok(found.map(|(bits, id)| (mode(bits), id.to_string())))
     }
 
@@ -630,23 +666,23 @@ impl Git {
     pub fn names_in(&self, tree: &str) -> Result<Vec<String>> {
         let content = self.tree(tree)?;
         let items = items(&content, tree)?;
-        Ok(items.iter().map(|item| lossy(item.name)).collect())
+        Ok(items.iter().map(|item| names::shown(item.name)).collect())
     }
 
     /// Every file at or below a path in a tree, or in all of it, as mode, object id and path.
     pub fn files_under(&self, tree: &str, path: &str) -> Result<Vec<(String, String, String)>> {
-        let path = path.trim_end_matches('/');
+        let path = names::bytes(path.trim_end_matches('/'));
         let mut all = Vec::new();
         if path.is_empty() {
-            self.walk(&self.tree(tree)?, tree, "", &mut all)?;
+            self.walk(&self.tree(tree)?, tree, b"", &mut all)?;
             return Ok(all);
         }
-        match self.find(tree, path)? {
+        match self.find(tree, &path)? {
             Some((bits, id)) if objects::is_dir(bits) => {
                 let content = self.object_of(id, ObjectType::Tree)?;
-                self.walk(&content, tree, &format!("{path}/"), &mut all)?;
+                self.walk(&content, tree, &[&path, &b"/"[..]].concat(), &mut all)?;
             }
-            Some((bits, id)) => all.push((mode(bits), id.to_string(), path.to_string())),
+            Some((bits, id)) => all.push((mode(bits), id.to_string(), names::shown(&path))),
             None => {}
         }
         Ok(all)
@@ -656,16 +692,16 @@ impl Git {
         &self,
         content: &[u8],
         top: &str,
-        prefix: &str,
+        prefix: &[u8],
         all: &mut Vec<(String, String, String)>,
     ) -> Result<()> {
         for item in items(content, top)? {
-            let path = format!("{prefix}{}", lossy(item.name));
+            let path = [prefix, item.name].concat();
             if item.is_dir() {
                 let below = self.object_of(item.id, ObjectType::Tree)?;
-                self.walk(&below, top, &format!("{path}/"), all)?;
+                self.walk(&below, top, &[&path, &b"/"[..]].concat(), all)?;
             } else {
-                all.push((mode(item.mode), item.id.to_string(), path));
+                all.push((mode(item.mode), item.id.to_string(), names::shown(&path)));
             }
         }
         Ok(())
@@ -705,6 +741,10 @@ impl Git {
             }
             read(&diff)
         })
+    }
+
+    pub fn empty_tree(&self) -> Result<String> {
+        self.with(|r| Ok(r.treebuilder(None)?.write()?.to_string()))
     }
 
     /// The tree of the commit before this one, or an empty one for the very first.
@@ -764,7 +804,9 @@ impl Git {
             index.read_tree(&tree_at(r, tree)?)?;
             for line in changes.split(|b| *b == 0).filter(|l| !l.is_empty()) {
                 let tab = line.iter().position(|b| *b == b'\t').ok_or_else(bad)?;
-                let (info, path) = (lossy(&line[..tab]), &line[tab + 1..]);
+                let info = lossy(&line[..tab]);
+                let path = lossy(&line[tab + 1..]);
+                let path = &*names::bytes(&path);
                 let (mode, id) = info.split_once(' ').ok_or_else(bad)?;
                 let mode = u32::from_str_radix(mode, 8).map_err(|_| bad())?;
                 if mode == 0 {
@@ -803,7 +845,7 @@ impl Git {
             let diff = r.diff_tree_to_workdir_with_index(Some(&tree), Some(&mut options))?;
             Ok(letters(&diff)?
                 .into_iter()
-                .filter(|(how, path)| how != "D" || !files::left_out(&index, path.as_bytes()))
+                .filter(|(how, path)| how != "D" || !files::left_out(&index, &names::bytes(path)))
                 .map(|(_, path)| path)
                 .collect())
         })
@@ -891,7 +933,7 @@ impl Git {
                     let top = r
                         .workdir()
                         .ok_or_else(|| Error::new("git_failed", "bare"))?;
-                    (None, Some(r.blob_path(&top.join(path))?))
+                    (None, Some(r.blob_path(&top.join(names::path(path)))?))
                 }
             };
             let id = blob.ok_or_else(|| Error::new("git_failed", format!("no file {path}")))?;
@@ -912,7 +954,12 @@ impl Git {
                     // At the end of a shallow clone, the parent is not there.
                     Some(c) if c.parent_count() > 0 => c.parent(0).ok(),
                     Some(_) => None,
-                    None => Some(r.head()?.peel_to_commit()?),
+                    // Without any commit yet, there is nothing before the file.
+                    None => r
+                        .head()
+                        .ok()
+                        .map(|head| head.peel_to_commit())
+                        .transpose()?,
                 };
                 let here = commit
                     .as_ref()
@@ -947,14 +994,40 @@ impl Git {
 }
 
 /// Paths the way libgit2 wants them. None at all means everything, as `.` does.
-pub fn pathspecs(paths: &[String]) -> Vec<&str> {
+pub fn pathspecs(paths: &[String]) -> Vec<Vec<u8>> {
     if paths.iter().any(|p| matches!(&**p, "." | "./" | "")) {
         return Vec::new();
     }
     paths
         .iter()
-        .map(|p| p.trim_start_matches("./").trim_end_matches('/'))
+        .map(|p| {
+            literal(&names::bytes(
+                p.trim_start_matches("./").trim_end_matches('/'),
+            ))
+        })
         .collect()
+}
+
+/// libgit2 reads these like the lines of a `.gitignore`, where spaces at the ends mean
+/// nothing, and some other characters something else.
+fn literal(path: &[u8]) -> Vec<u8> {
+    let is_pattern = path.iter().any(|b| b"*?[".contains(b));
+    let start = path.len() - path.trim_ascii_start().len();
+    let end = path.trim_ascii_end().len();
+    let mut out = Vec::with_capacity(path.len());
+    for (i, byte) in path.iter().enumerate() {
+        let special = match byte {
+            b'!' | b'#' => i == 0,
+            b'\\' => !is_pattern,
+            b'\n' | b'\x0b' | b'\x0c' => true,
+            _ => i < start || i >= end,
+        };
+        if special {
+            out.push(b'\\');
+        }
+        out.push(*byte);
+    }
+    out
 }
 
 /// How the message of every checkpoint begins.
@@ -970,6 +1043,12 @@ pub fn patch(diff: &Diff) -> Result<String> {
         out.extend(line.content());
         true
     })?;
+    if std::str::from_utf8(&out).is_err() {
+        eprintln!(
+            "warning: not all of this patch is UTF-8; what is not shows as \u{fffd}, so the patch \
+             cannot be applied"
+        );
+    }
     Ok(text(&out))
 }
 
@@ -991,7 +1070,7 @@ pub fn letters(diff: &Diff) -> Result<Vec<(String, String)>> {
                 _ => "M",
             };
             let path = d.new_file().path_bytes().or(d.old_file().path_bytes())?;
-            Some((letter.to_string(), lossy(path)))
+            Some((letter.to_string(), names::shown(path)))
         })
         .collect())
 }
@@ -1027,7 +1106,7 @@ pub fn shown(who: &Signature) -> String {
 }
 
 fn file_in(commit: &Commit, path: &str) -> Result<Option<Oid>> {
-    match commit.tree()?.get_path(Path::new(path)) {
+    match commit.tree()?.get_path(&names::path(path)) {
         Ok(e) if e.kind() == Some(ObjectType::Blob) => Ok(Some(e.id())),
         Ok(_) => Ok(None),
         Err(e) if e.code() == store::ErrorCode::NotFound => Ok(None),
@@ -1044,8 +1123,8 @@ fn old_name(r: &Repository, before: &Commit, after: &Commit, path: &str) -> Resu
     Ok(diff
         .deltas()
         .filter(|d| d.status() == store::Delta::Renamed)
-        .find(|d| d.new_file().path_bytes() == Some(path.as_bytes()))
-        .and_then(|d| Some(lossy(d.old_file().path_bytes()?))))
+        .find(|d| d.new_file().path_bytes() == Some(&*names::bytes(path)))
+        .and_then(|d| Some(names::shown(d.old_file().path_bytes()?))))
 }
 
 /// Where a line of `new` was in `old`, or `None` if it was not there.
@@ -1186,7 +1265,7 @@ fn settle_index(r: &Repository, mut index: Index, ours: &str, theirs: &str) -> R
                     stage: i as u8 + 1,
                     mode: mode(e.mode),
                     blob: e.id.to_string(),
-                    path: lossy(same.as_ref().unwrap_or(&e.path)),
+                    path: names::shown(same.as_ref().unwrap_or(&e.path)),
                 });
             }
         }

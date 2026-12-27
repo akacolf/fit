@@ -139,7 +139,7 @@ fn uncommitted(r: &store::Repository) -> Result<Vec<(String, String)>> {
             } else {
                 "M"
             };
-            let path = String::from_utf8_lossy(entry.path_bytes()).into_owned();
+            let path = crate::names::shown(entry.path_bytes());
             Some((letter.to_string(), path))
         })
         .collect();

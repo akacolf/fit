@@ -176,7 +176,7 @@ fn spawn_locked(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
 
     let path = match args.path {
         Some(p) => cwd.join(p),
-        None => repo.workspace_home().join(&args.name),
+        None => repo.make_home()?.join(&args.name),
     };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

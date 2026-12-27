@@ -104,7 +104,7 @@ fit drop                              # remove the workspace, keep its history
 | `bisect --good <commit> --run <command>` | Find the commit that broke something, in a checkout of its own. |
 | `branch [<name>]` | Create a branch, `--from` any commit; also `--rename` and `--delete`. Without a name, list branches and how far they are from the remote. |
 | `switch <branch>` | Check out another branch in the main working tree. |
-| `commit -m <message>` | Commit everything that changed in the main working tree. |
+| `commit -m <message>` | Commit everything that changed in the main working tree, also as the first commit. |
 | `reset <commit>` | Move a branch to another commit. Stops if that would overwrite edits. |
 | `moves [<branch>]` | Show where a branch has been, also at commits that it lost. |
 | `abort` | Give up a merge, rebase, cherry-pick or revert that git left unfinished. |
@@ -393,6 +393,8 @@ in `.claude/settings.json`:
   and size of each. Get them by name
   (`diff --path <file>`, `show <commit>:<file>`, `conflicts <file>`), or everything with
   `--all`. A directory given to `--path` does not count as naming the files in it.
+- Names of files are shown as they are. One that is not UTF-8 is in quotes, as git writes it:
+  `"caf\351.txt"`. Commands take it like that, or as it is.
 - Repeating `checkpoint`, `sync` or `land` when nothing changed is a no-op.
 - `sync` and `land` either complete or, on conflict, leave your files alone and
   list the conflicting ones.
@@ -492,6 +494,10 @@ credential helpers keep. fit never starts git.
   makes a full copy elsewhere.
 - Changes inside submodules are not captured, and `land --verify` does not fetch
   submodules for the tests.
+- In a clone without all contents (`git clone --filter`), fit cannot get what is missing:
+  `partial_clone`. It cannot read git's split index either: `split_index`. Both change nothing.
+- A file whose full path is longer than the system allows, 4096 bytes on Linux, is not seen and
+  not saved.
 - If a file is in conflict with a directory of the same name, `resolve` cannot
   settle it. Move yours, then run `fit sync`.
 

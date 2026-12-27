@@ -19,6 +19,7 @@ mod inspect;
 mod known;
 mod limit;
 mod merge;
+mod names;
 mod net;
 mod objects;
 mod queue;
@@ -225,7 +226,7 @@ enum Cmd {
         #[command(flatten)]
         place: Place,
         /// Only this file or directory (repeatable)
-        #[arg(long = "path", value_name = "PATH")]
+        #[arg(long = "path", value_name = "PATH", value_parser = names::Name)]
         paths: Vec<String>,
         /// Only count the lines
         #[arg(long)]
@@ -241,7 +242,7 @@ enum Cmd {
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
         /// Only commits that changed this file or directory (repeatable)
-        #[arg(long = "path", value_name = "PATH")]
+        #[arg(long = "path", value_name = "PATH", value_parser = names::Name)]
         paths: Vec<String>,
         #[arg(long)]
         author: Option<String>,
@@ -267,7 +268,7 @@ enum Cmd {
     },
     /// Show a commit, or as <commit>:<path> a file as it was
     Show {
-        #[arg(value_name = "COMMIT[:PATH]")]
+        #[arg(value_name = "COMMIT[:PATH]", value_parser = names::Name)]
         what: String,
         /// Unless in a terminal, long files are left out: show them too
         #[arg(long)]
@@ -297,7 +298,7 @@ enum Cmd {
     /// Give files or directories back the contents they had
     Restore {
         /// Relative to the top of the workspace
-        #[arg(required = true)]
+        #[arg(required = true, value_parser = names::Name)]
         paths: Vec<String>,
         /// Commit or checkpoint [default: the workspace's base]
         #[arg(long, value_name = "COMMIT")]
@@ -340,6 +341,7 @@ enum Cmd {
         #[arg(long)]
         all: bool,
         /// Only these files, however long, relative to the top of the workspace
+        #[arg(value_parser = names::Name)]
         files: Vec<String>,
     },
     /// Sync, keeping the workspace's version of files you have merged by hand
@@ -350,12 +352,12 @@ enum Cmd {
         #[arg(long, value_name = "COMMIT")]
         at: String,
         /// Files, relative to the top of the workspace
-        #[arg(required = true)]
+        #[arg(required = true, value_parser = names::Name)]
         files: Vec<String>,
     },
     /// Show the agent, prompt and test run behind a line
     Why {
-        #[arg(value_name = "FILE:LINE")]
+        #[arg(value_name = "FILE:LINE", value_parser = names::Name)]
         spot: String,
     },
     /// Turn the workspace's changes into one commit on its target branch
@@ -538,7 +540,7 @@ Settings of fit, which options override:
     },
     /// List the files that are not ignored, or those of a commit
     Files {
-        #[arg(value_name = "PATH")]
+        #[arg(value_name = "PATH", value_parser = names::Name)]
         paths: Vec<String>,
         #[arg(long, value_name = "COMMIT")]
         at: Option<String>,
@@ -547,7 +549,7 @@ Settings of fit, which options override:
     Grep {
         /// A regular expression, as grep -E takes it
         pattern: String,
-        #[arg(value_name = "PATH")]
+        #[arg(value_name = "PATH", value_parser = names::Name)]
         paths: Vec<String>,
         #[arg(long, value_name = "COMMIT")]
         at: Option<String>,

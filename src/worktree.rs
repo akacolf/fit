@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::git::{Git, oid};
 use crate::store::Repository;
 use crate::{files, hooks, sparse};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -15,17 +15,62 @@ use std::path::{Path, PathBuf};
 /// The main working tree of a repository, also if it is somewhere else than usual.
 pub fn main_of(repo: &Repository) -> Result<PathBuf> {
     let common = repo.commondir();
+    if !repo.is_worktree() {
+        // This is the one, wherever its repository is kept, unless there is none.
+        let main = repo.workdir().unwrap_or(common).to_path_buf();
+        if !common.ends_with(".git") && repo.workdir().is_some() {
+            remember(common, &main)?;
+        }
+        return Ok(main);
+    }
     if common.ends_with(".git")
         && let Some(parent) = common.parent()
     {
         return Ok(parent.to_path_buf());
     }
-    // Submodules, bare repositories and --separate-git-dir.
+    // Bare repositories, submodules, which say where they are used, and --separate-git-dir,
+    // where nothing does.
     let main = Repository::open(common)?;
-    if main.workdir().is_none() && !main.is_bare() && !repo.is_worktree() {
-        return Ok(repo.workdir().unwrap_or(common).to_path_buf());
+    if main.is_bare() {
+        return Ok(common.to_path_buf());
     }
-    Ok(main.workdir().unwrap_or(common).to_path_buf())
+    if main.config()?.get_path("core.worktree").is_ok()
+        && let Some(top) = main.workdir()
+    {
+        return Ok(top.to_path_buf());
+    }
+    let known =
+        fs::read(common.join(MAIN_FILE)).map(|path| PathBuf::from(OsString::from_vec(path)));
+    match known {
+        Ok(path) if leads_to(&path, common) => Ok(path),
+        _ => Err(Error::new(
+            "no_main_tree",
+            format!(
+                "the repository at {} does not say where its main working tree is; run fit status \
+                 there once",
+                common.display()
+            ),
+        )),
+    }
+}
+
+/// Where we note the main working tree of a repository that does not know it.
+const MAIN_FILE: &str = "fit/main";
+
+fn remember(common: &Path, main: &Path) -> Result<()> {
+    let file = common.join(MAIN_FILE);
+    let main = main.as_os_str().as_bytes();
+    if fs::read(&file).is_ok_and(|known| known == main) {
+        return Ok(());
+    }
+    fs::create_dir_all(common.join("fit"))?;
+    Ok(fs::write(file, main)?)
+}
+
+/// Whether a working tree still belongs to this repository.
+fn leads_to(tree: &Path, common: &Path) -> bool {
+    let same = |a: &Path| fs::canonicalize(a).ok() == fs::canonicalize(common).ok();
+    Repository::open(tree).is_ok_and(|r| !r.is_worktree() && same(r.commondir()))
 }
 
 /// Create a working tree with the files of `commit`, or only those in the directories

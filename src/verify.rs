@@ -4,12 +4,15 @@ use crate::error::Result;
 use crate::git::REDIRECTING_VARS;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How much of the output to keep for whoever has to fix the failure.
 const TAIL: u64 = 4000;
+
+/// How many logs of failed runs to keep.
+const LOGS: usize = 50;
 
 #[derive(Clone)]
 pub struct Outcome {
@@ -17,6 +20,8 @@ pub struct Outcome {
     pub timed_out: bool,
     /// The end of what the command printed.
     pub output: String,
+    /// Where all of it is, if the command failed.
+    pub log: Option<PathBuf>,
     /// Nothing the command started is still running, as far as we can tell.
     pub quiet: bool,
 }
@@ -47,8 +52,14 @@ pub fn run_shown(dir: &Path, command: &str) -> Result<i32> {
     Ok(code(status))
 }
 
-/// Run a command, collecting its output in the file `log`.
-pub fn run_logged(dir: &Path, command: &str, limit: Duration, log: &Path) -> Result<Outcome> {
+/// Run a command, collecting its output in a file in `logs`. Only the end of it is
+/// returned, because all of it could fill an agent's context.
+pub fn run_logged(dir: &Path, command: &str, limit: Duration, logs: &Path) -> Result<Outcome> {
+    fs::create_dir_all(logs)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let log = &logs.join(format!("{now:024}-{}.log", std::process::id()));
     let file = File::create(log)?;
     // Everything the command starts inherits the log, and the lock with it.
     file.lock()?;
@@ -71,13 +82,33 @@ pub fn run_logged(dir: &Path, command: &str, limit: Duration, log: &Path) -> Res
     };
     let output = tail(log)?;
     let quiet = !timed_out && File::open(log)?.try_lock().is_ok();
-    let _ = fs::remove_file(log);
+    let failed = timed_out || !status.success();
+    if failed {
+        forget_old(logs);
+    } else {
+        let _ = fs::remove_file(log);
+    }
     Ok(Outcome {
         exit_code: code(status),
         timed_out,
         output,
+        log: failed.then(|| log.clone()),
         quiet,
     })
+}
+
+/// Remove all but the newest logs, and never one that is being written.
+fn forget_old(logs: &Path) {
+    let Ok(entries) = fs::read_dir(logs) else {
+        return;
+    };
+    let mut all: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
+    all.sort();
+    for old in all.iter().rev().skip(LOGS) {
+        if File::open(old).is_ok_and(|f| f.try_lock().is_ok()) {
+            let _ = fs::remove_file(old);
+        }
+    }
 }
 
 fn tail(log: &Path) -> Result<String> {

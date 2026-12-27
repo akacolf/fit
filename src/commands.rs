@@ -4,12 +4,13 @@ use crate::git::{By, Expect};
 use crate::known::Known;
 use crate::queue::{self, Answer, Request};
 use crate::repo::{Checkpoint, Kind, Meta, Repo, Verify, Workspace, validate_name};
-use crate::verify::run_shown;
+use crate::verify::{run_logged, run_shown};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 /// What a command prints: JSON for agents, text for people.
 pub struct Report {
@@ -297,6 +298,8 @@ pub struct CheckpointArgs {
     pub model: Option<String>,
     pub prompt: Option<String>,
     pub verify: Option<String>,
+    /// Return the end of what the command prints instead of showing all of it.
+    pub quiet: bool,
 }
 
 pub fn checkpoint(repo: &Repo, ws: &Workspace, args: CheckpointArgs) -> Result<Report> {
@@ -306,9 +309,21 @@ pub fn checkpoint(repo: &Repo, ws: &Workspace, args: CheckpointArgs) -> Result<R
     drop(lock); // tests can be slow; do not block other commands meanwhile
 
     let mut verify = None;
+    let (mut output, mut log) = (None, None);
     if let Some(command) = args.verify {
-        let exit_code = run_shown(&ws.path, &command)?;
-        verify = Some(Verify { command, exit_code });
+        let exit_code = if args.quiet {
+            let logs = repo.state.join("logs");
+            let outcome = run_logged(&ws.path, &command, Duration::MAX, &logs)?;
+            (output, log) = (Some(outcome.output), outcome.log);
+            outcome.exit_code
+        } else {
+            run_shown(&ws.path, &command)?
+        };
+        verify = Some(Verify {
+            command,
+            exit_code,
+            failed_before: 0,
+        });
     }
 
     let _lock = repo.lock(&ws.name)?;
@@ -377,7 +392,7 @@ pub fn checkpoint(repo: &Repo, ws: &Workspace, args: CheckpointArgs) -> Result<R
                 v.exit_code
             ),
         )
-        .with(json!({ "checkpoint": new })));
+        .with(json!({ "checkpoint": new, "output": output, "log": log })));
     }
     let verified = if new.meta.verify.is_some() {
         " (verified)"
@@ -670,6 +685,7 @@ pub struct Land {
     pub verified: bool,
     pub verify: Option<String>,
     pub timeout_secs: u64,
+    pub reruns: u32,
 }
 
 fn nothing_to_land(ws: &Workspace) -> Result<Report> {
@@ -685,7 +701,10 @@ pub fn land(repo: &Repo, ws: &Workspace, args: Land) -> Result<Report> {
     }
     let message = format!("{}\n", args.message.trim_end());
     match args.verify {
-        Some(command) => land_tested(repo, ws, message, command, args.timeout_secs),
+        Some(command) => {
+            let limits = (args.timeout_secs, args.reruns);
+            land_tested(repo, ws, message, command, limits)
+        }
         None => land_now(repo, ws, &message, args.verified),
     }
 }
@@ -695,7 +714,7 @@ fn land_tested(
     ws: &Workspace,
     message: String,
     command: String,
-    timeout_secs: u64,
+    (timeout_secs, reruns): (u64, u32),
 ) -> Result<Report> {
     let head = {
         // Released before the tests, so the agent can go on working.
@@ -715,17 +734,19 @@ fn land_tested(
             message,
             command: command.clone(),
             timeout_secs,
+            reruns,
             author: repo.git.identity("AUTHOR")?,
             committer: repo.git.identity("COMMITTER")?,
         },
     )?;
     step("answered");
-    let (commit, tree, batch) = match answer {
+    let (commit, tree, batch, failed_before) = match answer {
         Answer::Landed {
             commit,
             tree,
             batch,
-        } => (commit, tree, batch),
+            failed_before,
+        } => (commit, tree, batch, failed_before),
         Answer::Nothing => return nothing_to_land(ws),
         Answer::Refused {
             code,
@@ -735,6 +756,9 @@ fn land_tested(
             if let Some(output) = details["output"].as_str().filter(|o| !o.is_empty()) {
                 eprintln!("{output}");
             }
+            if let Some(log) = details["log"].as_str() {
+                eprintln!("(all output: {log})");
+            }
             return Err(Answer::into_error(&code, message, details));
         }
     };
@@ -742,6 +766,7 @@ fn land_tested(
     let verify = Verify {
         command,
         exit_code: 0,
+        failed_before,
     };
     let advanced = match repo.find(&ws.name)? {
         Some(ws) => repo.autosave(&ws).and_then(|(now, _)| {
@@ -803,6 +828,10 @@ fn landed(
         text += &format!(", tested with `{}`", v.command);
         if *batch > 1 {
             text += &format!(" together with {} other changes", batch - 1);
+        }
+        if v.failed_before > 0 {
+            let times = v.failed_before;
+            text += &format!("\nwarning: flaky: it failed {times} times on the same files first");
         }
     }
     if let Some(w) = &warning {

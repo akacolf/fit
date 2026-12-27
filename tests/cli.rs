@@ -753,6 +753,54 @@ fn a_killed_landing_does_not_block_the_queue() {
 }
 
 #[test]
+fn landings_on_other_branches_do_not_wait() {
+    let s = Sandbox::new();
+    git(&s.repo, &["branch", "release/1"]);
+    let one = s.spawn("one");
+    let out = fit(&s.repo, &["spawn", "two", "--onto", "release/1"]);
+    let two = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    write(&one, "1.txt", "1");
+    write(&two, "2.txt", "2");
+    let begun = s.repo.with_file_name("begun");
+    let go = s.repo.with_file_name("go");
+    let held = format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; test -e 1.txt && test ! -e 2.txt",
+        begun.display(),
+        go.display()
+    );
+    let slow = start(&one, &["land", "-m", "1", "--verify", &held]);
+    wait_until("main is being tested", || begun.exists());
+
+    // Lands, in a checkout of its own, while the tests for main still run.
+    let quick = "test -e 2.txt && test ! -e 1.txt";
+    let out = fit(&two, &["land", "-m", "2", "--verify", quick]);
+    assert_eq!(out["landed"], true);
+    assert_eq!(git(&s.repo, &["show", "release/1:2.txt"]), "2");
+    assert_eq!(git(&s.repo, &["rev-list", "--count", "main"]), "1");
+    // Neither does dropping a workspace wait, nor take the checkout in use.
+    fit(&two, &["drop"]);
+
+    fs::write(&go, "").unwrap();
+    let (code, json) = finish(slow);
+    assert_eq!(code, 0, "{json}");
+    assert_eq!(read(&s.repo, "1.txt"), "1");
+    assert_eq!(test_sites(&s).len(), 1, "one is kept");
+
+    fit(&one, &["drop"]);
+    assert!(test_sites(&s).is_empty());
+    let state = s.repo.join(".git/fit");
+    assert_eq!(fs::read_dir(state.join("idle-sites")).unwrap().count(), 0);
+    let left = fs::read_dir(state.join("locks"))
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("_verify-")
+        })
+        .count();
+    assert_eq!(left, 0, "no locks of checkouts that are gone");
+}
+
+#[test]
 fn land_verify_keeps_each_authors_name() {
     let s = Sandbox::new();
     let ws = s.spawn("one");

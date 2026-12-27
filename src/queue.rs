@@ -1,9 +1,10 @@
 //! `land --verify`: only ever move the target branch to files that passed.
 //!
 //! There is no server. Every `land --verify` files a request and then waits for
-//! one lock. Whoever gets it serves the oldest request together with all others
-//! that can share a test run, so by the time the rest get the lock, most find
-//! their answer waiting.
+//! the lock of its target branch. Whoever gets it serves the oldest request for
+//! that branch together with all others that can share a test run, so by the time
+//! the rest get the lock, most find their answer waiting. Other branches have
+//! their own lock and never wait for this one.
 //!
 //! A batch is merged into one candidate and tested once, in a checkout of its
 //! own. If that fails, the batch is split in two and each half is tried, which
@@ -15,7 +16,7 @@
 use crate::commands::{check_warm, clone_path, conflict, short};
 use crate::error::{Error, Result};
 use crate::git::{By, Git};
-use crate::repo::{Repo, Verify, Workspace};
+use crate::repo::{Lock, Repo, Verify, Workspace};
 use crate::verify::{Outcome, run_logged};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -131,13 +132,21 @@ impl Drop for Ticket {
 /// Queue a request and return once it has been decided.
 pub fn submit(repo: &Repo, request: &Request) -> Result<Answer> {
     let ticket = Ticket::file(repo, request)?;
-    let _turn = repo.lock("_queue")?;
+    let _turn = repo.lock(&turn(&request.ws.target)?)?;
     loop {
         if let Some(answer) = ticket.answer()? {
             return Ok(answer);
         }
-        serve(repo)?;
+        serve(repo, &request.ws.target)?;
     }
+}
+
+/// Name of the lock for landing on `target`. Branch names can have slashes and
+/// be as long as a file name may be, or differ only in case, so use a hash.
+fn turn(target: &str) -> Result<String> {
+    let hash = git2::Oid::hash_object(git2::ObjectType::Blob, target.as_bytes())
+        .map_err(|e| Error::new("git_failed", e.message()))?;
+    Ok(format!("_queue-{hash}"))
 }
 
 struct Waiting {
@@ -158,8 +167,8 @@ impl Waiting {
     }
 }
 
-/// Undecided requests of living processes, oldest first.
-fn waiting(repo: &Repo) -> Result<Vec<Waiting>> {
+/// Undecided requests of living processes to land on `target`, oldest first.
+fn waiting(repo: &Repo, target: &str) -> Result<Vec<Waiting>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(repo.state.join("queue"))? {
         let path = entry?.path();
@@ -177,9 +186,9 @@ fn waiting(repo: &Repo) -> Result<Vec<Waiting>> {
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };
-        let request = serde_json::from_slice(&bytes)?;
+        let request: Request = serde_json::from_slice(&bytes)?;
         let w = Waiting { path, request };
-        if !w.answered() {
+        if w.request.ws.target == target && !w.answered() {
             found.push(w);
         }
     }
@@ -188,8 +197,8 @@ fn waiting(repo: &Repo) -> Result<Vec<Waiting>> {
 }
 
 /// Decide the oldest request and all that can be tested along with it.
-fn serve(repo: &Repo) -> Result<()> {
-    let mut all = waiting(repo)?.into_iter();
+fn serve(repo: &Repo, target: &str) -> Result<()> {
+    let mut all = waiting(repo, target)?.into_iter();
     let first = all
         .next()
         .ok_or_else(|| Error::new("io", "the landing request disappeared"))?;
@@ -338,7 +347,7 @@ impl Round<'_> {
             &self.site.path,
             command,
             Duration::from_secs(self.request.timeout_secs),
-            &self.repo.state.join("verify.log"),
+            &self.site.log(),
         )?;
         self.site.quiet = quiet && outcome.quiet;
         let changed = self.site.changed_files(&commit)?;
@@ -416,11 +425,14 @@ fn judge(
 }
 
 /// A checkout to run tests in, next to the workspaces. Writing all files of a
-/// big repository takes long, so it is kept for the next landing.
+/// big repository takes long, so one is kept for the next landing, on whatever
+/// branch that is.
 ///
-/// Only an idle one is reused: `idle_file` names it once its tests are known to
-/// be over, and is deleted before it is used again. If fit is killed there is no
-/// such file, and the tests may still be running in there, so it is replaced.
+/// Only an idle one is reused: a file in `idle_dir` names it once its tests are
+/// known to be over, and is deleted before it is used again. If fit is killed
+/// there is no such file, and the tests may still be running in there, so it is
+/// replaced. While in use it is locked, so that landings on other branches can
+/// tell it from one left by a killed fit.
 struct TestSite<'a> {
     repo: &'a Repo,
     path: PathBuf,
@@ -428,29 +440,42 @@ struct TestSite<'a> {
     used: bool,
     /// Every command that ran here is over, along with all it started.
     quiet: bool,
+    _in_use: Lock,
 }
 
 const SITE_PREFIX: &str = "_verify-";
 
-fn idle_file(repo: &Repo) -> PathBuf {
-    repo.state.join("verify-site")
+fn idle_dir(repo: &Repo) -> PathBuf {
+    repo.state.join("idle-sites")
 }
 
-/// Take the idle checkout, if there is one, so that nobody else will use it.
-fn take_idle(repo: &Repo) -> Option<PathBuf> {
-    let file = idle_file(repo);
-    let name = fs::read_to_string(&file).ok()?;
-    fs::remove_file(&file).ok()?;
-    let path = repo.workspace_home().join(&name);
-    (name.starts_with(SITE_PREFIX) && !name.contains('/') && path.join(".git").exists())
-        .then_some(path)
+/// Names of the idle checkouts.
+fn idle(repo: &Repo) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(idle_dir(repo)) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with(SITE_PREFIX))
+        .collect()
 }
 
-/// Remove the idle checkout. Does nothing during a landing.
+/// Take an idle checkout, if there is one, so that nobody else will use it.
+fn take_idle(repo: &Repo) -> Option<(PathBuf, Lock)> {
+    idle(repo).into_iter().find_map(|name| {
+        // Never wait here: whoever was faster keeps it locked during its tests,
+        // and our caller may hold the lock on the repository, which they need.
+        let in_use = repo.try_lock(&name).ok()??;
+        // Of all that try, one succeeds in deleting the file.
+        fs::remove_file(idle_dir(repo).join(&name)).ok()?;
+        let path = repo.workspace_home().join(&name);
+        path.join(".git").exists().then_some((path, in_use))
+    })
+}
+
+/// Remove the idle checkouts.
 pub fn tidy(repo: &Repo) {
-    if let Ok(Some(_turn)) = repo.try_lock("_queue")
-        && let Some(path) = take_idle(repo)
-    {
+    while let Some((path, _in_use)) = take_idle(repo) {
         remove(repo, &path);
     }
 }
@@ -458,11 +483,12 @@ pub fn tidy(repo: &Repo) {
 impl<'a> TestSite<'a> {
     fn open(repo: &'a Repo, commit: &str) -> Result<Self> {
         match take_idle(repo) {
-            Some(path) => Ok(Self {
+            Some((path, in_use)) => Ok(Self {
                 repo,
                 path,
                 used: true,
                 quiet: true,
+                _in_use: in_use,
             }),
             None => Self::create(repo, commit),
         }
@@ -472,10 +498,14 @@ impl<'a> TestSite<'a> {
         let home = repo.workspace_home();
         fs::create_dir_all(&home)?;
         let _lock = repo.lock_repo()?;
-        // We hold the queue lock, so any that exist were left by a killed fit.
+        // Those that are neither idle nor in use were left by a killed fit.
         for entry in fs::read_dir(&home)? {
             let entry = entry?;
-            if entry.file_name().to_string_lossy().starts_with(SITE_PREFIX) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(SITE_PREFIX)
+                && let Some(_abandoned) = repo.try_lock(&name)?
+                && !idle(repo).contains(&name)
+            {
                 remove(repo, &entry.path());
             }
         }
@@ -483,7 +513,9 @@ impl<'a> TestSite<'a> {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         // Never the same path twice: old tests may still be writing to it.
-        let path = home.join(format!("{SITE_PREFIX}{}-{now}", std::process::id()));
+        let name = format!("{SITE_PREFIX}{}-{now}", std::process::id());
+        let in_use = repo.lock(&name)?;
+        let path = home.join(name);
         let shown = path.to_string_lossy();
         let args = [
             "worktree", "add", "--quiet", "--detach", "--", &shown, commit,
@@ -497,7 +529,14 @@ impl<'a> TestSite<'a> {
             path,
             used: false,
             quiet: true,
+            _in_use: in_use,
         })
+    }
+
+    /// Where the output of the tests goes.
+    fn log(&self) -> PathBuf {
+        let name = self.path.file_name().unwrap_or_default();
+        self.repo.state.join(name).with_extension("log")
     }
 
     /// Hold exactly the files of `commit` plus fresh copies of warm paths.
@@ -558,10 +597,13 @@ impl Drop for TestSite<'_> {
     fn drop(&mut self) {
         // Build output can be big, and the next tests may not use it anyway.
         let tidy = || Git::at(&self.path).run(&["clean", "-ffdxq"]).is_ok();
+        // One is enough to keep, however many branches were landed on at once.
         if self.quiet
+            && idle(self.repo).is_empty()
             && tidy()
             && let Some(name) = self.path.file_name()
-            && fs::write(idle_file(self.repo), name.as_encoded_bytes()).is_ok()
+            && fs::create_dir_all(idle_dir(self.repo)).is_ok()
+            && fs::write(idle_dir(self.repo).join(name), "").is_ok()
         {
             return;
         }
@@ -595,5 +637,10 @@ fn remove(repo: &Repo, path: &Path) {
     if repo.git.run(&args).is_err() {
         let _ = fs::remove_dir_all(path);
         let _ = repo.git.run(&["worktree", "prune"]);
+    }
+    // The path is never used again, so neither are its lock and log.
+    if let Some(name) = path.file_name() {
+        let _ = fs::remove_file(repo.state.join("locks").join(name));
+        let _ = fs::remove_file(repo.state.join(name).with_extension("log"));
     }
 }

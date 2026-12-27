@@ -31,8 +31,7 @@ Needs git 2.38 or newer. macOS, and Linux with glibc 2.35 or newer, such as Ubun
 curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | sh
 ```
 
-This checks the download's SHA-256 and puts `fit` in `~/.local/bin`. Run it again to
-update. To choose a version or another directory, set `FIT_VERSION` or
+This checks the download's SHA-256 and puts `fit` in `~/.local/bin`. To choose a version or another directory, set `FIT_VERSION` or
 `FIT_INSTALL_DIR` for `sh`:
 
 ```sh
@@ -46,6 +45,17 @@ or newer and a C compiler:
 ```sh
 cargo install --git https://github.com/akacolf/fit
 ```
+
+### Update
+
+```sh
+fit update           # replace fit with the latest release
+fit update --check   # only say whether there is one
+```
+
+fit 0.3.0 and older do not have this command: run the install command again. fit
+never looks for updates by itself. If you installed it with cargo, `fit update`
+shows the cargo command to run instead.
 
 ## Use
 
@@ -81,6 +91,7 @@ fit drop                              # remove the workspace, keep its history
 | `land` | Squash the workspace into one commit. `--verify` tests the merged result first; `--verified` accepts an earlier passing `checkpoint --verify` on the same files. |
 | `why <file>:<line>` | Show the commit, agent, model, prompt and test run behind a line. |
 | `drop` | Remove a workspace. Its checkpoints stay available. |
+| `update` | Replace fit with the latest release. `--check` only looks. |
 
 ## Landing without breaking the branch
 

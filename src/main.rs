@@ -4,6 +4,7 @@ mod error;
 mod git;
 mod queue;
 mod repo;
+mod update;
 mod verify;
 mod watch;
 mod why;
@@ -178,9 +179,18 @@ enum Cmd {
         #[command(flatten)]
         target: Target,
     },
+    /// Replace fit itself with the latest release
+    Update {
+        /// Only say whether there is a newer release
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 fn run(command: Cmd, as_json: bool) -> Result<Report> {
+    if let Cmd::Update { check } = command {
+        return update::update(check); // works outside a repository too
+    }
     let cwd = std::env::current_dir()?;
     let repo = Repo::discover(&cwd)?;
     let pick = |t: Target| repo.select(t.workspace.as_deref());
@@ -265,6 +275,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             },
         ),
         Cmd::Drop { target } => commands::drop_workspace(&repo, &pick(target)?),
+        Cmd::Update { .. } => unreachable!("handled above"),
     }
 }
 

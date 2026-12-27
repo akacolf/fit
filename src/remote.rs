@@ -121,6 +121,54 @@ pub fn create_branch(repo: &Repo, cwd: &Path, name: &str, from: Option<String>) 
     )
 }
 
+/// Delete a local branch that nothing needs any more. Its commits must be on
+/// another branch, here or as last seen on a remote.
+pub fn delete_branch(repo: &Repo, name: &str) -> Result<Report> {
+    check_branch_name(repo, name)?;
+    let _lock = repo.lock_repo()?;
+    let tip = repo
+        .branch_tip(name)
+        .map_err(|_| Error::new("unknown_branch", format!("there is no branch '{name}'")))?;
+    let landing: Vec<String> = repo
+        .workspaces()?
+        .into_iter()
+        .filter(|w| w.target == name)
+        .map(|w| w.name)
+        .collect();
+    let checkout = repo.checkout_of(name)?;
+    if checkout.is_some() || !landing.is_empty() {
+        let why = match &checkout {
+            Some(dir) => format!("is checked out at {}", dir.display()),
+            None => format!("is where these workspaces land: {}", landing.join(", ")),
+        };
+        return Err(Error::new("branch_in_use", format!("'{name}' {why}"))
+            .with(json!({ "checked_out_at": checkout, "workspaces": landing })));
+    }
+    let own = format!("refs/heads/{name}");
+    let holders = repo.git.run(&[
+        "for-each-ref",
+        "--format=%(refname)",
+        &format!("--contains={tip}"),
+        "refs/heads/",
+        "refs/remotes/",
+    ])?;
+    if !holders.lines().any(|holder| holder != own) {
+        return Err(Error::new(
+            "branch_not_merged",
+            format!(
+                "nothing was deleted: no other branch has the commits of '{name}' \
+                 (to delete it anyway: git branch -D {name})"
+            ),
+        )
+        .with(json!({ "commit": tip })));
+    }
+    repo.git.run(&["branch", "-D", "--quiet", "--", name])?;
+    report(
+        json!({ "branch": name, "commit": tip, "deleted": true }),
+        format!("deleted {name} (was {})", short(&tip)),
+    )
+}
+
 pub fn list_branches(repo: &Repo) -> Result<Report> {
     let out = repo.git.run(&[
         "for-each-ref",

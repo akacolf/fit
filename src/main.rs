@@ -45,7 +45,7 @@ use clap::{Args, Parser, Subcommand};
 use commands::{CheckpointArgs, Land, Report, Spawn};
 use conflicts::Choice;
 use error::{Error, Result};
-use repo::{Repo, Workspace};
+use repo::{Outside, Repo, Workspace};
 use serde_json::json;
 use std::io::Write;
 use std::path::PathBuf;
@@ -688,13 +688,15 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
         other => other,
     };
     let repo = Repo::discover(&cwd)?;
-    let pick = |t: Target| repo.select(t.workspace.as_deref());
-    let main_tree = || {
-        repo.main_tree()?
-            .ok_or_else(|| Error::new("no_main_tree", "there is no main working tree to save"))
+    let select = |t: Target, outside| repo.select(t.workspace.as_deref(), outside);
+    let pick = |t: Target| select(t, Outside::Workspaces);
+    let find = |p: Place, outside| -> Result<Workspace> {
+        if p.main {
+            repo.need_main_tree()
+        } else {
+            select(p.target, outside)
+        }
     };
-    let find =
-        |p: Place| -> Result<Workspace> { if p.main { main_tree() } else { pick(p.target) } };
     match command {
         Cmd::Start {
             name,
@@ -748,7 +750,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             verify,
         } => commands::checkpoint(
             &repo,
-            &pick(target)?,
+            &select(target, Outside::Save)?,
             CheckpointArgs {
                 message,
                 agent,
@@ -758,16 +760,13 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 as_json,
             },
         ),
-        Cmd::Log { place, limit, all } => commands::log(&repo, &find(place)?, limit, all),
-        Cmd::Undo { place, steps, to } => commands::undo(&repo, &find(place)?, steps.into(), to),
-        Cmd::Save => {
-            let here = if repo.cwd_top == repo.root {
-                main_tree()?
-            } else {
-                pick(Target { workspace: None })?
-            };
-            watch::save(&repo, &here)
+        Cmd::Log { place, limit, all } => {
+            commands::log(&repo, &find(place, Outside::Log)?, limit, all)
         }
+        Cmd::Undo { place, steps, to } => {
+            commands::undo(&repo, &find(place, Outside::Main)?, steps.into(), to)
+        }
+        Cmd::Save => watch::save(&repo, &repo.here()?),
         Cmd::Watch { interval } => watch::watch(&repo, Duration::from_secs(interval), as_json),
         Cmd::Conflicts {
             target,
@@ -789,7 +788,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             all,
         } => inspect::diff(
             &repo,
-            || find(place),
+            || find(place, Outside::Main),
             inspect::Diff {
                 from,
                 to,
@@ -886,7 +885,10 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             bisect::bisect(&repo, args)
         }
         Cmd::Overlaps => commands::overlaps(&repo),
-        Cmd::Sync { target } => commands::sync(&repo, &pick(target)?),
+        Cmd::Sync { target } => {
+            let pull = Outside::Other("to get what is new on the remote: fit pull");
+            commands::sync(&repo, &select(target, pull)?)
+        }
         Cmd::Land {
             target,
             message,
@@ -897,7 +899,8 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             verify_timeout,
             reruns,
         } => {
-            let workspace = pick(target)?;
+            let commit = Outside::Other("to commit what changed here: fit commit -m <message>");
+            let workspace = select(target, commit)?;
             let verify = match verify {
                 None if !verified && !no_verify => repo.git.config(settings::VERIFY)?,
                 given => given,

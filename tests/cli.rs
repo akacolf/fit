@@ -1780,7 +1780,7 @@ fn undoing_a_sync_during_a_landing_never_reverts_others() {
         let id = mine["checkpoint"]["id"].as_str().unwrap();
         fit(&one, &["undo", "--to", id]);
     });
-    assert!(out["warning"].as_str().unwrap().contains("run sync"));
+    assert!(out["warning"].as_str().unwrap().contains("run fit sync"));
     write(&one, "next.txt", "n");
     fit(&one, &["land", "-m", "next"]);
     for file in ["mine.txt", "theirs.txt", "more.txt", "next.txt"] {
@@ -1797,7 +1797,7 @@ fn a_new_workspace_of_the_same_name_is_left_alone() {
         fit(&ws, &["drop"]);
         s.spawn("one");
     });
-    assert!(out["warning"].as_str().unwrap().contains("run sync"));
+    assert!(out["warning"].as_str().unwrap().contains("run fit sync"));
     write(&ws, "new.txt", "n");
     fit(&ws, &["land", "-m", "new"]);
     assert!(s.repo.join("old.txt").exists() && s.repo.join("new.txt").exists());
@@ -1813,7 +1813,7 @@ fn syncing_during_a_landing_is_fine() {
         fit(&two, &["land", "-m", "theirs"]);
         fit(&one, &["sync"]);
     });
-    assert!(out["warning"].as_str().unwrap().contains("run sync"));
+    assert!(out["warning"].as_str().unwrap().contains("run fit sync"));
     fit(&one, &["sync"]);
     assert_eq!(fit(&one, &["land", "-m", "again"])["landed"], false);
     assert_eq!(read(&s.repo, "theirs.txt"), "t");

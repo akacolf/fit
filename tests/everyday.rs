@@ -902,6 +902,195 @@ fn git_is_answered_with_the_command_of_fit() {
     assert_eq!(read(&s.repo, "a.txt"), "precious\n");
 }
 
+/// What an error says to do.
+fn hint(dir: &Path, args: &[&str], code: &str) -> String {
+    let out = fit_err(dir, args, code);
+    out["error"]["message"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn outside_a_workspace_errors_name_what_works() {
+    let s = Sandbox::new();
+    write(&s.repo, "a.txt", "new\n");
+    let start = "to create a workspace: fit spawn <name>";
+    for (args, way) in [
+        (&["diff"][..], "add --main"),
+        (&["log"], "add --main"),
+        (&["log"], "for commits: fit history"),
+        (&["undo"], "add --main"),
+        (&["checkpoint"], "fit save"),
+        (&["land", "-m", "x"], "fit commit -m <message>"),
+        (&["sync"], "fit pull"),
+        (&["drop"], start),
+        (&["conflicts"], start),
+        (&["resolve", "--at", "HEAD", "a.txt"], start),
+        (&["pick", "HEAD"], start),
+        (&["revert", "HEAD"], start),
+        (&["restore", "a.txt"], start),
+        (&["only", "d"], start),
+        (
+            &["merge", "HEAD", "--at", "HEAD", "--delete", "a.txt"],
+            start,
+        ),
+    ] {
+        let said = hint(&s.repo, args, "no_workspace");
+        assert!(said.contains(way), "{args:?}: {said}");
+        // There is none that could be named.
+        assert!(!said.contains("--workspace"), "{args:?}: {said}");
+        let main = said.contains("--main");
+        let has_main = ["diff", "log", "undo"].contains(&args[0]);
+        assert_eq!(main, has_main, "{args:?}: {said}");
+    }
+    // What it says is true.
+    for args in [
+        &["diff", "--main"][..],
+        &["log", "--main"],
+        &["save"],
+        &["undo", "--main"],
+    ] {
+        fit(&s.repo, args);
+    }
+
+    s.spawn("one");
+    let out = fit_err(&s.repo, &["drop"], "no_workspace");
+    let said = out["error"]["message"].as_str().unwrap();
+    assert!(said.ends_with("add --workspace <name>: one"), "{said}");
+    assert_eq!(out["error"]["details"]["workspaces"], json!(["one"]));
+    let said = hint(
+        &s.repo,
+        &["drop", "--workspace", "two"],
+        "unknown_workspace",
+    );
+    assert!(said.ends_with("known are: one"), "{said}");
+}
+
+#[test]
+fn in_a_working_tree_that_git_made_errors_say_where_to_go() {
+    let s = Sandbox::new();
+    let other = s.repo.with_file_name("other");
+    git(
+        &s.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            other.to_str().unwrap(),
+        ],
+    );
+    let root = fs::canonicalize(&s.repo).unwrap();
+    let root = root.to_str().unwrap();
+    // Not that `--main` is about the files here.
+    let said = hint(&other, &["diff"], "no_workspace");
+    let main = format!("for the main working tree at {root}, add --main");
+    assert!(said.contains(&main), "{said}");
+    let said = hint(&other, &["checkpoint"], "no_workspace");
+    assert!(!said.contains("fit save"), "{said}");
+    let said = hint(&other, &["save"], "no_workspace");
+    assert!(said.contains(root), "{said}");
+    assert!(!said.contains("--workspace"), "{said}");
+
+    // A bare repository has no main working tree.
+    let hub = s.repo.with_file_name("hub.git");
+    let (from, to) = (s.repo.to_str().unwrap(), hub.to_str().unwrap());
+    git(&s.repo, &["clone", "-q", "--bare", from, to]);
+    let tree = s.repo.with_file_name("tree");
+    git(
+        &hub,
+        &["worktree", "add", "-q", "-b", "x", tree.to_str().unwrap()],
+    );
+    let said = hint(&tree, &["diff"], "no_workspace");
+    assert!(!said.contains("--main"), "{said}");
+    let said = hint(&tree, &["diff", "--main"], "no_main_tree");
+    assert!(said.contains("bare"), "{said}");
+}
+
+#[test]
+fn without_commits_errors_say_how_to_make_the_first_one() {
+    let tmp = TempDir::new().unwrap();
+    git(tmp.path(), &["init", "-q"]);
+    write(tmp.path(), "a.txt", "a\n");
+    for (args, code) in [
+        (&["diff"][..], "no_workspace"),
+        (&["diff", "--main"], "no_main_tree"),
+        (&["save"], "no_main_tree"),
+    ] {
+        let said = hint(tmp.path(), args, code);
+        assert!(
+            said.ends_with("to make the first one: fit init"),
+            "{args:?}: {said}"
+        );
+    }
+    fit(tmp.path(), &["init"]);
+    fit(tmp.path(), &["save"]);
+}
+
+#[test]
+fn without_a_branch_errors_name_the_option_that_is_missing() {
+    let s = Sandbox::new();
+    git(&s.repo, &["switch", "-q", "--detach"]);
+    for (args, way) in [
+        (&["start", "x"][..], "--from <commit>"),
+        (&["branch", "x"], "--from <commit>"),
+        (&["spawn", "x"], "--onto <branch>"),
+        (&["tag", "x"], "--at <commit>"),
+        (&["merge", "main"], "--into <branch>"),
+        (&["reset", "HEAD"], "--branch <branch>"),
+        (&["push"], "name a branch"),
+        (&["moves"], "name a branch"),
+    ] {
+        let said = hint(&s.repo, args, "no_branch");
+        assert!(said.ends_with(way), "{args:?}: {said}");
+    }
+    fit(&s.repo, &["start", "x", "--from", "HEAD"]);
+    fit(&s.repo, &["branch", "y", "--from", "HEAD"]);
+    fit(&s.repo, &["tag", "z", "--at", "HEAD"]);
+    fit(&s.repo, &["merge", "main", "--into", "y"]);
+    fit(&s.repo, &["reset", "HEAD", "--branch", "y"]);
+}
+
+#[test]
+fn commands_to_run_next_work_where_they_were_suggested() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    commit(&s.repo, "a.txt", "theirs\n");
+    write(&ws, "a.txt", "mine\n");
+    for args in [
+        &["sync"][..],
+        &["land", "-m", "x"],
+        &["land", "-m", "x", "--verify", "true"],
+    ] {
+        let said = hint(&ws, args, "conflict");
+        assert!(said.ends_with("(see `fit conflicts`)"), "{said}");
+        let outside = [args, &["--workspace", "one"]].concat();
+        let said = hint(&s.repo, &outside, "conflict");
+        let there = "(see `fit conflicts --workspace one`)";
+        assert!(said.ends_with(there), "{said}");
+    }
+    let show = |dir: &Path, more: &[&str]| {
+        let args = [&["conflicts"], more].concat();
+        let out = command(dir, &args).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let named = ["--workspace", "one"];
+    assert!(show(&ws, &[]).contains("then: fit resolve --at "));
+    assert!(show(&s.repo, &named).contains("then: fit resolve --workspace one --at "));
+
+    let verified = ["land", "-m", "x", "--verified", "--workspace", "one"];
+    let said = hint(&s.repo, &verified, "not_verified");
+    assert!(said.contains("fit sync --workspace one"), "{said}");
+
+    fs::remove_dir_all(&ws).unwrap();
+    let said = hint(&s.repo, &["checkpoint", "-w", "one"], "workspace_missing");
+    assert!(said.ends_with("fit drop --workspace one"), "{said}");
+    fit(&s.repo, &["drop", "--workspace", "one"]);
+
+    // Nothing to get a branch from.
+    let said = hint(&s.repo, &["switch", "x"], "unknown_branch");
+    assert!(!said.contains("fit pull"), "{said}");
+}
+
 #[test]
 fn the_main_working_tree_can_be_committed() {
     let s = Sandbox::new();

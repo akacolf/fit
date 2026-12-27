@@ -4,7 +4,7 @@ use crate::commands::{Report, report, short};
 use crate::conflicts::{Choice, settle};
 use crate::error::{Error, Result};
 use crate::git::Git;
-use crate::remote::{branch_or_default, combine};
+use crate::remote::{combine, default_branch};
 use crate::repo::{Repo, Workspace};
 use serde_json::json;
 use std::path::Path;
@@ -23,7 +23,7 @@ pub fn merge(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
     let branch = match (args.into, &args.workspace) {
         (Some(name), _) => name,
         (None, Some(ws)) => ws.target.clone(),
-        (None, None) => branch_or_default(repo, cwd, None)?,
+        (None, None) => default_branch(repo, cwd, "say which with --into <branch>")?,
     };
     let theirs = Git::at(&repo.cwd_top).commit_id(&args.from)?;
     // The workspace first, then the repo: that is the order of locks.
@@ -54,7 +54,10 @@ pub fn merge(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
         return Err(Error::new(
             "target_moved",
             format!(
-                "nothing was changed: {branch} has moved on; run fit conflicts --with {} again",
+                "nothing was changed: {branch} has moved on; run fit conflicts{} --with {} again",
+                args.workspace
+                    .as_ref()
+                    .map_or("".into(), |ws| repo.flag(ws)),
                 short(&theirs)
             ),
         )

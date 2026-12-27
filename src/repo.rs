@@ -765,7 +765,7 @@ impl Repo {
                 continue;
             }
             match self.git.entry(&head.tree, &path)? {
-                Some(_) => write.push(path),
+                Some(_) => write.push(names::path(&path)),
                 None => deleted.push(path),
             }
         }

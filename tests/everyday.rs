@@ -610,10 +610,10 @@ fn remotes_and_settings_can_be_changed() {
     fit_err(&s.repo, &["remote", "remove", "up"], "unknown_remote");
 
     assert_eq!(fit(&s.repo, &["config", "user.name"])["value"], "Tester");
-    fit(&s.repo, &["config", "fit.test", "a b"]);
-    assert_eq!(git(&s.repo, &["config", "fit.test"]), "a b");
-    fit(&s.repo, &["config", "fit.test", "--unset"]);
-    assert_eq!(fit(&s.repo, &["config", "fit.test"])["value"], Value::Null);
+    fit(&s.repo, &["config", "demo.test", "a b"]);
+    assert_eq!(git(&s.repo, &["config", "demo.test"]), "a b");
+    fit(&s.repo, &["config", "demo.test", "--unset"]);
+    assert_eq!(fit(&s.repo, &["config", "demo.test"])["value"], Value::Null);
 }
 
 #[test]

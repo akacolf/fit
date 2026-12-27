@@ -1,0 +1,67 @@
+//! Defaults for options that are the same every time, from git's own settings.
+//!
+//! They are not read from a file in the repository: a verify command is run, so
+//! whoever could change such a file could run anything on your computer.
+
+use crate::error::{Error, Result};
+use crate::git::Git;
+use crate::repo::Repo;
+use std::path::PathBuf;
+
+/// The command that `land` and `check` run.
+pub const VERIFY: &str = "fit.verify";
+/// Git-ignored paths to copy, separated by commas.
+pub const WARM: &str = "fit.warm";
+pub const AUTHOR_EMAIL: &str = "fit.authorEmail";
+pub const DELETE_BRANCH: &str = "fit.deleteBranch";
+
+const ALL: [&str; 4] = [VERIFY, WARM, AUTHOR_EMAIL, DELETE_BRANCH];
+
+/// A misspelled setting would be ignored, and work would land untested.
+pub fn check_key(key: &str) -> Result<()> {
+    let ours = key.to_ascii_lowercase().starts_with("fit.");
+    if ours && !ALL.iter().any(|known| known.eq_ignore_ascii_case(key)) {
+        return Err(Error::new(
+            "bad_arguments",
+            format!("fit has no setting {key}, only {}", ALL.join(", ")),
+        ));
+    }
+    Ok(())
+}
+
+pub fn is_on(git: &Git, key: &str) -> Result<bool> {
+    let Some(value) = git.config(key)? else {
+        return Ok(false);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Ok(true),
+        "false" | "no" | "off" | "0" => Ok(false),
+        _ => Err(Error::new(
+            "bad_setting",
+            format!("{key} is '{value}'; it must be true or false"),
+        )),
+    }
+}
+
+/// The paths to copy: those given, or else those of the setting that exist. A setting
+/// is there before the first build is.
+pub fn warm(repo: &Repo, given: Vec<PathBuf>, none: bool) -> Result<Vec<PathBuf>> {
+    if none || !given.is_empty() {
+        return Ok(given);
+    }
+    let value = repo.git.config(WARM)?.unwrap_or_default();
+    let (there, missing): (Vec<_>, Vec<_>) = value
+        .split(',')
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .partition(|path| repo.root.join(path).exists());
+    for path in missing {
+        eprintln!(
+            "warning: not copied, as {} is not in {} (setting {WARM})",
+            path.display(),
+            repo.root.display()
+        );
+    }
+    Ok(there)
+}

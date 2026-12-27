@@ -178,6 +178,9 @@ pub fn config(
     }
     let git = Git::at(cwd);
     if unset || value.is_some() {
+        if value.is_some() {
+            crate::settings::check_key(key)?;
+        }
         if global {
             crate::git::set_config(&mut git2::Config::open(&global_config()?)?, key, value)?;
         } else {

@@ -351,6 +351,7 @@ pub fn push(
     repo: &Repo,
     cwd: &Path,
     branch: Option<String>,
+    to: Option<String>,
     remote: Option<String>,
 ) -> Result<Report> {
     let branch = branch_or_default(repo, cwd, branch)?;
@@ -364,10 +365,13 @@ pub fn push(
     ];
     let remote = pick_remote(repo, remote, &keys)?;
 
-    // Always to the same name. The upstream can be another branch, such as the
-    // main one that this branch started from. And push the commit, not the
-    // branch, which may move meanwhile: then we know what was sent.
-    let theirs = format!("refs/heads/{branch}");
+    // To the same name unless told otherwise. The upstream can be another branch,
+    // such as the main one that this branch started from. And push the commit, not
+    // the branch, which may move meanwhile: then we know what was sent.
+    let to = to.unwrap_or_else(|| branch.clone());
+    check_branch_name(repo, &to)?;
+    let renamed = to != branch;
+    let theirs = format!("refs/heads/{to}");
     let lock = repo.lock(REMOTE_LOCK)?;
     let args = [
         "push",
@@ -387,13 +391,19 @@ pub fn push(
     });
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim_end().to_string();
-        let details = json!({ "branch": branch, "remote": remote, "output": stderr });
+        let details = json!({ "branch": branch, "to": to, "remote": remote, "output": stderr });
+        // `pull` gets the branch's upstream, which is not where this was going.
+        let advice = if renamed {
+            format!("choose another name, or push {to} itself")
+        } else {
+            format!("run fit pull {branch}")
+        };
         return Err(match status {
             Some(("!", why)) if why.contains("(fetch first)") || why.contains("(non-fast-forward)") => {
                 Error::new(
                     "behind_remote",
                     format!(
-                        "nothing was pushed: {remote} has commits that {branch} lacks; run fit pull {branch}"
+                        "nothing was pushed: {to} on {remote} has commits that {branch} lacks; {advice}"
                     ),
                 )
             }
@@ -405,11 +415,16 @@ pub fn push(
         }
         .with(details));
     }
-    set_upstream(repo, &branch, &remote)?;
+    if !renamed {
+        set_upstream(repo, &branch, &remote)?;
+    }
     drop(lock);
 
     let pushed = status.is_none_or(|(flag, _)| flag != "=");
-    let mut text = if pushed {
+    let mut text = if renamed {
+        let done = if pushed { "pushed" } else { "already there:" };
+        format!("{done} {branch} as {to} on {remote} at {}", short(&tip))
+    } else if pushed {
         format!("pushed {branch} to {remote} at {}", short(&tip))
     } else {
         format!("{remote} already has {branch} at {}", short(&tip))
@@ -426,6 +441,7 @@ pub fn push(
         json!({
             "pushed": pushed,
             "branch": branch,
+            "to": to,
             "remote": remote,
             "commit": tip,
             "unlanded_files": unlanded,

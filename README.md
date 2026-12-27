@@ -129,6 +129,9 @@ Elsewhere, they are about the one that is checked out.
 - If the two sides conflict, `pull` changes nothing, exits with 3 and the code
   `pull_conflict`, and says which `git merge` to run. `fit conflicts` is not for this.
 - `pull <branch>` also gets a branch that only the remote has.
+- `fetch --prune` forgets branches that were deleted on the remote, and prints the
+  commit each one was at. Your own branches stay, and `branch` shows whose remote
+  branch is gone.
 - For ssh, use an agent or a key without a passphrase, and connect to a new host
   once by hand: fit fails instead of asking.
 

@@ -1392,6 +1392,28 @@ fn pull_fast_forwards_the_branch_and_its_checkout() {
 }
 
 #[test]
+fn fetch_can_forget_branches_deleted_on_the_remote() {
+    let (s, hub, _) = Sandbox::shared();
+    fit(&s.repo, &["branch", "done"]);
+    let tip = fit(&s.repo, &["push", "done"])["commit"].clone();
+    git(&hub, &["branch", "-D", "done"]);
+
+    // Only when asked: that ref may be the last one to hold those commits.
+    assert_eq!(fit(&s.repo, &["fetch"])["removed"], serde_json::json!([]));
+    assert_eq!(fit(&s.repo, &["branch"])["branches"][0]["behind"], 0);
+
+    let out = fit(&s.repo, &["fetch", "--prune"]);
+    assert_eq!(
+        out["removed"],
+        serde_json::json!([{ "branch": "origin/done", "commit": tip }])
+    );
+    assert_eq!(out["updated"], serde_json::json!([]));
+    let row = &fit(&s.repo, &["branch"])["branches"][0];
+    assert_eq!((&row["name"], &row["commit"]), (&"done".into(), &tip));
+    assert_eq!(row["behind"], Value::Null);
+}
+
+#[test]
 fn pull_merges_when_both_sides_moved() {
     let (s, hub, other) = Sandbox::shared();
     let ws = s.spawn("one");

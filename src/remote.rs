@@ -188,12 +188,16 @@ fn tracked(repo: &Repo, remote: &str) -> Result<BTreeMap<String, String>> {
         .collect())
 }
 
-pub fn fetch(repo: &Repo, remote: Option<String>) -> Result<Report> {
+pub fn fetch(repo: &Repo, remote: Option<String>, prune: bool) -> Result<Report> {
     let remote = pick_remote(repo, remote, &[])?;
     let _lock = repo.lock(REMOTE_LOCK)?;
     let before = tracked(repo, &remote)?;
-    repo.git
-        .remote(&["fetch", "--quiet", "--no-write-fetch-head", "--", &remote])?;
+    let mut args = vec!["fetch", "--quiet", "--no-write-fetch-head"];
+    if prune {
+        args.push("--prune");
+    }
+    args.extend(["--", &remote]);
+    repo.git.remote(&args)?;
     let after = tracked(repo, &remote)?;
 
     let mut text = String::new();
@@ -209,10 +213,19 @@ pub fn fetch(repo: &Repo, remote: Option<String>) -> Result<Report> {
             updated.push(json!({ "branch": name, "from": old, "to": id }));
         }
     }
-    if updated.is_empty() {
+    // Also without `prune`, because git can be configured to always do it.
+    let mut removed = Vec::new();
+    for (name, id) in before.iter().filter(|(name, _)| !after.contains_key(*name)) {
+        text += &format!("{name}  deleted there (was {})\n", short(id));
+        removed.push(json!({ "branch": name, "commit": id }));
+    }
+    if text.is_empty() {
         text = format!("nothing new on {remote}");
     }
-    report(json!({ "remote": remote, "updated": updated }), text)
+    report(
+        json!({ "remote": remote, "updated": updated, "removed": removed }),
+        text,
+    )
 }
 
 pub fn pull(

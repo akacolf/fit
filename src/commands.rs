@@ -3,6 +3,7 @@ use crate::error::{Error, Result};
 use crate::git::{By, Expect};
 use crate::known::Known;
 use crate::queue::{self, Answer, Request};
+use crate::remote;
 use crate::repo::{Checkpoint, Kind, Meta, Repo, Verify, Workspace, validate_name};
 use crate::verify::{run_logged, run_shown};
 use crate::worktree;
@@ -94,15 +95,46 @@ pub fn spawn(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
     validate_name(&args.name)?;
     let _ws_lock = repo.lock(&args.name)?;
     let _repo_lock = repo.lock_repo()?;
+    check_free(repo, &args.name)?;
+    spawn_locked(repo, cwd, args)
+}
 
-    if let Some(existing) = repo.find(&args.name)? {
-        return Err(Error::new(
+/// Create a branch at `from`, and a workspace of the same name that lands on it.
+pub fn start(repo: &Repo, cwd: &Path, from: Option<String>, mut args: Spawn) -> Result<Report> {
+    validate_name(&args.name)?;
+    let _ws_lock = repo.lock(&args.name)?;
+    let _repo_lock = repo.lock_repo()?;
+    check_free(repo, &args.name)?;
+    let name = args.name.clone();
+    let tip = remote::make_branch(repo, cwd, &name, from).map_err(|mut e| {
+        if e.code == "branch_exists" {
+            e.message += &format!("; to work on it: fit spawn {name} --onto {name}");
+        }
+        e
+    })?;
+    args.onto = Some(name.clone());
+    let mut done = spawn_locked(repo, cwd, args).inspect_err(|_| {
+        // Leave nothing half-made here either.
+        let branch = format!("refs/heads/{name}");
+        let _ = repo.git.delete_ref(&branch, Some(&tip));
+    })?;
+    done.json["branch_created"] = true.into();
+    Ok(done)
+}
+
+fn check_free(repo: &Repo, name: &str) -> Result<()> {
+    match repo.find(name)? {
+        None => Ok(()),
+        Some(existing) => Err(Error::new(
             "workspace_exists",
-            format!("workspace '{}' already exists", args.name),
+            format!("workspace '{name}' already exists"),
         )
-        .with(json!({ "path": existing.path })));
+        .with(json!({ "path": existing.path }))),
     }
+}
 
+/// The caller holds the locks of the workspace and the repo.
+fn spawn_locked(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
     let target = match args.onto {
         Some(branch) => branch,
         None => repo

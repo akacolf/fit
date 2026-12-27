@@ -76,6 +76,7 @@ fit drop                              # remove the workspace, keep its history
 
 | Command | What it does |
 | --- | --- |
+| `start <name>` | Create a branch, and a workspace of the same name that lands on it. |
 | `spawn <name>` | Create an isolated workspace. `--from <checkpoint>` forks existing work, `--only <dir>` leaves out the rest of a big repository. |
 | `list` | Show workspaces, what they changed and how far behind they are. |
 | `checkpoint` | Save all files, including untracked ones, with optional agent, model, prompt and test result. |
@@ -111,10 +112,42 @@ fit drop                              # remove the workspace, keep its history
 | `drop` | Remove a workspace. Its checkpoints stay available. |
 | `update` | Replace fit with the latest release. `--check` only looks. |
 
+## Shorter commands
+
+Say once what is the same every time:
+
+```sh
+fit config fit.verify "npm test"          # what `land` and `check` run
+fit config fit.warm node_modules          # what to copy to new workspaces
+fit config fit.authorEmail me@example.com # for the commits of `pr merge`
+fit config fit.deleteBranch true          # `pr merge` deletes the branch on GitHub
+```
+
+Then this is a change from beginning to end:
+
+```sh
+fit start login                       # a branch, and a workspace that lands on it
+# ... in ../<repo>.fit/login, the agent edits files ...
+fit land -m "Add login form"          # tested with npm test
+fit pr open login
+fit pr merge login
+```
+
+- Options win over settings: `--verify`, `--warm` and `--author-email` replace them, and
+  `--no-verify`, `--no-warm` and `--keep-branch` turn them off for once.
+- `fit.warm` can have several paths, separated by commas. It also counts for the checkouts of
+  `check` and `bisect`. One that does not exist yet is left out, with a warning.
+- `fit.deleteBranch` does not count with `--auto` or `--repo`.
+- `checkpoint` only runs a test if you give it `--verify`.
+- These are settings of git on your computer, not a file in the repository: a command from
+  such a file could be changed by anyone whose work you pull. Everyone sets their own, once
+  per repository, or with `--global` for all.
+
 ## Landing without breaking the branch
 
 Two changes can each pass their tests, merge without a conflict and still not work
-together. `fit land --verify "<command>"` runs the command on the merged result, in
+together. `fit land --verify "<command>"`, or `fit land` with the setting `fit.verify`, runs
+the command on the merged result, in
 a clean checkout, and moves the branch only if it passes.
 
 When several agents land at once, fit tests their changes together in one run. If
@@ -125,7 +158,7 @@ Landings on different branches do not wait for each other. Their tests can run a
 the same time, so they should not need the same port or database.
 
 - The checkout has only committed files and copies of the paths given to
-  `spawn --warm`, taken from the main working tree. If a change adds a dependency,
+  `spawn --warm` or in `fit.warm` when the workspace was made, taken from the main working tree. If a change adds a dependency,
   let the command install it: `--verify "npm ci && npm test"`.
 - The checkout is kept for the next landing, in `../<repo>.fit/_verify-*`, because
   writing all files again is slow. Before every run it is cleaned and all files get a
@@ -133,7 +166,7 @@ the same time, so they should not need the same port or database.
   workspace removes it.
 - When changes were tested together, the commits in between were not tested one by
   one. Every state the branch itself pointed at was.
-- This covers landings that use `--verify`. Plain `fit land` and `git commit` still
+- This covers landings with a test. `fit land` without one and `git commit` still
   move the branch untested.
 - You can go on working in the workspace during the tests. Later edits are kept but
   not landed. If you sync or undo meanwhile, run `fit sync` afterwards.
@@ -179,7 +212,7 @@ for that run, and every bad change costs a few more. If changes arrive much fast
 than the tests run, land them at once and test the branch afterwards, over and over:
 
 ```sh
-fit land -m "Add login form"                        # agents: no waiting
+fit land -m "Add login form" --no-verify            # agents: no waiting
 fit check main --verify "npm test" --warm node_modules   # one place, in a loop
 ```
 
@@ -197,8 +230,8 @@ fit check main --verify "npm test" --warm node_modules   # one place, in a loop
 ## Branches and remotes
 
 ```sh
-fit branch search                     # new branch, from the one you are on
-fit spawn index --onto search         # work that lands on it
+fit start search                      # new branch, from the one you are on, and a workspace
+fit spawn index --onto search         # another workspace that lands on it
 fit push search                       # send it, ready for a pull request
 fit push main --to add-search         # or offer what landed on main as a branch
 fit pull                              # get what others pushed to your branch

@@ -748,6 +748,75 @@ fn text_from_others_cannot_steer_the_terminal() {
 }
 
 #[test]
+fn how_to_merge_can_be_a_setting() {
+    let s = Sandbox::new();
+    s.answer("GET repos/o/n/pulls/7", 200, pull(7, "x"));
+    s.answer(
+        "mergePullRequest",
+        200,
+        json!({ "data": { "mergePullRequest": { "pullRequest": { "merged": true, "mergeCommit": { "oid": "b".repeat(40) } } } } }),
+    );
+    s.answer("DELETE repos/o/n/git/refs/heads/x", 204, Value::Null);
+    let head = json!({ "object": { "sha": "a".repeat(40) } });
+    s.answer("GET repos/o/n/git/ref/heads/x", 200, head);
+    s.list("repos/o/n/pulls?state=open&base=x", json!([]));
+    s.fit(&["config", "fit.authorEmail", "a@b"]);
+    s.fit(&["config", "fit.deleteBranch", "true"]);
+
+    let deleted = |more: &[&str]| {
+        let out = s.fit(&[&["pr", "merge", "7"], more].concat());
+        out["branch_deleted"].as_bool().unwrap()
+    };
+    let email = || {
+        let sent = s.sent();
+        let merge = sent.iter().rfind(|(name, _)| name == "mergePullRequest");
+        body(merge.unwrap())["variables"]["input"]["authorEmail"].clone()
+    };
+    assert!(deleted(&[]));
+    assert_eq!(email(), "a@b");
+    assert!(!deleted(&["--keep-branch", "--author-email", "c@d"]));
+    assert_eq!(email(), "c@d");
+    assert!(!deleted(&["--repo", "o/n"]), "it is about this repository");
+    assert!(!deleted(&["--auto"]), "as with the option");
+
+    // Outside a repository, settings for all of them still count.
+    let global = s.fake.join("gitconfig");
+    fs::write(&global, "[fit]\n\tauthorEmail = e@f\n").unwrap();
+    let out = s
+        .command(&["pr", "merge", "7", "--repo", "o/n"])
+        .current_dir(&s.fake)
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(email(), "e@f");
+    // As with git, the system's settings come second, and can be turned off.
+    let asked = |no_system: &str, key: &str| {
+        let out = s
+            .command(&["config", key])
+            .current_dir(&s.fake)
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .env("GIT_CONFIG_SYSTEM", s.fake.join("system"))
+            .env("GIT_CONFIG_NOSYSTEM", no_system)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["value"].clone()
+    };
+    let system = "[fit]\n\tauthorEmail = g@h\n\tother = yes\n";
+    fs::write(s.fake.join("system"), system).unwrap();
+    assert_eq!(asked("0", "fit.authorEmail"), "e@f");
+    assert_eq!(asked("0", "fit.other"), "yes");
+    assert_eq!(asked("1", "fit.other"), Value::Null);
+
+    // Nothing is merged if it is not clear what to do then.
+    let before = s.sent().len();
+    s.fit(&["config", "fit.deleteBranch", "maybe"]);
+    s.err(&["pr", "merge", "7"], "bad_setting");
+    assert_eq!(s.sent().len(), before);
+}
+
+#[test]
 fn a_branch_with_later_commits_is_not_deleted() {
     let s = Sandbox::new();
     let mut merged = pull(7, "x");

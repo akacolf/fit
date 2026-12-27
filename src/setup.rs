@@ -175,6 +175,9 @@ pub fn config(
     }
     let git = Git::at(cwd);
     if unset || value.is_some() {
+        if value.is_some() {
+            crate::settings::check_key(key)?;
+        }
         if global {
             crate::git::set_config(&mut git2::Config::open(&global_config()?)?, key, value)?;
         } else {
@@ -191,10 +194,7 @@ pub fn config(
     let found = if global {
         git2::Config::open(&global_config()?)?.get_string(key).ok()
     } else {
-        match git.config(key) {
-            Err(e) if e.code == "not_a_repo" => git2::Config::open_default()?.get_string(key).ok(),
-            other => other?,
-        }
+        git.config(key)?
     };
     let shown = found.clone().unwrap_or(format!("{key} is not set"));
     report(json!({ "key": key, "value": found }), shown)

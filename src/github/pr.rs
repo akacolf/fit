@@ -4,8 +4,10 @@ use super::issue::{Changes, change_comment, comment_text, conversation, number_i
 use super::{Body, Hub, Which, done, encoded, indented, names, remote_for, site_of, str_of};
 use crate::commands::{Report, short};
 use crate::error::{Error, Result};
+use crate::git::Git;
 use crate::remote::{self, branch_or_default};
 use crate::repo::Repo;
+use crate::settings;
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -182,6 +184,7 @@ enum Cmd {
         #[command(flatten)]
         body: Body,
         /// Email address of yours to put in the commit
+        /// [default: the setting fit.authorEmail]
         #[arg(long, value_name = "EMAIL")]
         author_email: Option<String>,
         /// Only if this is still the newest commit [default: what it is now]
@@ -193,9 +196,13 @@ enum Cmd {
         /// Take back an earlier --auto instead
         #[arg(long, conflicts_with = "auto")]
         cancel_auto: bool,
-        /// Then delete its branch on GitHub
+        /// Then delete its branch on GitHub [default: the setting fit.deleteBranch,
+        /// but not with --auto or --repo]
         #[arg(long, conflicts_with_all = ["auto", "cancel_auto"])]
         delete_branch: bool,
+        /// Keep its branch, whatever fit.deleteBranch says
+        #[arg(long, conflicts_with = "delete_branch")]
+        keep_branch: bool,
     },
     /// Close a pull request without merging it
     Close {
@@ -341,6 +348,7 @@ pub fn run(repo: Option<&Repo>, cwd: &Path, args: Pr) -> Result<Report> {
     let hub = Hub::open(repo, &args.which)?;
     let context = Context { hub, repo, cwd };
     let hub = &context.hub;
+    let elsewhere = args.which.which_repo.is_some();
     match args.command {
         Cmd::List {
             state,
@@ -564,7 +572,17 @@ pub fn run(repo: Option<&Repo>, cwd: &Path, args: Pr) -> Result<Report> {
             auto,
             cancel_auto,
             delete_branch,
+            keep_branch,
         } => {
+            let git = Git::at(cwd);
+            let author_email = match author_email {
+                Some(email) => Some(email),
+                None => git.config(settings::AUTHOR_EMAIL)?,
+            };
+            // The setting is about this repository, and not one named with --repo.
+            let ask = !(delete_branch || keep_branch || auto || cancel_auto || elsewhere);
+            let delete_branch =
+                delete_branch || (ask && settings::is_on(&git, settings::DELETE_BRANCH)?);
             let order = Merge {
                 method,
                 title,

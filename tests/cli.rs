@@ -1475,6 +1475,40 @@ fn pull_gets_what_push_was_missing_whatever_the_upstream() {
 }
 
 #[test]
+fn push_can_go_to_another_name() {
+    let (s, hub, other) = Sandbox::shared();
+    let before = git(&hub, &["rev-parse", "main"]);
+    let tip = commit(&s.repo, "t.txt", "t");
+    let out = fit(&s.repo, &["push", "--to", "topic"]);
+    assert_eq!(
+        (&out["branch"], &out["to"]),
+        (&"main".into(), &"topic".into())
+    );
+    assert_eq!(git(&hub, &["rev-parse", "topic"]), tip);
+    assert_eq!(git(&hub, &["rev-parse", "main"]), before);
+    assert_eq!(fit(&s.repo, &["push", "--to", "topic"])["pushed"], false);
+    fit_err(&s.repo, &["push", "--to", "bad..name"], "invalid_name");
+
+    // A branch without an upstream does not get one from this.
+    fit(&s.repo, &["branch", "side"]);
+    fit(&s.repo, &["push", "side", "--to", "topic"]);
+    assert_eq!(
+        fit(&s.repo, &["branch"])["branches"][1]["upstream"],
+        Value::Null
+    );
+
+    // It never forces, and does not suggest a pull, which would not help.
+    git(&other, &["fetch", "-q"]);
+    git(&other, &["checkout", "-q", "topic"]);
+    let theirs = commit(&other, "o.txt", "o");
+    git(&other, &["push", "-q", "origin", "topic"]);
+    let json = fit_err(&s.repo, &["push", "--to", "topic"], "behind_remote");
+    let message = json["error"]["message"].as_str().unwrap();
+    assert!(!message.contains("fit pull"), "{message}");
+    assert_eq!(git(&hub, &["rev-parse", "topic"]), theirs);
+}
+
+#[test]
 fn pull_fast_forwards_the_branch_and_its_checkout() {
     let (s, _, other) = Sandbox::shared();
     let ws = s.spawn("one");

@@ -129,14 +129,15 @@ lands the rest. There is no server to run: the waiting commands do the work.
 fit branch search                     # new branch, from the one you are on
 fit spawn index --onto search         # work that lands on it
 fit push search                       # send it, ready for a pull request
+fit push main --to add-search         # or offer what landed on main as a branch
 fit pull                              # get what others pushed to your branch
 ```
 
 In a workspace, `push`, `pull` and `branch` are about the branch it lands on.
 Elsewhere, they are about the one that is checked out.
 
-- `push` sends only what has landed. It always goes to the branch of the same name,
-  and says so if the workspace you are in has more to land. If the remote has
+- `push` sends only what has landed. It goes to the branch of the same name unless
+  you give another one with `--to`, which leaves the upstream alone. It says so if the workspace you are in has more to land. If the remote has
   commits you lack, it stops with `behind_remote`: run `fit pull`, then push again.
 - `pull` moves the branch, not your workspaces: run `fit sync` in those afterwards.
   If both sides have new commits, it makes a merge commit, so landed commits keep

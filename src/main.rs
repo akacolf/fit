@@ -201,6 +201,9 @@ enum Cmd {
     Push {
         /// [default: the branch you are on or land on]
         branch: Option<String>,
+        /// Name of the branch on the remote [default: the same name]
+        #[arg(long, value_name = "NAME")]
+        to: Option<String>,
         /// [default: the branch's own remote, the only remote, or origin]
         #[arg(long)]
         remote: Option<String>,
@@ -311,7 +314,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
         },
         Cmd::Fetch { remote } => remote::fetch(&repo, remote),
         Cmd::Pull { branch, remote } => remote::pull(&repo, &cwd, branch, remote),
-        Cmd::Push { branch, remote } => remote::push(&repo, &cwd, branch, remote),
+        Cmd::Push { branch, to, remote } => remote::push(&repo, &cwd, branch, to, remote),
         Cmd::Drop { target } => commands::drop_workspace(&repo, &pick(target)?),
         Cmd::Update { .. } => unreachable!("handled above"),
     }

@@ -12,6 +12,7 @@ mod filter;
 mod gc;
 mod git;
 mod github;
+mod habits;
 mod history;
 mod hooks;
 mod inspect;
@@ -29,6 +30,7 @@ mod search;
 mod settings;
 mod setup;
 mod sign;
+mod signoff;
 mod sparse;
 mod store;
 mod tags;
@@ -46,8 +48,9 @@ use clap::{Args, Parser, Subcommand};
 use commands::{CheckpointArgs, Land, Report, Spawn};
 use conflicts::Choice;
 use error::{Error, Result};
-use repo::{Repo, Workspace};
+use repo::{Outside, Repo, Workspace};
 use serde_json::json;
+use signoff::{SignOff, SignOffMerge};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -108,6 +111,8 @@ enum Cmd {
         branch: String,
         #[arg(short, long, default_value = "Initial commit")]
         message: String,
+        #[command(flatten)]
+        signoff: SignOff,
         /// Also commit files that look like keys or passwords
         #[arg(long)]
         allow_secrets: bool,
@@ -249,6 +254,18 @@ enum Cmd {
         #[arg(long, value_name = "DATE")]
         until: Option<String>,
     },
+    /// Print the newest commit that two branches or commits have in common
+    #[command(visible_alias = "merge-base")]
+    Base {
+        #[arg(value_name = "COMMIT")]
+        one: String,
+        /// [default: the branch you are on or land on]
+        #[arg(value_name = "COMMIT")]
+        other: Option<String>,
+        /// After merges in both directions there can be several: print them all
+        #[arg(long)]
+        all: bool,
+    },
     /// Show a commit, or as <commit>:<path> a file as it was
     Show {
         #[arg(value_name = "COMMIT[:PATH]", value_parser = names::Name)]
@@ -349,6 +366,8 @@ enum Cmd {
         target: Target,
         #[arg(short, long)]
         message: String,
+        #[command(flatten)]
+        signoff: SignOff,
         /// Refuse unless exactly these files passed checkpoint --verify
         #[arg(long)]
         verified: bool,
@@ -424,6 +443,8 @@ enum Cmd {
         into: Option<String>,
         #[arg(short, long)]
         message: Option<String>,
+        #[command(flatten)]
+        signoff: SignOffMerge,
         /// The target commit you merged with, as shown by `conflicts --with`
         #[arg(long, value_name = "COMMIT")]
         at: Option<String>,
@@ -461,6 +482,8 @@ Settings of fit, which options override:
   fit.verify        The command that `land` and `check` run
   fit.warm          Git-ignored paths to copy to new workspaces and checkouts for
                     tests, separated by commas
+  fit.signoff       true if `land`, `commit`, `merge` and `init` are to add a line
+                    Signed-off-by
   fit.authorEmail   Your address in the commits of `pr merge`
   fit.deleteBranch  true if `pr merge` is to delete the branch on GitHub")]
     Config {
@@ -477,6 +500,8 @@ Settings of fit, which options override:
     Commit {
         #[arg(short, long)]
         message: String,
+        #[command(flatten)]
+        signoff: SignOff,
         /// Even if a new file looks like it holds a key or a password
         #[arg(long)]
         allow_secrets: bool,
@@ -650,8 +675,17 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             dir,
             branch,
             message,
+            signoff,
             allow_secrets,
-        } => return setup::init(&cwd, dir.as_deref(), &branch, &message, allow_secrets),
+        } => {
+            let args = setup::Init {
+                branch,
+                message,
+                signoff,
+                allow_secrets,
+            };
+            return setup::init(&cwd, dir.as_deref(), args);
+        }
         Cmd::Clone {
             url,
             dir,
@@ -690,13 +724,15 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
         other => other,
     };
     let repo = Repo::discover(&cwd)?;
-    let pick = |t: Target| repo.select(t.workspace.as_deref());
-    let main_tree = || {
-        repo.main_tree()?
-            .ok_or_else(|| Error::new("no_main_tree", "there is no main working tree to save"))
+    let select = |t: Target, outside| repo.select(t.workspace.as_deref(), outside);
+    let pick = |t: Target| select(t, Outside::Workspaces);
+    let find = |p: Place, outside| -> Result<Workspace> {
+        if p.main {
+            repo.need_main_tree()
+        } else {
+            select(p.target, outside)
+        }
     };
-    let find =
-        |p: Place| -> Result<Workspace> { if p.main { main_tree() } else { pick(p.target) } };
     match command {
         Cmd::Start {
             name,
@@ -750,7 +786,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             verify,
         } => commands::checkpoint(
             &repo,
-            &pick(target)?,
+            &select(target, Outside::Save)?,
             CheckpointArgs {
                 message,
                 agent,
@@ -760,16 +796,13 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 as_json,
             },
         ),
-        Cmd::Log { place, limit, all } => commands::log(&repo, &find(place)?, limit, all),
-        Cmd::Undo { place, steps, to } => commands::undo(&repo, &find(place)?, steps.into(), to),
-        Cmd::Save => {
-            let here = if repo.cwd_top == repo.root {
-                main_tree()?
-            } else {
-                pick(Target { workspace: None })?
-            };
-            watch::save(&repo, &here)
+        Cmd::Log { place, limit, all } => {
+            commands::log(&repo, &find(place, Outside::Log)?, limit, all)
         }
+        Cmd::Undo { place, steps, to } => {
+            commands::undo(&repo, &find(place, Outside::Main)?, steps.into(), to)
+        }
+        Cmd::Save => watch::save(&repo, &repo.here()?),
         Cmd::Watch { interval } => watch::watch(&repo, Duration::from_secs(interval), as_json),
         Cmd::Conflicts {
             target,
@@ -791,7 +824,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             all,
         } => inspect::diff(
             &repo,
-            || find(place),
+            || find(place, Outside::Main),
             inspect::Diff {
                 from,
                 to,
@@ -821,14 +854,16 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 until,
             },
         ),
+        Cmd::Base { one, other, all } => inspect::base(&repo, &cwd, &one, other, all),
         Cmd::Show { what, all, output } => match output {
             Some(file) => inspect::write_file(&repo, &cwd, &what, &file),
             None => inspect::show(&repo, &what, all),
         },
         Cmd::Commit {
             message,
+            signoff,
             allow_secrets,
-        } => tree::commit(&repo, &message, allow_secrets),
+        } => tree::commit(&repo, &message, signoff, allow_secrets),
         Cmd::Reset { to, branch } => tree::reset(&repo, &cwd, &to, branch),
         Cmd::Moves { branch, limit } => tree::moves(&repo, &cwd, branch, limit),
         Cmd::Abort => tree::abort(&repo),
@@ -888,10 +923,14 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             bisect::bisect(&repo, args)
         }
         Cmd::Overlaps => commands::overlaps(&repo),
-        Cmd::Sync { target } => commands::sync(&repo, &pick(target)?),
+        Cmd::Sync { target } => {
+            let pull = Outside::Other("to get what is new on the remote: fit pull");
+            commands::sync(&repo, &select(target, pull)?)
+        }
         Cmd::Land {
             target,
             message,
+            signoff,
             verified,
             verify,
             no_verify,
@@ -899,7 +938,8 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             verify_timeout,
             reruns,
         } => {
-            let workspace = pick(target)?;
+            let commit = Outside::Other("to commit what changed here: fit commit -m <message>");
+            let workspace = select(target, commit)?;
             let verify = match verify {
                 None if !verified && !no_verify => repo.git.config(settings::VERIFY)?,
                 given => given,
@@ -912,6 +952,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             }
             let args = Land {
                 message,
+                signoff,
                 hooks: !no_hooks,
                 verified,
                 verify,
@@ -973,6 +1014,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             from,
             into,
             message,
+            signoff,
             at,
             choice,
             target,
@@ -994,6 +1036,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 from,
                 into,
                 message,
+                signoff: signoff.into(),
                 at,
                 choice,
                 workspace,
@@ -1061,7 +1104,10 @@ fn main() -> ExitCode {
         // SAFETY: no other thread is running yet.
         unsafe { std::env::remove_var(var) };
     }
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => return misread(&e),
+    };
     let (out, code) = match run(cli.command, cli.json) {
         Ok(r) if cli.json => {
             let mut value = r.json;
@@ -1087,6 +1133,37 @@ fn main() -> ExitCode {
         let _ = writeln!(std::io::stdout(), "{out}");
     }
     ExitCode::from(code)
+}
+
+/// Answer a command line that makes no sense, or that asked for help.
+fn misread(error: &clap::Error) -> ExitCode {
+    if !error.use_stderr() {
+        error.exit(); // help or the version
+    }
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let explained = habits::explain(&args, error);
+    if args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--json")
+    {
+        let e = explained.unwrap_or_else(|| {
+            let why = error.to_string();
+            habits::usage(why.trim().trim_start_matches("error: ").to_string())
+        });
+        let _ = writeln!(std::io::stdout(), "{}", e.to_json());
+        return ExitCode::from(e.exit_code());
+    }
+    match explained {
+        Some(e) => {
+            eprintln!("error[{}]: {}", e.code, e.message);
+            ExitCode::from(e.exit_code())
+        }
+        None => error.exit(),
+    }
 }
 
 #[cfg(test)]

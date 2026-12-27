@@ -11,6 +11,7 @@ use crate::names;
 use crate::store;
 use crate::{files, hooks, worktree};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Write;
@@ -37,6 +38,21 @@ pub struct Workspace {
 /// What the main working tree is called where a workspace name is needed. Real
 /// names cannot start with an underscore.
 pub const MAIN: &str = "_main";
+
+/// What a command that needs a workspace can point to if it is run outside of one.
+#[derive(Clone, Copy)]
+pub enum Outside {
+    /// Only workspaces will do.
+    Workspaces,
+    /// It has the option `--main`.
+    Main,
+    /// The same for `log`, which people from git expect to list commits.
+    Log,
+    /// `fit save` does this for the main working tree.
+    Save,
+    /// Another command does this here.
+    Other(&'static str),
+}
 
 impl Workspace {
     pub fn is_main(&self) -> bool {
@@ -224,6 +240,17 @@ fn abandoned(lock: &Path) -> bool {
 /// Held for as long as the value lives; the OS releases it if fit dies.
 pub struct Lock(#[allow(dead_code)] File);
 
+const NO_COMMITS: &str = "there are no commits yet; to make the first one: fit init";
+
+/// A few names out of what can be many.
+fn some_of(names: &[String]) -> String {
+    let mut shown = names[..names.len().min(5)].join(", ");
+    if names.len() > 5 {
+        shown += &format!(" and {} more, see fit list", names.len() - 5);
+    }
+    shown
+}
+
 impl Repo {
     pub fn discover(cwd: &Path) -> Result<Self> {
         let (top, common, root) = Git::at(cwd).with(|r| {
@@ -350,11 +377,43 @@ impl Repo {
             .find(|w| fs::canonicalize(&w.path).is_ok_and(|p| p == self.cwd_top)))
     }
 
+    fn is_bare(&self) -> bool {
+        !self.root.join(".git").exists()
+    }
+
+    fn has_commits(&self) -> bool {
+        self.git.commit_id("HEAD").is_ok()
+    }
+
+    /// The main working tree, or why there is nothing to use of it.
+    pub fn need_main_tree(&self) -> Result<Workspace> {
+        self.main_tree()?.ok_or_else(|| {
+            let why = if self.is_bare() {
+                "this repository is bare, so it has no main working tree; only workspaces are saved"
+            } else {
+                NO_COMMITS
+            };
+            Error::new("no_main_tree", why)
+        })
+    }
+
+    /// The option that names this workspace, with a space before it, for commands that we
+    /// suggest. Empty if they will find it by themselves.
+    pub fn flag(&self, ws: &Workspace) -> String {
+        if ws.is_main() {
+            " --main".into()
+        } else if fs::canonicalize(&ws.path).is_ok_and(|p| p == self.cwd_top) {
+            String::new()
+        } else {
+            format!(" --workspace {}", ws.name)
+        }
+    }
+
     /// The main working tree, treated as a workspace that can only be saved and
     /// restored. `None` if there is nothing to save yet.
     pub fn main_tree(&self) -> Result<Option<Workspace>> {
-        if !self.root.join(".git").exists() {
-            return Ok(None); // bare
+        if self.is_bare() {
+            return Ok(None);
         }
         let ws = Workspace {
             name: MAIN.into(),
@@ -377,18 +436,94 @@ impl Repo {
     }
 
     /// The named workspace, or the one we are standing in.
-    pub fn select(&self, name: Option<&str>) -> Result<Workspace> {
+    pub fn select(&self, name: Option<&str>, outside: Outside) -> Result<Workspace> {
         match name {
-            Some(n) => self.find(n)?.ok_or_else(|| {
-                Error::new("unknown_workspace", format!("no workspace named '{n}'"))
-            }),
-            None => self.current()?.ok_or_else(|| {
-                Error::new(
-                    "no_workspace",
-                    "not inside a fit workspace; pass --workspace <name>",
-                )
-            }),
+            Some(n) => match self.find(n)? {
+                Some(ws) => Ok(ws),
+                None => {
+                    let names = self.names()?;
+                    let there = if names.is_empty() {
+                        "there are none".into()
+                    } else {
+                        format!("known are: {}", some_of(&names))
+                    };
+                    let why = format!("no workspace named '{n}'; {there}");
+                    Err(Error::new("unknown_workspace", why).with(json!({ "workspaces": names })))
+                }
+            },
+            None => match self.current()? {
+                Some(ws) => Ok(ws),
+                None => Err(self.no_workspace(outside)?),
+            },
         }
+    }
+
+    fn names(&self) -> Result<Vec<String>> {
+        Ok(self.workspaces()?.into_iter().map(|w| w.name).collect())
+    }
+
+    /// Say what works from here instead, and nothing that does not.
+    fn no_workspace(&self, outside: Outside) -> Result<Error> {
+        let names = self.names()?;
+        let has_commits = self.has_commits();
+        let mut ways = Vec::new();
+        match outside {
+            Outside::Main | Outside::Log if has_commits && !self.is_bare() => ways.push(format!(
+                "for the main working tree{}, add --main",
+                self.unless_here()
+            )),
+            Outside::Save if has_commits && self.cwd_top == self.root => {
+                ways.push("to save the main working tree: fit save".into());
+            }
+            Outside::Other(way) if has_commits => ways.push(way.into()),
+            _ => {}
+        }
+        if !names.is_empty() {
+            ways.push(format!(
+                "for a workspace, add --workspace <name>: {}",
+                some_of(&names)
+            ));
+        } else if has_commits {
+            ways.push("to create a workspace: fit spawn <name>".into());
+        } else {
+            ways.push(NO_COMMITS.into());
+        }
+        if matches!(outside, Outside::Log) && has_commits {
+            ways.push("for commits: fit history".into());
+        }
+        let why = format!("not inside a fit workspace; {}", ways.join("; "));
+        Ok(Error::new("no_workspace", why).with(json!({ "workspaces": names })))
+    }
+
+    /// Where the main working tree is, if that is not here.
+    fn unless_here(&self) -> String {
+        if self.cwd_top == self.root {
+            String::new()
+        } else {
+            format!(" at {}", self.root.display())
+        }
+    }
+
+    /// The working tree we are in, for `save`, which knows no other.
+    pub fn here(&self) -> Result<Workspace> {
+        if let Some(ws) = self.current()? {
+            return Ok(ws);
+        }
+        if self.cwd_top == self.root {
+            return self.need_main_tree();
+        }
+        let main = if self.is_bare() {
+            String::new()
+        } else {
+            format!(" and in the main working tree{}", self.unless_here())
+        };
+        Err(Error::new(
+            "no_workspace",
+            format!(
+                "nothing was saved: this working tree was not made by fit; save works in \
+                 workspaces{main}"
+            ),
+        ))
     }
 
     pub fn save(&self, ws: &Workspace) -> Result<()> {
@@ -459,7 +594,8 @@ impl Repo {
                 }
                 drop((from, to));
                 shared.finish()?;
-                hooks::run(&Git::at(&dir).open()?, "post-merge", &["0"], "").map(drop)
+                hooks::tell(&Git::at(&dir).open()?, "post-merge", &["0"], "");
+                Ok(())
             }
             None => {
                 let name = format!("refs/heads/{branch}");
@@ -486,7 +622,8 @@ impl Repo {
         there.set_head(&format!("refs/heads/{branch}"))?;
         shared.finish()?;
         let there = Git::at(dir).open()?;
-        hooks::run(&there, "post-checkout", &[&old, commit, "1"], "").map(drop)
+        hooks::tell(&there, "post-checkout", &[&old, commit, "1"], "");
+        Ok(())
     }
 
     // --- landings
@@ -535,7 +672,12 @@ impl Repo {
         if !ws.path.exists() {
             return Err(Error::new(
                 "workspace_missing",
-                format!("{} no longer exists", ws.path.display()),
+                format!(
+                    "{} no longer exists; to forget the workspace and keep its checkpoints: fit \
+                     drop --workspace {}",
+                    ws.path.display(),
+                    ws.name
+                ),
             ));
         }
         let git = self.ws_git(ws)?;

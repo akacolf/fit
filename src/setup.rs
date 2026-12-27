@@ -6,19 +6,21 @@ use crate::files;
 use crate::git::{By, Expect, Git};
 use crate::net;
 use crate::repo::{Kind, Repo};
+use crate::signoff::SignOff;
 use crate::store;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub struct Init {
+    pub branch: String,
+    pub message: String,
+    pub signoff: SignOff,
+    pub allow_secrets: bool,
+}
+
 /// Make `dir` a repository that fit can work with, which takes a first commit.
-pub fn init(
-    cwd: &Path,
-    dir: Option<&Path>,
-    branch: &str,
-    message: &str,
-    allow_secrets: bool,
-) -> Result<Report> {
+pub fn init(cwd: &Path, dir: Option<&Path>, args: Init) -> Result<Report> {
     let dir = dir.map_or(cwd.to_path_buf(), |d| cwd.join(d));
     fs::create_dir_all(&dir)?;
     let dir = fs::canonicalize(dir)?;
@@ -44,7 +46,7 @@ pub fn init(
     }
     if git.open().is_err() {
         let mut options = store::RepositoryInitOptions::new();
-        options.initial_head(branch)?.external_template(true);
+        options.initial_head(&args.branch)?.external_template(true);
         store::Repository::init_opts(&dir, &options)?;
     }
     let repo = git.open()?;
@@ -53,7 +55,7 @@ pub fn init(
     let mut index = repo.index()?;
     let mut secrets: Vec<String> = index.iter().map(|e| crate::names::shown(&e.path)).collect();
     secrets.retain(|path| looks_secret(path));
-    if !secrets.is_empty() && !allow_secrets {
+    if !secrets.is_empty() && !args.allow_secrets {
         // Once committed, they would stay in the history for everyone to read.
         return Err(Error::new(
             "likely_secrets",
@@ -66,7 +68,8 @@ pub fn init(
         .with(json!({ "files": secrets })));
     }
     let tree = index.write_tree_to(&repo)?.to_string();
-    let commit = git.commit_tree(&tree, &[], message, By::User)?;
+    let message = args.signoff.apply(&git, &args.message)?;
+    let commit = git.commit_tree(&tree, &[], &message, By::User)?;
     index.write()?;
     let head = repo.find_reference("HEAD")?;
     let head = head.symbolic_target()?.unwrap_or("HEAD").to_string();
@@ -316,12 +319,13 @@ pub fn switch(repo: &Repo, branch: &str) -> Result<Report> {
     }
     crate::remote::check_branch_name(branch)?;
     let commit = repo.branch_tip(branch).map_err(|_| {
+        let get = match repo.git.remotes() {
+            Ok(remotes) if !remotes.is_empty() => format!("get it with fit pull {branch}, or "),
+            _ => String::new(),
+        };
         Error::new(
             "unknown_branch",
-            format!(
-                "there is no branch '{branch}' here; get it with fit pull {branch}, or create it \
-                 with fit branch {branch}"
-            ),
+            format!("there is no branch '{branch}' here; {get}create it with fit branch {branch}"),
         )
     })?;
     let saved = save_first(repo)?;

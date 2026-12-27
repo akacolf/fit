@@ -4,17 +4,24 @@
 use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
 use crate::git::{By, Expect, Git, text};
-use crate::remote::branch_or_default;
+use crate::remote::{branch_or_default, default_branch};
 use crate::repo::{Repo, SharedIndex, Workspace};
 use crate::setup::{looks_secret, save_first};
+use crate::signoff::SignOff;
 use crate::store;
-use crate::{files, hooks, inspect, sparse};
+use crate::{files, habits, hooks, inspect, sparse};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 /// Commit everything that changed in the main working tree.
-pub fn commit(repo: &Repo, message: &str, allow_secrets: bool) -> Result<Report> {
+pub fn commit(repo: &Repo, message: &str, signoff: SignOff, allow_secrets: bool) -> Result<Report> {
+    if message.trim().is_empty() {
+        return Err(Error::new("empty_message", "the commit message is empty"));
+    }
     if let Some(ws) = repo.current()? {
         return Err(Error::new(
             "in_workspace",
@@ -26,6 +33,7 @@ pub fn commit(repo: &Repo, message: &str, allow_secrets: bool) -> Result<Report>
     }
     let dir = &repo.cwd_top;
     let here = Git::at(dir);
+    let message = signoff.apply(&here, message)?;
     if let Some(what) = inspect::in_progress(&here)? {
         return Err(Error::new(
             "in_progress",
@@ -86,7 +94,10 @@ pub fn commit(repo: &Repo, message: &str, allow_secrets: bool) -> Result<Report>
         index: None,
         main: dir,
     };
-    let message = proposal.check(&r, message)?;
+    let message = proposal.check(&r, &message)?;
+    if message.trim().is_empty() {
+        return Err(Error::new("empty_message", "a hook emptied the message"));
+    }
     let mut index = r.index()?;
     index.read(true)?;
     let tree = index.write_tree_to(&r)?.to_string();
@@ -94,7 +105,7 @@ pub fn commit(repo: &Repo, message: &str, allow_secrets: bool) -> Result<Report>
     let id = here.commit_tree(&tree, &parents, &message, By::User)?;
     let expected = tip.as_deref().map_or(Expect::Missing, Expect::Id);
     here.update_ref(&format!("refs/heads/{branch}"), &id, expected)?;
-    hooks::run(&r, "post-commit", &[], "")?;
+    hooks::tell(&r, "post-commit", &[], "");
     let names: Vec<String> = here
         .changes(&before, &id)?
         .into_iter()
@@ -112,7 +123,10 @@ pub fn commit(repo: &Repo, message: &str, allow_secrets: bool) -> Result<Report>
 
 /// Move a branch to another commit, and the files where it is checked out.
 pub fn reset(repo: &Repo, cwd: &Path, to: &str, branch: Option<String>) -> Result<Report> {
-    let branch = branch_or_default(repo, cwd, branch)?;
+    let branch = match branch {
+        Some(branch) => branch,
+        None => default_branch(repo, cwd, "say which with --branch <branch>")?,
+    };
     let new = Git::at(&repo.cwd_top).commit_id(to)?;
     let saved = save_first(repo)?;
     let _lock = repo.lock_repo()?;
@@ -199,15 +213,26 @@ pub fn abort(repo: &Repo) -> Result<Report> {
             }
             start
         }
-        _ => here.commit_id("HEAD")?,
+        _ => match before_picks(&r)?.filter(|_| what != "merge") {
+            Some(start) => start,
+            None => here.commit_id("HEAD")?,
+        },
     };
-    let target = r.find_object(crate::git::oid(&commit)?, None)?;
-    r.reset(&target, store::ResetType::Hard, None)?;
+    if what == "rebase" {
+        let target = r.find_object(crate::git::oid(&commit)?, None)?;
+        r.reset(&target, store::ResetType::Hard, None)?;
+    } else {
+        take_back(&r, &commit, saved.is_some())?;
+    }
     r.cleanup_state()?;
-    let mut shown = format!(
-        "gave up the {what}; the files are those of {}",
-        short(&commit)
-    );
+    // libgit2 does not find these where git has them in a linked working tree.
+    for name in ["CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+        match fs::remove_file(r.path().join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    let mut shown = format!("gave up the {what}; back at {}", short(&commit));
     if saved.is_some() {
         shown += "\n  to get back what was here: fit undo --main";
     }
@@ -218,6 +243,64 @@ pub fn abort(repo: &Repo) -> Result<Report> {
         json!({ "aborted": what, "commit": commit, "saved": saved, "put_aside": stashed }),
         shown,
     )
+}
+
+/// Where a row of cherry-picks or reverts began, if there is one that was not finished.
+fn before_picks(r: &store::Repository) -> Result<Option<String>> {
+    let read = |name: &str| {
+        let text = fs::read_to_string(r.path().join("sequencer").join(name)).ok()?;
+        crate::git::oid(text.trim()).ok()
+    };
+    let head = r.head()?.peel_to_commit()?.id();
+    // Like git, do not go back over commits that something else made meanwhile.
+    let safe = read("abort-safety") == Some(head);
+    Ok(read("head").filter(|_| safe).map(|id| id.to_string()))
+}
+
+/// Go back to `target`, changing only the files that a merge changed. Edits to others were
+/// there before it, and like git's `reset --merge` this keeps them.
+fn take_back(r: &store::Repository, commit: &str, saved: bool) -> Result<()> {
+    let target = r.find_object(crate::git::oid(commit)?, None)?;
+    let tree = target.peel_to_tree()?;
+    let index = r.index()?;
+    let paths = |diff: store::Diff| -> Vec<PathBuf> {
+        let found = diff.deltas().filter_map(|d| {
+            let path = d.new_file().path_bytes().or(d.old_file().path_bytes())?;
+            Some(PathBuf::from(OsStr::from_bytes(path)))
+        });
+        found.collect()
+    };
+    let merged: BTreeSet<PathBuf> = paths(r.diff_tree_to_index(Some(&tree), Some(&index), None)?)
+        .into_iter()
+        .collect();
+    // A file in conflict holds nothing but the merge, but others can have been edited since.
+    let edited: Vec<String> = paths(r.diff_index_to_workdir(Some(&index), None)?)
+        .into_iter()
+        .filter(|path| merged.contains(path) && index.get_path(path, 0).is_some())
+        .map(|path| path.display().to_string())
+        .collect();
+    if !saved && !edited.is_empty() {
+        return Err(Error::new(
+            "target_busy",
+            format!(
+                "nothing was changed: these have edits that are not saved: {}",
+                edited.join(", ")
+            ),
+        )
+        .with(json!({ "files": edited })));
+    }
+    drop(index);
+    r.reset(&target, store::ResetType::Mixed, None)?;
+    let top = r.workdir().unwrap_or(r.path());
+    let mut there = Vec::new();
+    for path in merged {
+        if tree.get_path(&path).is_ok() {
+            there.push(path);
+        } else {
+            files::remove_file(top, &path)?;
+        }
+    }
+    files::bring(r, &there)
 }
 
 pub struct Only {
@@ -297,22 +380,128 @@ pub fn only(repo: &Repo, ws: &Workspace, args: Only) -> Result<Report> {
     report(json!({ "workspace": ws.name, "only": dirs }), shown)
 }
 
-/// The fit command for something people know from git.
-pub fn instead_of_git(args: &[String]) -> Error {
-    let mut rest = args.iter();
-    let mut name = "";
-    while let Some(arg) = rest.next() {
-        match arg.as_str() {
-            // Options of git itself that have a value.
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => drop(rest.next()),
-            _ if arg.starts_with('-') => {}
-            _ => {
-                name = arg;
-                break;
-            }
-        }
-    }
-    let use_ = match name {
+/// Commands of git, those that fit replaces and those that it does not.
+pub const GIT_COMMANDS: &[&str] = &[
+    "add",
+    "am",
+    "annotate",
+    "apply",
+    "archive",
+    "bisect",
+    "blame",
+    "branch",
+    "bundle",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "check-mailmap",
+    "check-ref-format",
+    "checkout",
+    "checkout-index",
+    "cherry",
+    "cherry-pick",
+    "clean",
+    "clone",
+    "commit",
+    "commit-tree",
+    "config",
+    "count-objects",
+    "credential",
+    "describe",
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "difftool",
+    "fast-export",
+    "fast-import",
+    "fetch",
+    "fetch-pack",
+    "filter-branch",
+    "filter-repo",
+    "for-each-ref",
+    "format-patch",
+    "fsck",
+    "gc",
+    "grep",
+    "hash-object",
+    "help",
+    "init",
+    "init-db",
+    "interpret-trailers",
+    "lfs",
+    "log",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "maintenance",
+    "merge",
+    "merge-file",
+    "merge-tree",
+    "mergetool",
+    "mktag",
+    "mktree",
+    "mv",
+    "name-rev",
+    "notes",
+    "pack-objects",
+    "pack-refs",
+    "patch-id",
+    "prune",
+    "prune-packed",
+    "pull",
+    "push",
+    "range-diff",
+    "read-tree",
+    "rebase",
+    "reflog",
+    "remote",
+    "repack",
+    "replace",
+    "request-pull",
+    "rerere",
+    "reset",
+    "restore",
+    "rev-list",
+    "rev-parse",
+    "revert",
+    "rm",
+    "shortlog",
+    "show",
+    "show-branch",
+    "show-ref",
+    "sparse-checkout",
+    "stage",
+    "stash",
+    "status",
+    "submodule",
+    "subtree",
+    "switch",
+    "symbolic-ref",
+    "tag",
+    "unpack-objects",
+    "update-index",
+    "update-ref",
+    "var",
+    "verify-commit",
+    "verify-pack",
+    "verify-tag",
+    "version",
+    "whatchanged",
+    "worktree",
+    "write-tree",
+];
+
+/// What fit has for a command of git.
+pub enum Known {
+    Use(&'static str),
+    /// It is one of git, and fit has nothing that does the same.
+    Nothing,
+    NotGit,
+}
+
+pub fn instead_of(name: &str) -> Known {
+    Known::Use(match name {
         "add" | "stash" => "fit checkpoint",
         "am" | "apply" => "the patch program, then fit checkpoint",
         "bisect" => "fit bisect",
@@ -331,6 +520,7 @@ pub fn instead_of_git(args: &[String]) -> Error {
         "init" => "fit init",
         "log" | "rev-list" | "shortlog" => "fit history",
         "ls-files" | "ls-tree" => "fit files",
+        "merge-base" => "fit base <commit> <commit>",
         "merge" => "fit merge, or fit abort to give one up",
         "pull" => "fit pull",
         "push" => "fit push, with --replacing <commit> instead of --force-with-lease",
@@ -347,11 +537,55 @@ pub fn instead_of_git(args: &[String]) -> Error {
         "switch" => "fit switch",
         "tag" | "describe" => "fit tag",
         "worktree" => "fit spawn, fit list or fit drop",
-        _ => "one of the commands in fit --help",
+        "stage" => "fit checkpoint",
+        "rm" | "mv" => "the programs rm and mv",
+        "clean" => "fit undo, which also takes back new files, but not ignored ones",
+        "format-patch" => "fit show <commit> --all, or fit diff --all",
+        "difftool" => "fit diff",
+        "mergetool" => "fit conflicts",
+        "whatchanged" | "cherry" => "fit history",
+        "for-each-ref" | "show-ref" | "show-branch" => "fit branch or fit tag",
+        "symbolic-ref" => "fit status",
+        "update-ref" => "fit reset, or fit branch for a new one",
+        "prune" | "pack-refs" | "pack-objects" | "prune-packed" => "fit gc",
+        "request-pull" => "fit pr open",
+        "check-ref-format" => "fit branch, which refuses bad names",
+        "init-db" => "fit init",
+        "help" => "fit --help",
+        "version" => "fit --version",
+        _ if GIT_COMMANDS.contains(&name) => return Known::Nothing,
+        _ => return Known::NotGit,
+    })
+}
+
+/// The fit command for something people know from git.
+pub fn instead_of_git(args: &[String]) -> Error {
+    let mut rest = args.iter();
+    let mut name = "";
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            // Options of git itself that have a value.
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => drop(rest.next()),
+            _ if arg.starts_with('-') => {}
+            _ => {
+                name = arg;
+                break;
+            }
+        }
+    }
+    let use_ = match instead_of(name) {
+        Known::Use(use_) => Some(use_),
+        Known::Nothing => None,
+        Known::NotGit => Some("one of the commands in fit --help"),
     };
+    let what = use_.map_or("fit has no command for this".into(), |use_| {
+        format!("use {use_}")
+    });
+    let rest: Vec<String> = rest.cloned().collect();
+    let more = habits::about_any(name, &rest).map_or(String::new(), |more| format!("; {more}"));
     Error::new(
         "no_git",
-        format!("fit does not run git any more, so nothing was done; use {use_}"),
+        format!("fit does not run git any more, so nothing was done; {what}{more}"),
     )
     .with(json!({ "use": use_ }))
 }

@@ -109,7 +109,7 @@ pub fn add(git: &Git, path: &Path, commit: &str, from: &Path, only: &[String]) -
         files::fill(&new, oid(commit)?, &known)?;
         // Like git, keep the files even if this hook fails.
         let nothing = "0".repeat(commit.len());
-        hooks::run(&new, "post-checkout", &[&nothing, commit, "1"], "")?;
+        hooks::tell(&new, "post-checkout", &[&nothing, commit, "1"], "");
         Ok(!known.is_empty())
     };
     filled().inspect_err(|_| {

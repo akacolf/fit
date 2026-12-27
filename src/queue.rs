@@ -619,7 +619,7 @@ impl<'a> TestSite<'a> {
     }
 
     fn reset(&self, commit: &str) -> Result<()> {
-        files::reset(&Git::at(&self.path).open()?, oid(commit)?, true)?;
+        files::reset(&Git::at(&self.path).open()?, oid(commit)?, true, &[])?;
         // Files that stay the same were left alone. In a new checkout, all of them have just
         // been written.
         if self.used || self.cloned {
@@ -640,7 +640,7 @@ impl Drop for TestSite<'_> {
         let tidy = || {
             let git = Git::at(&self.path);
             git.open()
-                .and_then(|r| files::clean(&r, &r.index()?, true))
+                .and_then(|r| files::clean(&r, &r.index()?, true, &[]))
                 .is_ok()
         };
         // One is enough to keep, however many branches were landed on at once.

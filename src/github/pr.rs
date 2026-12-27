@@ -619,8 +619,8 @@ fn open(context: &Context, new: New) -> Result<Report> {
             format!("there is no branch '{branch}' with commits"),
         )
     })?;
-    let base = match new.base {
-        Some(base) => base,
+    let base = match &new.base {
+        Some(base) => base.clone(),
         None => str_of(&hub.get(&hub.path(""))?["default_branch"]).to_string(),
     };
     let to = new.to.unwrap_or_else(|| branch.clone());
@@ -652,9 +652,13 @@ fn open(context: &Context, new: New) -> Result<Report> {
     } else {
         format!("{}:{to}", from.owner)
     };
-    let existing = from_branch(hub, &head, "open")?
-        .into_iter()
-        .find(|p| p["base"]["ref"] == base.as_str());
+    let open = from_branch(hub, &head, "open")?;
+    let existing = open
+        .iter()
+        .find(|p| p["base"]["ref"] == base.as_str())
+        // Without --base, the one it has is meant, whatever that is to be merged into.
+        .or(open.first().filter(|_| new.base.is_none()))
+        .cloned();
     let created = existing.is_none();
     let pull = match existing {
         Some(pull) => {

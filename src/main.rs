@@ -591,6 +591,9 @@ Settings of fit, which options override:
         /// JSON to send, or @<file>, or @- for standard input
         #[arg(long, value_name = "JSON")]
         data: Option<String>,
+        /// Save the answer in this new file, whatever it is, such as a zip
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
         #[command(flatten)]
         which: github::Which,
     },
@@ -717,10 +720,12 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             method,
             path,
             data,
+            output,
             which,
         } => {
             let repo = maybe_repo()?;
-            return github::api(repo.as_ref(), &which, &method, &path, data.as_deref());
+            let (data, output) = (data.as_deref(), output.as_deref());
+            return github::api(repo.as_ref(), &which, &method, &path, data, output);
         }
         other => other,
     };

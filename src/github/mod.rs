@@ -226,14 +226,30 @@ impl Hub {
     }
 
     pub fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        parse(&self.ask(method, path, body, None)?)
+    }
+
+    /// The answer as it came, or nothing if it went to a file.
+    fn ask(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        save_as: Option<&Path>,
+    ) -> Result<Vec<u8>> {
         let url = if path == "graphql" {
             self.graphql_url()
         } else {
             format!("{}{path}", self.root())
         };
         let payload = body.map_or(Payload::Nothing, Payload::Json);
-        let bytes = self.request(method, &url, "application/vnd.github+json", payload, None)?;
-        parse(&bytes)
+        self.request(
+            method,
+            &url,
+            "application/vnd.github+json",
+            payload,
+            save_as,
+        )
     }
 
     /// An answer that is not JSON, such as a diff or a log.
@@ -647,6 +663,7 @@ pub fn api(
     method: &str,
     path: &str,
     data: Option<&str>,
+    output: Option<&Path>,
 ) -> Result<Report> {
     let hub = Hub::open(repo, which)?;
     let method = method.to_ascii_uppercase();
@@ -681,7 +698,43 @@ pub fn api(
             )
         }
     };
-    let answer = hub.send(&method, &path, body.as_ref())?;
+    if let Some(file) = output {
+        let exists = || Error::new("file_exists", format!("{} already exists", file.display()));
+        // Before asking, which may change something.
+        if file.symlink_metadata().is_ok() {
+            return Err(exists());
+        }
+        // Under another name until it is complete, as with the files of a release.
+        let mut part = file.as_os_str().to_owned();
+        part.push(format!(".{}.part", std::process::id()));
+        let part = Path::new(&part);
+        std::fs::File::create_new(part)?;
+        let saved = hub
+            .ask(&method, &path, body.as_ref(), Some(part))
+            // Unlike renaming, this never replaces a file.
+            .and_then(|_| std::fs::hard_link(part, file).map_err(Error::from));
+        let _ = std::fs::remove_file(part);
+        saved?;
+        let size = file.metadata()?.len();
+        return done(
+            json!({ "saved": file, "size": size }),
+            format!("saved {size} bytes in {}", file.display()),
+        );
+    }
+    let bytes = hub.ask(&method, &path, body.as_ref(), None)?;
+    let answer = match parse(&bytes) {
+        Ok(answer) => answer,
+        // Such as the log of a job.
+        Err(_) => {
+            let text = String::from_utf8(bytes).map_err(|_| {
+                Error::new(
+                    "not_text",
+                    "the answer is not text; to save it, add --output <file>",
+                )
+            })?;
+            return done(json!({ "response": text }), text);
+        }
+    };
     let text = if answer.is_null() {
         "done".into()
     } else {

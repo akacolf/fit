@@ -314,6 +314,10 @@ fit pull                                                # get the merged result
 | `repo` | `show`, `create`, `fork` |
 | `api <method> <path>` | Anything else, as in `fit api GET repos/{owner}/{repo}/labels` |
 
+- `api` prints JSON, or text such as the log of a job:
+  `fit api GET repos/{owner}/{repo}/actions/jobs/<job>/logs`. Anything else, such as a zip,
+  needs `--output <file>`, which never replaces a file. For the logs of a whole run, use
+  `fit run show <run> --log`.
 - To sign in, set `GH_TOKEN`. Without it, fit uses the account of GitHub's `gh` if you
   have that, or else the password that git pushes to GitHub with.
 - `pr open` sends what has landed on your branch. If that is the main branch, offer

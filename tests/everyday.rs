@@ -1118,6 +1118,32 @@ fn files_and_lines_can_be_found() {
     assert_eq!(out["matches"].as_array().unwrap().len(), 200);
 }
 
+/// Old tools wrote directories with permissions, as in `40755`.
+#[test]
+fn directories_with_permissions_are_directories() {
+    let s = Sandbox::new();
+    fs::create_dir(s.repo.join("src")).unwrap();
+    commit(&s.repo, "src/x.rs", "fn one() {}\n");
+    let hex = git(&s.repo, &["rev-parse", "HEAD:src"]);
+    let mut tree = b"40755 src\0".to_vec();
+    tree.extend(
+        (0..40)
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()),
+    );
+    fs::write(s.repo.join(".git/old"), tree).unwrap();
+    let args = "hash-object -t tree --literally -w .git/old";
+    let tree = git(&s.repo, &args.split(' ').collect::<Vec<_>>());
+    let old = git(&s.repo, &["commit-tree", "-m", "Old", &tree]);
+
+    for args in [
+        &["files", "--at", &old][..],
+        &["files", "src", "--at", &old],
+    ] {
+        assert_eq!(fit(&s.repo, args)["files"], json!(["src/x.rs"]));
+    }
+}
+
 #[test]
 fn any_file_of_a_commit_can_be_written() {
     let s = Sandbox::new();

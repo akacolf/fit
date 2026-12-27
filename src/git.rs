@@ -615,7 +615,7 @@ impl Git {
             return Ok(all);
         }
         match self.find(tree, path)? {
-            Some((0o040000, id)) => {
+            Some((bits, id)) if objects::is_dir(bits) => {
                 let content = self.object_of(id, ObjectType::Tree)?;
                 self.walk(&content, tree, &format!("{path}/"), &mut all)?;
             }

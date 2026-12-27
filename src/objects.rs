@@ -637,8 +637,13 @@ pub struct Item<'a> {
 
 impl Item<'_> {
     pub fn is_dir(&self) -> bool {
-        self.mode & 0o170000 == 0o040000
+        is_dir(self.mode)
     }
+}
+
+/// Old tools also wrote permissions, as in `40755`.
+pub fn is_dir(mode: u32) -> bool {
+    mode & 0o170000 == 0o040000
 }
 
 /// What a tree has, in its order. `width` is the length of an id.

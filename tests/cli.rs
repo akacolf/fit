@@ -1352,3 +1352,276 @@ fn a_checkout_with_something_still_running_is_not_reused() {
     fit(&ws, &["land", "-m", "n", "--verify", "sleep 20 & true"]);
     assert!(test_sites(&s).is_empty());
 }
+
+// --- branches and remotes
+
+impl Sandbox {
+    /// A sandbox with `main` pushed to a remote, and a colleague's clone of it.
+    fn shared() -> (Self, PathBuf, PathBuf) {
+        let s = Self::new();
+        let hub = s.repo.with_file_name("hub.git");
+        let shown = hub.to_str().unwrap();
+        git(&s.repo, &["init", "-q", "--bare", "-b", "main", shown]);
+        git(&s.repo, &["remote", "add", "origin", shown]);
+        fit(&s.repo, &["push"]);
+        let other = s.repo.with_file_name("other");
+        git(&s.repo, &["clone", "-q", shown, other.to_str().unwrap()]);
+        for (key, value) in [
+            ("user.name", "Colleague"),
+            ("user.email", "colleague@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&other, &["config", key, value]);
+        }
+        (s, hub, other)
+    }
+}
+
+fn commit(dir: &Path, file: &str, text: &str) -> String {
+    write(dir, file, text);
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", file]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn a_branch_can_be_created_landed_on_and_pushed() {
+    let (s, hub, _) = Sandbox::shared();
+    fit(&s.repo, &["branch", "feature/x"]);
+    fit_err(&s.repo, &["branch", "feature/x"], "branch_exists");
+    fit_err(&s.repo, &["branch", "bad..name"], "invalid_name");
+    fit_err(
+        &s.repo,
+        &["branch", "y", "--from", "nope"],
+        "unknown_revision",
+    );
+
+    let out = fit(&s.repo, &["spawn", "one", "--onto", "feature/x"]);
+    let ws = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    write(&ws, "n.txt", "n");
+    let early = fit(&ws, &["push"]);
+    assert_eq!(early["branch"], "feature/x");
+    assert_eq!(early["unlanded_files"], serde_json::json!(["n.txt"]));
+
+    let landed = fit(&ws, &["land", "-m", "n"]);
+    let list = fit(&s.repo, &["branch"]);
+    let row = &list["branches"][0];
+    assert_eq!(row["name"], "feature/x");
+    assert_eq!(row["upstream"], "origin/feature/x");
+    assert_eq!((&row["ahead"], &row["behind"]), (&1.into(), &0.into()));
+    assert_eq!(row["workspaces"], serde_json::json!(["one"]));
+
+    let pushed = fit(&ws, &["push"]);
+    assert_eq!(pushed["pushed"], true);
+    assert_eq!(pushed["unlanded_files"], serde_json::json!([]));
+    assert_eq!(pushed["commit"], landed["commit"]);
+    assert_eq!(git(&hub, &["show", "feature/x:n.txt"]), "n");
+    assert_eq!(fit(&ws, &["push"])["pushed"], false);
+    // Checkpoints stay private.
+    assert_eq!(git(&hub, &["for-each-ref", "refs/fit"]), "");
+}
+
+#[test]
+fn a_new_branch_in_a_workspace_starts_at_its_target() {
+    let s = Sandbox::new();
+    fit(&s.repo, &["branch", "side"]);
+    let out = fit(&s.repo, &["spawn", "one", "--onto", "side"]);
+    let ws = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    write(&ws, "n.txt", "n");
+    fit(&ws, &["land", "-m", "n"]);
+    let made = fit(&ws, &["branch", "next"]);
+    assert_eq!(made["commit"], git(&s.repo, &["rev-parse", "side"]));
+}
+
+#[test]
+fn push_goes_to_the_same_name_whatever_the_upstream() {
+    let (s, hub, _) = Sandbox::shared();
+    let before = git(&hub, &["rev-parse", "main"]);
+    git(
+        &s.repo,
+        &["checkout", "-q", "-b", "topic", "--track", "origin/main"],
+    );
+    commit(&s.repo, "t.txt", "t");
+    fit(&s.repo, &["push"]);
+    assert_eq!(git(&hub, &["rev-parse", "main"]), before);
+    assert_eq!(git(&hub, &["show", "topic:t.txt"]), "t");
+}
+
+#[test]
+fn pull_gets_what_push_was_missing_whatever_the_upstream() {
+    let (s, hub, other) = Sandbox::shared();
+    git(
+        &s.repo,
+        &["checkout", "-q", "-b", "topic", "--track", "origin/main"],
+    );
+    // Until the remote has a branch of this name, the upstream is all there is.
+    let on_main = commit(&other, "m.txt", "m");
+    git(&other, &["push", "-q"]);
+    assert_eq!(fit(&s.repo, &["pull"])["commit"], on_main);
+
+    commit(&s.repo, "t.txt", "t");
+    fit(&s.repo, &["push"]);
+    git(&other, &["fetch", "-q"]);
+    git(&other, &["checkout", "-q", "topic"]);
+    commit(&other, "theirs.txt", "theirs");
+    git(&other, &["push", "-q", "origin", "topic"]);
+    commit(&s.repo, "ours.txt", "ours");
+
+    fit_err(&s.repo, &["push"], "behind_remote");
+    assert_eq!(fit(&s.repo, &["pull"])["result"], "merged");
+    assert_eq!(read(&s.repo, "theirs.txt"), "theirs");
+    assert_eq!(fit(&s.repo, &["push"])["pushed"], true);
+    assert_eq!(git(&hub, &["show", "topic:ours.txt"]), "ours");
+}
+
+#[test]
+fn pull_fast_forwards_the_branch_and_its_checkout() {
+    let (s, _, other) = Sandbox::shared();
+    let ws = s.spawn("one");
+    let theirs = commit(&other, "theirs.txt", "t");
+    git(&other, &["push", "-q"]);
+
+    let fetched = fit(&s.repo, &["fetch"]);
+    assert_eq!(fetched["updated"][0]["branch"], "origin/main");
+    assert_eq!(fetched["updated"][0]["to"], theirs);
+    assert!(!s.repo.join("theirs.txt").exists());
+    assert_eq!(fit(&s.repo, &["fetch"])["updated"], serde_json::json!([]));
+    assert_eq!(fit(&s.repo, &["branch"])["branches"][0]["behind"], 1);
+
+    let pulled = fit(&ws, &["pull"]);
+    assert_eq!(pulled["result"], "fast_forward");
+    assert_eq!(pulled["commit"], theirs);
+    assert_eq!(read(&s.repo, "theirs.txt"), "t");
+    assert_eq!(git(&s.repo, &["status", "--porcelain"]), "");
+    fit(&ws, &["sync"]);
+    assert_eq!(read(&ws, "theirs.txt"), "t");
+    assert_eq!(fit(&ws, &["pull"])["result"], "up_to_date");
+    assert_eq!(git(&s.repo, &["for-each-ref", "refs/fit/fetch"]), "");
+}
+
+#[test]
+fn pull_merges_when_both_sides_moved() {
+    let (s, hub, other) = Sandbox::shared();
+    let ws = s.spawn("one");
+    write(&ws, "ours.txt", "o\n");
+    fit(&ws, &["checkpoint", "--prompt", "make ours"]);
+    let ours = fit(&ws, &["land", "-m", "ours"])["commit"].clone();
+    let theirs = commit(&other, "theirs.txt", "t\n");
+    git(&other, &["push", "-q"]);
+
+    fit_err(&s.repo, &["push"], "behind_remote");
+    // Known by now, which git words differently.
+    fit(&s.repo, &["fetch"]);
+    fit_err(&s.repo, &["push"], "behind_remote");
+    assert_eq!(git(&hub, &["rev-parse", "main"]), theirs);
+
+    let pulled = fit(&s.repo, &["pull"]);
+    assert_eq!(pulled["result"], "merged");
+    assert_eq!(pulled["new_commits"], 1);
+    assert_eq!(
+        git(&s.repo, &["log", "-1", "--format=%P|%an|%s"]),
+        format!(
+            "{} {theirs}|Tester|Merge branch 'main' of origin",
+            ours.as_str().unwrap()
+        )
+    );
+    assert_eq!(git(&s.repo, &["status", "--porcelain"]), "");
+    fit(&s.repo, &["push"]);
+
+    // Both sides can still be traced, whichever way round they were merged.
+    let why = fit(&s.repo, &["why", "ours.txt:1"]);
+    assert_eq!(
+        (&why["commit"], &why["prompt"]),
+        (&ours, &"make ours".into())
+    );
+    assert_eq!(fit(&s.repo, &["why", "theirs.txt:1"])["commit"], theirs);
+    fit(&ws, &["sync"]);
+    assert_eq!(read(&ws, "theirs.txt"), "t\n");
+}
+
+#[test]
+fn why_follows_a_line_through_someone_elses_merge() {
+    let (s, _, other) = Sandbox::shared();
+    let ws = s.spawn("one");
+    write(&ws, "ours.txt", "o\n");
+    fit(&ws, &["checkpoint", "--prompt", "make ours"]);
+    fit(&ws, &["land", "-m", "ours"]);
+    fit(&s.repo, &["push"]);
+    // The colleague's commit is the first parent.
+    commit(&other, "theirs.txt", "t\n");
+    git(&other, &["pull", "-q", "--no-rebase", "--no-edit"]);
+    git(&other, &["push", "-q"]);
+    assert_eq!(fit(&s.repo, &["pull"])["result"], "fast_forward");
+    let why = fit(&s.repo, &["why", "ours.txt:1"]);
+    assert_eq!(why["prompt"], "make ours");
+}
+
+#[test]
+fn a_pull_that_cannot_finish_changes_nothing() {
+    let (s, _, other) = Sandbox::shared();
+    let theirs = commit(&other, "b.txt", "theirs\n");
+    git(&other, &["push", "-q"]);
+
+    // Edits that are not committed are in the way.
+    write(&s.repo, "b.txt", "mine\n");
+    fit_err(&s.repo, &["pull"], "target_busy");
+    assert_eq!(read(&s.repo, "b.txt"), "mine\n");
+
+    let tip = commit(&s.repo, "b.txt", "mine\n");
+    let (code, json) = fit_raw(&s.repo, &["pull"]);
+    assert_eq!(code, 3);
+    assert_eq!(json["error"]["code"], "pull_conflict");
+    assert_eq!(json["error"]["details"]["files"][0], "b.txt");
+    assert_eq!(json["error"]["details"]["remote_commit"], theirs);
+    assert_eq!(git(&s.repo, &["rev-parse", "main"]), tip);
+    assert_eq!(git(&s.repo, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn pull_creates_a_branch_that_only_the_remote_has() {
+    let (s, _, other) = Sandbox::shared();
+    git(&other, &["checkout", "-q", "-b", "review"]);
+    let theirs = commit(&other, "r.txt", "r");
+    git(&other, &["push", "-q", "origin", "review"]);
+    assert_eq!(fit(&s.repo, &["pull", "review"])["result"], "created");
+    assert_eq!(git(&s.repo, &["rev-parse", "review"]), theirs);
+    assert_eq!(git(&s.repo, &["branch", "--show-current"]), "main");
+    fit(&s.repo, &["spawn", "one", "--onto", "review"]);
+    fit_err(&s.repo, &["pull", "nowhere"], "unknown_branch");
+}
+
+#[test]
+fn remotes_are_chosen_with_care() {
+    let s = Sandbox::new();
+    fit_err(&s.repo, &["push"], "no_remote");
+    let (s, hub, _) = Sandbox::shared();
+    fit_err(&s.repo, &["fetch", "--remote", "nope"], "unknown_remote");
+    git(&s.repo, &["remote", "add", "gone", "/does/not/exist"]);
+    fit_err(&s.repo, &["fetch", "--remote", "gone"], "remote_failed");
+    fit_err(&s.repo, &["push", "--remote", "gone"], "remote_failed");
+    // A fork to push to, while pulling from origin.
+    let fork = s.repo.with_file_name("fork.git");
+    git(&s.repo, &["init", "-q", "--bare", fork.to_str().unwrap()]);
+    git(&s.repo, &["remote", "add", "fork", fork.to_str().unwrap()]);
+    git(&s.repo, &["config", "remote.pushDefault", "fork"]);
+    let before = git(&hub, &["rev-parse", "main"]);
+    let new = commit(&s.repo, "f.txt", "f");
+    assert_eq!(fit(&s.repo, &["push"])["remote"], "fork");
+    assert_eq!(git(&fork, &["rev-parse", "main"]), new);
+    assert_eq!(git(&hub, &["rev-parse", "main"]), before);
+    assert_eq!(fit(&s.repo, &["pull"])["remote"], "origin");
+}
+
+#[test]
+fn a_push_refused_by_a_hook_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let (s, hub, _) = Sandbox::shared();
+    let hook = hub.join("hooks/pre-receive");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\necho no pushing on fridays >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    commit(&s.repo, "n.txt", "n");
+    let json = fit_err(&s.repo, &["push"], "push_rejected");
+    let message = json["error"]["message"].as_str().unwrap();
+    assert!(message.contains("no pushing on fridays"), "{message}");
+}

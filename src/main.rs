@@ -3,6 +3,7 @@ mod conflicts;
 mod error;
 mod git;
 mod queue;
+mod remote;
 mod repo;
 mod update;
 mod verify;
@@ -174,6 +175,36 @@ enum Cmd {
         )]
         verify_timeout: u64,
     },
+    /// Create a branch, or list all branches
+    Branch {
+        /// Name of the new branch; leave out to list
+        name: Option<String>,
+        /// Where it starts [default: the branch you are on or land on]
+        #[arg(long, value_name = "COMMIT", requires = "name")]
+        from: Option<String>,
+    },
+    /// See what is new on a remote, without changing your branches
+    Fetch {
+        /// [default: the only remote, or origin]
+        #[arg(long)]
+        remote: Option<String>,
+    },
+    /// Bring a remote's new commits into a branch, merging if both sides moved
+    Pull {
+        /// [default: the branch you are on or land on]
+        branch: Option<String>,
+        /// [default: the branch's own remote, the only remote, or origin]
+        #[arg(long)]
+        remote: Option<String>,
+    },
+    /// Send a branch's landed commits to a remote; never forces
+    Push {
+        /// [default: the branch you are on or land on]
+        branch: Option<String>,
+        /// [default: the branch's own remote, the only remote, or origin]
+        #[arg(long)]
+        remote: Option<String>,
+    },
     /// Remove a workspace, keeping its checkpoints
     Drop {
         #[command(flatten)]
@@ -274,6 +305,13 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 timeout_secs: verify_timeout,
             },
         ),
+        Cmd::Branch { name, from } => match name {
+            Some(name) => remote::create_branch(&repo, &cwd, &name, from),
+            None => remote::list_branches(&repo),
+        },
+        Cmd::Fetch { remote } => remote::fetch(&repo, remote),
+        Cmd::Pull { branch, remote } => remote::pull(&repo, &cwd, branch, remote),
+        Cmd::Push { branch, remote } => remote::push(&repo, &cwd, branch, remote),
         Cmd::Drop { target } => commands::drop_workspace(&repo, &pick(target)?),
         Cmd::Update { .. } => unreachable!("handled above"),
     }

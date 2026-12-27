@@ -188,6 +188,29 @@ impl Git {
         feed(self.command(args), args, input)
     }
 
+    /// Like `output`, for commands that talk to a remote.
+    pub fn remote_output(&self, args: &[&str]) -> Result<Output> {
+        let mut cmd = self.command(args);
+        // Like GIT_TERMINAL_PROMPT, but for ssh: fail instead of asking for a
+        // passphrase or about an unknown host. Leave any ssh of the user's own.
+        let chosen = ["GIT_SSH_COMMAND", "GIT_SSH"]
+            .iter()
+            .any(|var| std::env::var_os(var).is_some())
+            || self.succeeds(&["config", "--get", "core.sshCommand"])?;
+        if !chosen {
+            cmd.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+        }
+        cmd.stdin(Stdio::null())
+            .output()
+            .map_err(|e| Error::new("git_missing", format!("could not run git: {e}")))
+    }
+
+    /// Run a command that talks to a remote, and require success.
+    pub fn remote(&self, args: &[&str]) -> Result<()> {
+        let out = self.remote_output(args)?;
+        check(args, &out).map_err(|e| Error::new("remote_failed", e.message))
+    }
+
     pub fn succeeds(&self, args: &[&str]) -> Result<bool> {
         Ok(self.output(args)?.status.success())
     }

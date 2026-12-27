@@ -26,7 +26,7 @@ impl Error {
 
     pub fn exit_code(&self) -> u8 {
         match self.code {
-            "conflict" => 3,
+            "conflict" | "pull_conflict" => 3,
             "verify_failed" | "changed_during_verify" => 4,
             _ => 1,
         }

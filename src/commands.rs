@@ -1,5 +1,5 @@
 use crate::error::{Error, Result};
-use crate::git::{By, Expect, Git};
+use crate::git::{By, Expect};
 use crate::queue::{self, Answer, Request};
 use crate::repo::{Checkpoint, Kind, Meta, Repo, Verify, Workspace, validate_name};
 use crate::verify::run_shown;
@@ -97,12 +97,11 @@ pub fn spawn(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
         .with(json!({ "path": existing.path })));
     }
 
-    let target = match (args.onto, repo.current()?) {
-        (Some(branch), _) => branch,
-        (None, Some(parent)) => parent.target,
-        (None, None) => Git::at(cwd)
-            .run(&["symbolic-ref", "--short", "--quiet", "HEAD"])
-            .map_err(|_| Error::new("no_branch", "HEAD is detached; pass --onto <branch>"))?,
+    let target = match args.onto {
+        Some(branch) => branch,
+        None => repo
+            .default_branch(cwd)?
+            .ok_or_else(|| Error::new("no_branch", "HEAD is detached; pass --onto <branch>"))?,
     };
     let tip = repo.branch_tip(&target).map_err(|_| {
         Error::new(

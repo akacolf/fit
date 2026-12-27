@@ -80,6 +80,10 @@ fit drop                              # remove the workspace, keep its history
 | `resolve` | Sync, keeping your version of the files you merged by hand. |
 | `land` | Squash the workspace into one commit. `--verify` tests the merged result first; `--verified` accepts an earlier passing `checkpoint --verify` on the same files. |
 | `why <file>:<line>` | Show the commit, agent, model, prompt and test run behind a line. |
+| `branch [<name>]` | Create a branch, `--from` any commit. Without a name, list branches and how far they are from the remote. |
+| `fetch` | See what is new on a remote, without changing your branches. |
+| `pull [<branch>]` | Bring a remote's new commits into a branch, merging if both sides moved. |
+| `push [<branch>]` | Send a branch's landed commits to the remote. Never forces. |
 | `drop` | Remove a workspace. Its checkpoints stay available. |
 
 ## Landing without breaking the branch
@@ -103,6 +107,31 @@ lands the rest. There is no server to run: the waiting commands do the work.
   not landed. If you sync or undo meanwhile, run `fit sync` afterwards.
 - A command that runs for over 30 minutes is stopped and counts as failed. Change
   that with `--verify-timeout`.
+
+## Branches and remotes
+
+```sh
+fit branch search                     # new branch, from the one you are on
+fit spawn index --onto search         # work that lands on it
+fit push search                       # send it, ready for a pull request
+fit pull                              # get what others pushed to your branch
+```
+
+In a workspace, `push`, `pull` and `branch` are about the branch it lands on.
+Elsewhere, they are about the one that is checked out.
+
+- `push` sends only what has landed. It always goes to the branch of the same name,
+  and says so if the workspace you are in has more to land. If the remote has
+  commits you lack, it stops with `behind_remote`: run `fit pull`, then push again.
+- `pull` moves the branch, not your workspaces: run `fit sync` in those afterwards.
+  If both sides have new commits, it makes a merge commit, so landed commits keep
+  their ids. The merged result is not tested. Like `push`, it uses the branch of the
+  same name; only if the remote has none does it use the configured upstream.
+- If the two sides conflict, `pull` changes nothing, exits with 3 and the code
+  `pull_conflict`, and says which `git merge` to run. `fit conflicts` is not for this.
+- `pull <branch>` also gets a branch that only the remote has.
+- For ssh, use an agent or a key without a passphrase, and connect to a new host
+  once by hand: fit fails instead of asking.
 
 ## Never losing work
 
@@ -145,7 +174,7 @@ You are in a fit workspace. Use `fit --json` for version control:
 - After each working step: `fit --json checkpoint -m "<what>" --verify "<test command>"`
 - To back out of a mistake: `fit --json undo`
 - To deliver: `fit --json land -m "<commit message>" --verify "<test command>"`
-- On exit code 3: run `fit --json conflicts`, write the merged version of each file
+- On exit code 3 from `land` or `sync`: run `fit --json conflicts`, write the merged version of each file
   into the workspace, then `fit --json resolve --at <target_commit> <files>`
 - To learn why a line is there: `fit --json why <file>:<line>`
 ```

@@ -184,6 +184,7 @@ fn trace(repo: &Repo, path: &str, line: usize) -> Result<(Blame, Trail)> {
         return Ok((found, trail));
     }
 
+    let found = through_merges(repo, found)?;
     trail.commit = Some(found.commit.clone());
     if let Ok(landing) = repo.checkpoint(&Repo::landed_ref(&found.commit)) {
         trail.checkpoint = through_checkpoints(repo, &landing.id, &found.path, found.line)?;
@@ -191,6 +192,20 @@ fn trace(repo: &Repo, path: &str, line: usize) -> Result<(Blame, Trail)> {
         trail.landing = Some(landing);
     }
     Ok((found, trail))
+}
+
+/// Blame follows first parents, so a line from the other side of a merge, such as
+/// a pull, seems to come from the merge itself. Find the commit it is really from.
+fn through_merges(repo: &Repo, mut found: Blame) -> Result<Blame> {
+    while let Ok(other) = repo.git.commit_id(&format!("{}^2", found.commit)) {
+        let rev = repo.as_change(&repo.git.tree_of(&found.commit)?, &other)?;
+        let at = repo.git.blame(Some(&rev), &found.path, found.line)?;
+        if at.commit == rev {
+            break; // written while merging
+        }
+        found = at;
+    }
+    Ok(found)
 }
 
 /// The checkpoint a line first appears in, going back from `rev`. `None` if

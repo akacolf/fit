@@ -120,9 +120,37 @@ fn tail(log: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).trim_end().to_string())
 }
 
+/// How often to look for processes that were started while stopping the others.
+const ROUNDS: usize = 20;
+
 /// Kill a process and everything it started. The command is not put in a
 /// process group of its own, because then Ctrl-C would no longer reach it.
 fn kill_tree(root: u32) {
+    let mut doomed = vec![root];
+    // If a process dies before one that it has just started is seen, no one can tell
+    // any more where that came from. So first keep all of them from starting others.
+    signal("-STOP", &doomed);
+    for _ in 0..ROUNDS {
+        let new = descendants(&doomed);
+        if new.is_empty() {
+            break;
+        }
+        signal("-STOP", &new);
+        doomed.extend(new);
+    }
+    signal("-KILL", &doomed);
+}
+
+fn signal(which: &str, processes: &[u32]) {
+    let _ = Command::new("kill")
+        .arg(which)
+        .args(processes.iter().map(u32::to_string))
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// The processes below `known` that are not in it yet.
+fn descendants(known: &[u32]) -> Vec<u32> {
     let listing = Command::new("ps")
         .args(["-A", "-o", "pid=,ppid="])
         .output()
@@ -135,15 +163,15 @@ fn kill_tree(root: u32) {
             Some((n.next()?.ok()?, n.next()?.ok()?))
         })
         .collect();
-    let mut doomed = vec![root];
+    let mut all = known.to_vec();
     let mut i = 0;
-    while let Some(&parent) = doomed.get(i) {
-        doomed.extend(pairs.iter().filter(|p| p.1 == parent).map(|p| p.0));
+    while let Some(&parent) = all.get(i) {
+        for &(pid, _) in pairs.iter().filter(|p| p.1 == parent) {
+            if !all.contains(&pid) {
+                all.push(pid);
+            }
+        }
         i += 1;
     }
-    let _ = Command::new("kill")
-        .arg("-KILL")
-        .args(doomed.iter().map(u32::to_string))
-        .stderr(Stdio::null())
-        .status();
+    all.split_off(known.len())
 }

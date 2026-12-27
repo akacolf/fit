@@ -700,6 +700,44 @@ fn land_verify_ignores_what_is_not_in_the_commit() {
 }
 
 #[test]
+fn a_command_cannot_outrun_its_time_limit() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "n.txt", "n");
+    // Each process starts another and waits for it. It ends by itself after 200, so
+    // that nothing goes on forever if this fails.
+    let script = s.repo.with_file_name("chain.sh");
+    let beat = s.repo.with_file_name("beat");
+    let text = format!(
+        "[ $1 -gt 0 ] || exit 0\necho >> '{}'\nsleep 0.02\nsh \"$0\" $(($1 - 1)) &\nwait\n",
+        beat.display()
+    );
+    fs::write(&script, text).unwrap();
+    let command = format!("sh '{}' 200", script.display());
+    let args = [
+        "land",
+        "-m",
+        "n",
+        "--verify",
+        &command,
+        "--verify-timeout",
+        "1",
+    ];
+    // On a busy computer, the time can be up before the first line is written.
+    let beats = || fs::metadata(&beat).map_or(0, |m| m.len());
+    // Several times, as it depends on what was just starting at that moment.
+    for _ in 0..3 {
+        let _ = fs::remove_file(&beat);
+        let e = fit_err(&ws, &args, "verify_failed");
+        assert_eq!(e["error"]["details"]["timed_out"], true);
+        let before = beats();
+        assert!(before < 200, "it was still going");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(beats(), before, "something is still running");
+    }
+}
+
+#[test]
 fn land_verify_stops_commands_that_hang() {
     let s = Sandbox::new();
     let ws = s.spawn("one");

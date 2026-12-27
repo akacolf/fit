@@ -14,6 +14,7 @@
 //! processes are recognised and thrown away.
 
 use crate::commands::{check_warm, clone_path, conflict, short};
+use crate::crash::step;
 use crate::error::{Error, Result};
 use crate::git::{By, Git};
 use crate::repo::{Lock, Repo, Verify, Workspace};
@@ -132,6 +133,7 @@ impl Drop for Ticket {
 /// Queue a request and return once it has been decided.
 pub fn submit(repo: &Repo, request: &Request) -> Result<Answer> {
     let ticket = Ticket::file(repo, request)?;
+    step("filed");
     let _turn = repo.lock(&turn(&request.ws.target)?)?;
     loop {
         if let Some(answer) = ticket.answer()? {
@@ -341,6 +343,7 @@ impl Round<'_> {
         }
         let commit = self.repo.as_change(tree, tip)?;
         self.site.check_out(&commit, &self.request.ws.warm)?;
+        step("checked-out");
         let command = &self.request.command;
         let quiet = std::mem::replace(&mut self.site.quiet, false);
         let outcome = run_logged(
@@ -360,6 +363,7 @@ impl Round<'_> {
     fn advance(&self, tip: &str, chosen: &[Candidate]) -> Result<Advance> {
         let repo = self.repo;
         let target = &self.request.ws.target;
+        step("tested");
         let _lock = repo.lock_repo()?;
         if repo.branch_tip(target)? != tip {
             return Ok(Advance::Outdated);
@@ -379,11 +383,13 @@ impl Round<'_> {
             };
             repo.record_landing(&r.ws, &r.head, commit, &c.tree, &r.message, Some(verify))?;
         }
+        step("recorded");
         let last = commits.last().expect("a batch is never empty");
         if let Err(e) = repo.advance_branch(target, tip, last) {
             commits.iter().for_each(|c| repo.forget_landing(c));
             return Ok(Advance::Blocked(e));
         }
+        step("moved");
         Ok(Advance::Done(commits))
     }
 }

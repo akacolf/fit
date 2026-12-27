@@ -4,6 +4,7 @@
 //! ends in a line of JSON. The newest checkpoint is the single source of truth
 //! for a workspace's base commit; the state file only holds fixed facts.
 
+use crate::crash::step;
 use crate::error::{Error, Result};
 use crate::git::{By, CHECKPOINT_PREFIX, Expect, Git, Merge};
 use serde::{Deserialize, Serialize};
@@ -99,6 +100,16 @@ pub struct Checkpoint {
     pub tree: String,
     #[serde(flatten)]
     pub meta: Meta,
+}
+
+/// A workspace on its way to a newer base, written down before its files change.
+#[derive(Serialize, Deserialize)]
+struct Move {
+    /// The newest checkpoint before.
+    from: String,
+    /// The files and facts of the one that is to follow.
+    tree: String,
+    meta: Meta,
 }
 
 pub struct Repo {
@@ -202,6 +213,10 @@ impl Repo {
         self.state.join("workspaces").join(format!("{name}.json"))
     }
 
+    fn move_file(&self, name: &str) -> PathBuf {
+        self.state.join(format!("moving-{name}.json"))
+    }
+
     fn index_file(&self, name: &str) -> PathBuf {
         self.state.join("index").join(name)
     }
@@ -289,7 +304,11 @@ impl Repo {
     }
 
     pub fn forget(&self, name: &str) -> Result<()> {
-        for file in [self.state_file(name), self.index_file(name)] {
+        for file in [
+            self.state_file(name),
+            self.index_file(name),
+            self.move_file(name),
+        ] {
             match fs::remove_file(file) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
@@ -461,8 +480,64 @@ impl Repo {
         self.ws_git(ws)?.run(&["read-tree", base]).map(drop)
     }
 
+    /// The newest checkpoint. The caller holds the workspace's lock.
     pub fn head(&self, ws: &Workspace) -> Result<Checkpoint> {
+        self.finish_move(ws)?;
         self.checkpoint(&Self::ws_ref(&ws.name))
+    }
+
+    /// Give the workspace new files and the newer base they belong to.
+    ///
+    /// If we died after the files but before the base, work that others landed
+    /// would pass for this workspace's own, and conflict with or undo what
+    /// happens to it next. So the plan is written down, and `head` finishes it.
+    pub fn move_forward(
+        &self,
+        ws: &Workspace,
+        head: &Checkpoint,
+        tree: &str,
+        meta: Meta,
+    ) -> Result<Checkpoint> {
+        let file = self.move_file(&ws.name);
+        let plan = Move {
+            from: head.id.clone(),
+            tree: tree.to_string(),
+            meta: meta.clone(),
+        };
+        let tmp = file.with_extension("tmp");
+        fs::write(&tmp, serde_json::to_vec(&plan)?)?;
+        fs::rename(tmp, &file)?;
+        if let Err(e) = self.switch_files(ws, &head.tree, tree) {
+            fs::remove_file(file)?; // nothing was changed
+            return Err(e);
+        }
+        step("switched");
+        let new = self.append(ws, head, tree, meta)?;
+        step("followed");
+        self.set_base(ws, &new.meta.base)?;
+        fs::remove_file(file)?;
+        Ok(new)
+    }
+
+    /// Finish what `move_forward` was killed during, if anything.
+    fn finish_move(&self, ws: &Workspace) -> Result<()> {
+        let file = self.move_file(&ws.name);
+        let plan: Move = match fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut head = self.checkpoint(&Self::ws_ref(&ws.name))?;
+        // Git writes the index last, so this tells if all files were changed.
+        // Later edits are not in it yet: every snapshot comes after a `head`.
+        if head.id == plan.from && ws.path.exists() && self.ws_git(ws)?.write_tree()? == plan.tree {
+            head = self.append(ws, &head, &plan.tree, plan.meta.clone())?;
+        }
+        if head.tree == plan.tree && head.meta.base == plan.meta.base && ws.path.exists() {
+            self.set_base(ws, &head.meta.base)?;
+        }
+        fs::remove_file(file)?;
+        Ok(())
     }
 
     pub fn checkpoint(&self, rev: &str) -> Result<Checkpoint> {

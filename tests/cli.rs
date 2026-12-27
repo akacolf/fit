@@ -899,6 +899,96 @@ fn landings_on_other_branches_do_not_wait() {
     assert_eq!(left, 0, "no locks of checkouts that are gone");
 }
 
+/// Dies at every step of a landing in turn. Whatever was reached, no work is
+/// lost, nothing is stuck and trying again finishes the job.
+#[test]
+fn a_landing_can_be_killed_at_every_step() {
+    // Those from "moved" on die after the branch has the change.
+    let steps = [
+        ("filed", false),
+        ("checked-out", false),
+        ("tested", false),
+        ("recorded", false),
+        ("moved", true),
+        ("answered", true),
+        ("switched", true),
+        ("followed", true),
+    ];
+    let trials = steps.map(|(step, on_main)| {
+        std::thread::spawn(move || {
+            let s = Sandbox::new();
+            let (one, two) = (s.spawn("one"), s.spawn("two"));
+            // Landed work that `one` has not seen yet.
+            write(&two, "2.txt", "2");
+            fit(&two, &["land", "-m", "two"]);
+            write(&one, "1.txt", "1");
+            write(&one, "a.txt", "ONE\n2\n3\n4\n5\n6\n7\n8\n9\n");
+            let land = ["land", "-m", "one", "--verify", "test -e 1.txt"];
+            let out = fit_command(&one, &land)
+                .env("FIT_DIE_AT", step)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(137), "{step} was not reached");
+            assert!(out.stdout.is_empty());
+            let landed = git(&s.repo, &["log", "--format=%s", "main"]);
+            assert_eq!(landed.lines().any(|l| l == "one"), on_main, "{step}");
+            assert_eq!(read(&one, "1.txt"), "1", "{step}");
+
+            // Others can go on, also with files that `one` was just given.
+            write(&two, "2.txt", "2, again");
+            let other = ["land", "-m", "more", "--verify", "true"];
+            assert_eq!(fit(&two, &other)["landed"], true, "{step}");
+
+            let again = fit(&one, &land);
+            assert_eq!(again["landed"], !on_main, "{step}: {again}");
+            fit(&one, &["sync"]);
+            for dir in [&s.repo, &one] {
+                assert_eq!(read(dir, "1.txt"), "1", "{step}");
+                assert_eq!(read(dir, "2.txt"), "2, again", "{step}");
+                assert!(read(dir, "a.txt").starts_with("ONE"), "{step}");
+            }
+            let landed = git(&s.repo, &["log", "--format=%s", "main"]);
+            let count = landed.lines().filter(|l| *l == "one").count();
+            assert_eq!(count, 1, "{step}: landed exactly once");
+            assert_eq!(git(&s.repo, &["status", "--porcelain"]), "", "{step}");
+            assert_eq!(queued(&s), 0, "{step}");
+            assert_eq!(test_sites(&s).len(), 1, "{step}");
+            git(&s.repo, &["fsck", "--strict"]);
+        })
+    });
+    let failed = trials.map(|t| t.join().is_err());
+    let failed: Vec<_> = steps.iter().zip(failed).filter(|(_, f)| *f).collect();
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn a_killed_sync_never_brings_back_what_others_deleted() {
+    for step in ["switched", "followed"] {
+        let s = Sandbox::new();
+        let (one, two) = (s.spawn("one"), s.spawn("two"));
+        write(&two, "old.txt", "old");
+        fit(&two, &["land", "-m", "add"]);
+        write(&one, "1.txt", "1");
+        let out = fit_command(&one, &["sync"])
+            .env("FIT_DIE_AT", step)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(137));
+        // Edits made after the crash are the agent's own.
+        write(&one, "b.txt", "mine\n");
+        fs::remove_file(two.join("old.txt")).unwrap();
+        fit(&two, &["land", "-m", "delete"]);
+
+        let list = fit(&s.repo, &["list"]);
+        let changed = &list["workspaces"][0]["changed_files"];
+        assert_eq!(*changed, serde_json::json!(["1.txt", "b.txt"]), "{step}");
+        assert_eq!(fit(&one, &["land", "-m", "one"])["landed"], true);
+        assert!(!s.repo.join("old.txt").exists(), "{step}");
+        assert_eq!(read(&s.repo, "b.txt"), "mine\n");
+        assert_eq!(git(&one, &["status", "--porcelain"]), "", "{step}");
+    }
+}
+
 #[test]
 fn land_verify_keeps_each_authors_name() {
     let s = Sandbox::new();

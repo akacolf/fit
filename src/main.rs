@@ -1,5 +1,6 @@
 mod commands;
 mod conflicts;
+mod crash;
 mod error;
 mod git;
 mod known;

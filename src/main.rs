@@ -19,6 +19,7 @@ mod known;
 mod limit;
 mod merge;
 mod net;
+mod objects;
 mod queue;
 mod remote;
 mod repo;

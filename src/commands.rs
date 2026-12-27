@@ -1,3 +1,4 @@
+use crate::crash::step;
 use crate::error::{Error, Result};
 use crate::git::{By, Expect};
 use crate::queue::{self, Answer, Request};
@@ -656,11 +657,7 @@ pub fn move_to(
     tree: &str,
     base: &str,
 ) -> Result<Checkpoint> {
-    // Files before base, for the reason given in `undo`.
-    repo.switch_files(ws, &head.tree, tree)?;
-    let new = repo.append(ws, head, tree, Meta::new(ws, Kind::Sync, base))?;
-    repo.set_base(ws, base)?;
-    Ok(new)
+    repo.move_forward(ws, head, tree, Meta::new(ws, Kind::Sync, base))
 }
 
 pub struct Land {
@@ -717,6 +714,7 @@ fn land_tested(
             committer: repo.git.identity("COMMITTER")?,
         },
     )?;
+    step("answered");
     let (commit, tree, batch) = match answer {
         Answer::Landed {
             commit,
@@ -777,9 +775,8 @@ fn follow(
         }
         goal = merge.tree;
     }
-    repo.switch_files(ws, &now.tree, &goal)?;
-    repo.append(ws, now, &goal, Meta::new(ws, Kind::Land, commit))?;
-    repo.set_base(ws, commit)
+    repo.move_forward(ws, now, &goal, Meta::new(ws, Kind::Land, commit))
+        .map(drop)
 }
 
 /// The work has landed. Trouble after that is a warning, not a failure.

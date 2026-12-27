@@ -1788,7 +1788,7 @@ fn changes_in_absent_directories_are_never_hidden() {
     let both = serde_json::json!(["x/out/f", "y/f"]);
     let same = |ws: &Path| {
         assert_eq!(read(ws, "x/out/f"), "changed\n");
-        assert_eq!(git(ws, &["status", "--porcelain"]), "M x/out/f\n D y/f");
+        assert_eq!(git(ws, &["status", "--porcelain"]), " M x/out/f\n D y/f");
         assert_eq!(fit(ws, &["diff"])["files"], both);
     };
     same(&two);

@@ -407,6 +407,7 @@ pub fn instead_of_git(args: &[String]) -> Error {
         "init" => "fit init",
         "log" | "rev-list" | "shortlog" => "fit history",
         "ls-files" | "ls-tree" => "fit files",
+        "merge-base" => "fit base <commit> <commit>",
         "merge" => "fit merge, or fit abort to give one up",
         "pull" => "fit pull",
         "push" => "fit push, with --replacing <commit> instead of --force-with-lease",

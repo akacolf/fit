@@ -234,6 +234,43 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
     report(json!({ "range": range, "commits": commits }), text)
 }
 
+/// Where two lines of history parted. Prints nothing but the id, to use in other commands.
+pub fn base(
+    repo: &Repo,
+    cwd: &Path,
+    one: &str,
+    other: Option<String>,
+    all: bool,
+) -> Result<Report> {
+    let here = Git::at(&repo.cwd_top);
+    not_an_option(one)?;
+    let other = branch_or_default(repo, cwd, other)?;
+    not_an_option(&other)?;
+    let ids = [here.commit_id(one)?, here.commit_id(&other)?];
+    let bases = here.merge_bases(&ids[0], &ids[1])?;
+    let Some(newest) = bases.first() else {
+        let hint = if here.is_shallow()? {
+            " in this shallow clone; to get the rest of the history: fit fetch --unshallow"
+        } else {
+            ""
+        };
+        return Err(Error::new(
+            "unrelated_histories",
+            format!("{one} and {other} have no commit in common{hint}"),
+        )
+        .with(json!({ "commits": ids })));
+    };
+    let text = if all {
+        bases.join("\n")
+    } else {
+        newest.clone()
+    };
+    report(
+        json!({ "commit": newest, "all": bases, "commits": ids }),
+        text,
+    )
+}
+
 /// A patch between two trees or commits, and the part of it to show: without files that
 /// would make it too long, unless `all` of it was asked for. Also says what was left out.
 fn patches(

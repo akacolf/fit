@@ -264,6 +264,85 @@ fn any_two_states_can_be_compared() {
 }
 
 #[test]
+fn the_commit_that_two_branches_have_in_common_is_found() {
+    let s = Sandbox::new();
+    let shared = commit(&s.repo, "b.txt", "B\n");
+    git(&s.repo, &["branch", "other"]);
+    let one = commit(&s.repo, "c.txt", "c\n");
+    git(&s.repo, &["switch", "-q", "other"]);
+    let two = commit(&s.repo, "d.txt", "d\n");
+    let out = fit(&s.repo, &["base", "main", "other"]);
+    assert_eq!(out["commit"], shared);
+    assert_eq!(out["all"], json!([shared]));
+    assert_eq!(out["commits"], json!([one, two]));
+    // Nothing but the id, and git's name for it does the same.
+    for args in [
+        &["base", "main", "other"][..],
+        &["base", "main"],
+        &["merge-base", "main", "HEAD", "--all"],
+    ] {
+        let out = command(&s.repo, args).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{shared}\n"));
+    }
+    // In a workspace, the other one is the branch that it lands on.
+    let out = fit(&s.repo, &["spawn", "one", "--onto", "main"]);
+    let ws = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    assert_eq!(fit(&ws, &["base", "other"])["commits"], json!([two, one]));
+    // One that the other has already is the answer itself.
+    assert_eq!(fit(&s.repo, &["base", &shared, "main"])["commit"], shared);
+
+    // Each merged the other, so both `one` and `two` are shared.
+    git(&s.repo, &["merge", "-q", "--no-edit", &one]);
+    git(&s.repo, &["switch", "-q", "main"]);
+    git(&s.repo, &["merge", "-q", "--no-edit", &two]);
+    let out = fit(&s.repo, &["base", "main", "other"]);
+    let mut all: Vec<&str> = out["all"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    assert_eq!(out["commit"], all[0]);
+    let mut both = [&*one, &*two];
+    all.sort_unstable();
+    both.sort_unstable();
+    assert_eq!(all, both);
+    let args = ["base", "main", "other", "--all"];
+    let shown = command(&s.repo, &args).output().unwrap().stdout;
+    assert_eq!(String::from_utf8(shown).unwrap().lines().count(), 2);
+
+    fit_err(&s.repo, &["base", "main", "nothing"], "unknown_revision");
+    git(&s.repo, &["switch", "-q", "--orphan", "alone"]);
+    commit(&s.repo, "z.txt", "z\n");
+    let out = fit_err(&s.repo, &["base", "main"], "unrelated_histories");
+    let said = out["error"]["message"].as_str().unwrap();
+    assert_eq!(said, "main and alone have no commit in common");
+}
+
+#[test]
+fn a_shallow_clone_may_lack_the_common_commit() {
+    let s = Sandbox::new();
+    git(&s.repo, &["branch", "other"]);
+    commit(&s.repo, "b.txt", "B\n");
+    git(&s.repo, &["switch", "-q", "other"]);
+    commit(&s.repo, "c.txt", "c\n");
+    let from = format!("file://{}", s.repo.display());
+    let to = s.repo.with_file_name("shallow");
+    let to = to.to_str().unwrap();
+    git(
+        &s.repo,
+        &["clone", "-q", "--depth=1", "--no-single-branch", &from, to],
+    );
+    let args = ["base", "origin/main", "origin/other"];
+    let out = fit_err(Path::new(to), &args, "unrelated_histories");
+    let said = out["error"]["message"].as_str().unwrap();
+    assert!(said.ends_with("fit fetch --unshallow"), "{said}");
+    fit(Path::new(to), &["fetch", "--unshallow"]);
+    let shared = git(&s.repo, &["merge-base", "main", "other"]);
+    assert_eq!(fit(Path::new(to), &args)["commit"], shared);
+}
+
+#[test]
 fn commits_can_be_picked_and_reverted() {
     let s = Sandbox::new();
     git(&s.repo, &["checkout", "-q", "-b", "side"]);

@@ -107,6 +107,9 @@ When several agents land at once, fit tests their changes together in one run. I
 that fails, it splits the group to find the change to blame, refuses that one and
 lands the rest. There is no server to run: the waiting commands do the work.
 
+Landings on different branches do not wait for each other. Their tests can run at
+the same time, so they should not need the same port or database.
+
 - The checkout has only committed files and copies of the paths given to
   `spawn --warm`, taken from the main working tree. If a change adds a dependency,
   let the command install it: `--verify "npm ci && npm test"`.

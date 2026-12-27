@@ -112,11 +112,13 @@ fn lines_with_places(text: &str) -> Vec<(usize, &str)> {
         .collect()
 }
 
-/// Whether a line looks like `Reviewed-by: someone`.
+/// Whether a line looks like `Reviewed-by: someone`. An address of a page does not.
 fn is_trailer(line: &str) -> bool {
-    line.split_once(':').is_some_and(|(name, _)| {
+    line.split_once(':').is_some_and(|(name, rest)| {
         let name = name.trim_end_matches([' ', '\t']);
-        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        !rest.starts_with("//")
+            && !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     })
 }
 
@@ -140,7 +142,6 @@ mod tests {
             ("Fix it\n\nRefs: #7\nand more text", true),
             ("Fix it\n\n  indented: x", true),
             ("Fix it\n\nNote that: this is text", true),
-            ("Fix it\n\nhttps://example.com/x", false),
             (
                 "Fix it\n\nText.\nSigned-off-by: You <you@example.com>",
                 false,
@@ -160,6 +161,13 @@ mod tests {
             // And only once.
             assert_eq!(add(&expected, MINE), expected);
         }
+    }
+
+    #[test]
+    fn an_address_of_a_page_is_no_trailer() {
+        // Older versions of git took it for one, so there is no comparing with git here.
+        let message = "Fix it\n\nhttps://example.com/x";
+        assert_eq!(add(message, MINE), format!("{message}\n\n{MINE}\n"));
     }
 
     #[test]

@@ -1,7 +1,14 @@
 # Working on fit
 
 Use fit for version control in this repository, with the released version from
-`install.sh`, not a development build.
+`install.sh`, not a development build. Do not run git here. A hook in `.claude/hooks`
+stops git commands that the installed fit can replace, and names the fit command.
+Use git only for:
+
+- what the installed fit cannot do yet, which the hook lets through
+- trying things out in throwaway repositories in a temporary directory
+
+The steps:
 
 - Start: `fit branch <name> --from main && fit spawn <name> --onto <name> --warm target`,
   then work in `../fit.fit/<name>`. Do not edit the main working tree.
@@ -19,6 +26,7 @@ Use fit for version control in this repository, with the released version from
 - On exit code 3: run `fit --json conflicts`, write the merged version of each file
   into the workspace, then `fit --json resolve --at <target_commit> <files>`.
 - To learn why a line is there: `fit --json why <file>:<line>`
+- After changing the hook: `python3 .claude/hooks/test_no_git.py`
 - When done: `fit drop`. It deletes git-ignored files in the workspace.
 
 Landing only moves your local branch. GitHub's `main` takes pull requests whose tests

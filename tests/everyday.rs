@@ -886,6 +886,7 @@ fn outside_a_workspace_errors_name_what_works() {
     for (args, way) in [
         (&["diff"][..], "add --main"),
         (&["log"], "add --main"),
+        (&["log"], "for commits: fit history"),
         (&["undo"], "add --main"),
         (&["checkpoint"], "fit save"),
         (&["land", "-m", "x"], "fit commit -m <message>"),
@@ -907,7 +908,8 @@ fn outside_a_workspace_errors_name_what_works() {
         // There is none that could be named.
         assert!(!said.contains("--workspace"), "{args:?}: {said}");
         let main = said.contains("--main");
-        assert_eq!(main, way == "add --main", "{args:?}: {said}");
+        let has_main = ["diff", "log", "undo"].contains(&args[0]);
+        assert_eq!(main, has_main, "{args:?}: {said}");
     }
     // What it says is true.
     for args in [

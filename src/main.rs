@@ -690,11 +690,11 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
     let repo = Repo::discover(&cwd)?;
     let select = |t: Target, outside| repo.select(t.workspace.as_deref(), outside);
     let pick = |t: Target| select(t, Outside::Workspaces);
-    let find = |p: Place| -> Result<Workspace> {
+    let find = |p: Place, outside| -> Result<Workspace> {
         if p.main {
             repo.need_main_tree()
         } else {
-            select(p.target, Outside::Main)
+            select(p.target, outside)
         }
     };
     match command {
@@ -760,8 +760,12 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 as_json,
             },
         ),
-        Cmd::Log { place, limit, all } => commands::log(&repo, &find(place)?, limit, all),
-        Cmd::Undo { place, steps, to } => commands::undo(&repo, &find(place)?, steps.into(), to),
+        Cmd::Log { place, limit, all } => {
+            commands::log(&repo, &find(place, Outside::Log)?, limit, all)
+        }
+        Cmd::Undo { place, steps, to } => {
+            commands::undo(&repo, &find(place, Outside::Main)?, steps.into(), to)
+        }
         Cmd::Save => watch::save(&repo, &repo.here()?),
         Cmd::Watch { interval } => watch::watch(&repo, Duration::from_secs(interval), as_json),
         Cmd::Conflicts {
@@ -784,7 +788,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             all,
         } => inspect::diff(
             &repo,
-            || find(place),
+            || find(place, Outside::Main),
             inspect::Diff {
                 from,
                 to,

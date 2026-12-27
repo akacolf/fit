@@ -7,6 +7,7 @@ use crate::git::{By, Expect, Git, text};
 use crate::remote::branch_or_default;
 use crate::repo::{Repo, SharedIndex, Workspace};
 use crate::setup::{looks_secret, save_first};
+use crate::signoff::SignOff;
 use crate::store;
 use crate::{files, hooks, inspect, sparse};
 use serde_json::{Value, json};
@@ -14,7 +15,10 @@ use std::fs;
 use std::path::Path;
 
 /// Commit everything that changed in the main working tree.
-pub fn commit(repo: &Repo, message: &str, allow_secrets: bool) -> Result<Report> {
+pub fn commit(repo: &Repo, message: &str, signoff: SignOff, allow_secrets: bool) -> Result<Report> {
+    if message.trim().is_empty() {
+        return Err(Error::new("empty_message", "the commit message is empty"));
+    }
     if let Some(ws) = repo.current()? {
         return Err(Error::new(
             "in_workspace",
@@ -39,6 +43,7 @@ pub fn commit(repo: &Repo, message: &str, allow_secrets: bool) -> Result<Report>
         )
     })?;
     let tip = repo.branch_tip(&branch)?;
+    let message = signoff.apply(&here, message)?;
     let _lock = repo.lock_repo()?;
 
     let shared = SharedIndex::take(dir)?;
@@ -81,7 +86,10 @@ pub fn commit(repo: &Repo, message: &str, allow_secrets: bool) -> Result<Report>
         index: None,
         main: dir,
     };
-    let message = proposal.check(&r, message)?;
+    let message = proposal.check(&r, &message)?;
+    if message.trim().is_empty() {
+        return Err(Error::new("empty_message", "a hook emptied the message"));
+    }
     let mut index = r.index()?;
     index.read(true)?;
     let tree = index.write_tree_to(&r)?.to_string();

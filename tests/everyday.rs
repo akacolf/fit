@@ -983,6 +983,114 @@ fn hooks_have_a_say_in_landings() {
 }
 
 #[test]
+fn commits_can_be_signed_off() {
+    let line = "Signed-off-by: Tester <tester@example.com>";
+    for verify in [&["--no-verify"][..], &["--verify", "true"]] {
+        let s = Sandbox::new();
+        let ws = s.spawn("one");
+        let message = |rev: &str| git(&s.repo, &["log", "-1", "--format=%B", rev]);
+        let land = |message: &'static str, more: &[&'static str]| {
+            write(&ws, "a.txt", &format!("{message} {more:?}\n"));
+            fit(&ws, &[&["land", "-m", message], verify, more].concat())
+        };
+        land("x", &[]);
+        assert_eq!(message("main"), "x");
+        land("x", &["-s"]);
+        assert_eq!(message("main"), format!("x\n\n{line}"));
+        land("x\n\nRefs: #7", &["--signoff"]);
+        assert_eq!(message("main"), format!("x\n\nRefs: #7\n{line}"));
+
+        // For every commit, but for those where it is not wanted.
+        fit(&s.repo, &["config", "fit.signoff", "true"]);
+        land("y", &[]);
+        assert_eq!(message("main"), format!("y\n\n{line}"));
+        land("y", &["--no-signoff"]);
+        assert_eq!(message("main"), "y");
+        land(
+            "z\n\nSigned-off-by: Tester <tester@example.com>",
+            &["--signoff"],
+        );
+        assert_eq!(message("main"), format!("z\n\n{line}"));
+
+        fit(&s.repo, &["config", "fit.signoff", "maybe"]);
+        write(&ws, "a.txt", "new\n");
+        fit_err(&ws, &["land", "-m", "x"], "bad_setting");
+    }
+
+    let s = Sandbox::new();
+    let message = |rev: &str| git(&s.repo, &["log", "-1", "--format=%B", rev]);
+    write(&s.repo, "a.txt", "new\n");
+    fit(&s.repo, &["commit", "-s", "-m", "x"]);
+    assert_eq!(message("main"), format!("x\n\n{line}"));
+    fit(&s.repo, &["branch", "other", "--from", "main~1"]);
+    git(&s.repo, &["switch", "-q", "other"]);
+    commit(&s.repo, "b.txt", "new\n");
+    fit(&s.repo, &["merge", "main", "--signoff"]);
+    assert_eq!(
+        message("other"),
+        format!("Merge branch 'main' into other\n\n{line}")
+    );
+    let new = s.repo.with_file_name("new");
+    fit(&s.repo, &["init", new.to_str().unwrap(), "-s"]);
+    assert_eq!(
+        git(&new, &["log", "-1", "--format=%B"]),
+        format!("Initial commit\n\n{line}")
+    );
+}
+
+#[test]
+fn hooks_see_the_line_that_signs_off() {
+    for verify in ["--no-verify", "--verify=true"] {
+        let s = Sandbox::new();
+        let ws = s.spawn("one");
+        hook(
+            &s.repo,
+            "commit-msg",
+            "grep -q '^Signed-off-by: ' \"$1\" || { echo sign it off >&2; exit 1; }",
+        );
+        write(&ws, "a.txt", "new\n");
+        write(&s.repo, "b.txt", "new\n");
+        let land = ["land", verify, "-m", "x"];
+        let commit = ["commit", "-m", "x"];
+        for (dir, args) in [(&ws, &land[..]), (&s.repo, &commit)] {
+            let out = fit_err(dir, args, "hook_failed");
+            let said = out["error"]["message"].as_str().unwrap();
+            assert!(said.contains("sign it off"), "{said}");
+            fit(dir, &[args, &["-s"]].concat());
+        }
+        // They have the last word on the message, as with git.
+        hook(
+            &s.repo,
+            "prepare-commit-msg",
+            "echo \"$2\" > told; echo 'Ticket: 7' >> \"$1\"",
+        );
+        write(&s.repo, ".gitignore", "cache/\ntold\n");
+        fit(&s.repo, &["commit", "-s", "-m", "y"]);
+        fit(&ws, &["sync"]);
+        write(&ws, "a.txt", "newer\n");
+        fit(&ws, &[&land[..], &["-s"]].concat());
+        assert_eq!(
+            git(&s.repo, &["log", "-1", "--format=%B"]),
+            "x\n\nSigned-off-by: Tester <tester@example.com>\nTicket: 7"
+        );
+        assert_eq!(read(&ws, "told"), "message\n");
+    }
+}
+
+#[test]
+fn a_commit_needs_a_message() {
+    let s = Sandbox::new();
+    let before = git(&s.repo, &["rev-parse", "main"]);
+    write(&s.repo, "a.txt", "new\n");
+    for args in [&["commit", "-m", " "][..], &["commit", "-s", "-m", ""]] {
+        fit_err(&s.repo, args, "empty_message");
+    }
+    hook(&s.repo, "commit-msg", ": > \"$1\"");
+    fit_err(&s.repo, &["commit", "-m", "x"], "empty_message");
+    assert_eq!(git(&s.repo, &["rev-parse", "main"]), before);
+}
+
+#[test]
 fn landing_finds_hooks_that_only_the_main_working_tree_has() {
     let s = Sandbox::new();
     git(&s.repo, &["config", "core.hooksPath", "cache/hooks"]);

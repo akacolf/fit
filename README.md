@@ -126,6 +126,7 @@ Say once what is the same every time:
 ```sh
 fit config fit.verify "npm test"          # what `land` and `check` run
 fit config fit.warm node_modules          # what to copy to new workspaces
+fit config fit.signoff true               # sign off your commits
 fit config fit.authorEmail me@example.com # for the commits of `pr merge`
 fit config fit.deleteBranch true          # `pr merge` deletes the branch on GitHub
 ```
@@ -141,7 +142,10 @@ fit pr merge login
 ```
 
 - Options win over settings: `--verify`, `--warm` and `--author-email` replace them, and
-  `--no-verify`, `--no-warm` and `--keep-branch` turn them off for once.
+  `--no-verify`, `--no-warm`, `--no-signoff` and `--keep-branch` turn them off for once.
+- `fit.signoff`, or `--signoff` (`-s`) for once, adds `Signed-off-by: <name> <address>` to the
+  message, if it is not there yet. It counts for `land`, `commit`, `merge` and `init`. Hooks see
+  the line. `pull` and `pr merge` do not add it.
 - `fit.warm` can have several paths, separated by commas. It also counts for the checkouts of
   `check` and `bisect`. One that does not exist yet is left out, with a warning.
 - `fit.deleteBranch` does not count with `--auto` or `--repo`.

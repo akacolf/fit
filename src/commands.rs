@@ -6,6 +6,7 @@ use crate::known::Known;
 use crate::queue::{self, Answer, Request};
 use crate::remote;
 use crate::repo::{Checkpoint, Kind, Meta, Repo, Verify, Workspace, validate_name};
+use crate::signoff::SignOff;
 use crate::verify::{run_logged, run_shown};
 use crate::worktree;
 use serde_json::{Value, json};
@@ -748,6 +749,7 @@ pub fn move_to(
 
 pub struct Land {
     pub message: String,
+    pub signoff: SignOff,
     /// Run the hooks that git runs before a commit.
     pub hooks: bool,
     pub verified: bool,
@@ -767,7 +769,9 @@ pub fn land(repo: &Repo, ws: &Workspace, args: Land) -> Result<Report> {
     if args.message.trim().is_empty() {
         return Err(Error::new("empty_message", "the commit message is empty"));
     }
-    let mut message = format!("{}\n", args.message.trim_end());
+    // Before the hooks, as one of them may check for it.
+    let message = args.signoff.apply(&repo.git, &args.message)?;
+    let mut message = format!("{}\n", message.trim_end());
     let mut checked = None;
     if args.hooks
         && let Some((said, tree)) = ask_hooks(repo, ws, &message)?

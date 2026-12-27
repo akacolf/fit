@@ -1,5 +1,6 @@
 use crate::error::{Error, Result};
 use crate::git::{By, Expect};
+use crate::known::Known;
 use crate::queue::{self, Answer, Request};
 use crate::repo::{Checkpoint, Kind, Meta, Repo, Verify, Workspace, validate_name};
 use crate::verify::run_shown;
@@ -521,6 +522,7 @@ pub fn overlaps(repo: &Repo) -> Result<Report> {
         files: Vec<String>,
         change: String,
         base: String,
+        tree: String,
     }
     let mut skipped = Vec::new();
     let mut live = Vec::new();
@@ -538,6 +540,7 @@ pub fn overlaps(repo: &Repo) -> Result<Report> {
             files: repo.git.changed_files(&base, &tree)?,
             change: repo.as_change(&tree, &base)?,
             base,
+            tree,
             ws: ws.clone(),
         })))
     })?;
@@ -551,6 +554,16 @@ pub fn overlaps(repo: &Repo) -> Result<Report> {
     let mut text = String::new();
     let mut with_target = Vec::new();
     let changed: Vec<&Live> = live.iter().filter(|l| !l.files.is_empty()).collect();
+    let mut sharing = Vec::new();
+    for (i, a) in live.iter().enumerate() {
+        for b in &live[i + 1..] {
+            let shared: Vec<_> = a.files.iter().filter(|f| b.files.contains(f)).collect();
+            if !shared.is_empty() {
+                sharing.push((a, b, shared));
+            }
+        }
+    }
+    let known = Known::new(repo, live.iter().flat_map(|l| &l.files));
     let landed = in_parallel(&changed, |l| {
         let Ok(tip) = repo.branch_tip(&l.ws.target) else {
             return Ok(None);
@@ -558,7 +571,8 @@ pub fn overlaps(repo: &Repo) -> Result<Report> {
         if tip == l.base {
             return Ok(Some(Vec::new()));
         }
-        Ok(Some(repo.git.merge(&tip, &l.change)?.conflicts))
+        let merge = || Ok(repo.git.merge(&tip, &l.change)?.conflicts);
+        known.conflicts(&[&tip, &l.base, &l.tree], merge).map(Some)
     })?;
     for (l, files) in changed.iter().zip(landed) {
         let Some(files) = files else {
@@ -578,20 +592,13 @@ pub fn overlaps(repo: &Repo) -> Result<Report> {
         }
     }
 
-    let mut sharing = Vec::new();
-    for (i, a) in live.iter().enumerate() {
-        for b in &live[i + 1..] {
-            let shared: Vec<_> = a.files.iter().filter(|f| b.files.contains(f)).collect();
-            if !shared.is_empty() {
-                sharing.push((a, b, shared));
-            }
-        }
-    }
     let merged = in_parallel(&sharing, |(a, b, shared)| {
-        let mut conflicts = repo.git.merge(&a.change, &b.change)?.conflicts;
+        let merge = || Ok(repo.git.merge(&a.change, &b.change)?.conflicts);
+        let mut conflicts = known.conflicts(&[&a.base, &a.tree, &b.base, &b.tree], merge)?;
         conflicts.retain(|f| shared.contains(&f));
         Ok(conflicts)
     })?;
+    known.save();
     let mut pairs = Vec::new();
     for ((a, b, shared), conflicts) in sharing.iter().zip(merged) {
         let (label, files) = if conflicts.is_empty() {

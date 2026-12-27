@@ -2,6 +2,7 @@ mod commands;
 mod conflicts;
 mod error;
 mod git;
+mod known;
 mod queue;
 mod remote;
 mod repo;

@@ -220,6 +220,71 @@ fn conflicts_are_predicted_and_change_nothing() {
 }
 
 #[test]
+fn overlaps_merges_only_what_changed() {
+    let s = Sandbox::new();
+    let spaces: Vec<PathBuf> = (0..4).map(|i| s.spawn(&format!("w{i}"))).collect();
+    for (i, ws) in spaces.iter().enumerate() {
+        write(ws, "b.txt", &format!("from {i}\n"));
+    }
+    let merges = || {
+        let trace = s.repo.with_file_name("merges");
+        let _ = fs::remove_file(&trace);
+        let out = fit_command(&s.repo, &["overlaps"])
+            .env("GIT_TRACE2_EVENT", &trace)
+            .output()
+            .unwrap();
+        let count = fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("\"event\":\"start\"") && l.contains("merge-tree"))
+            .count();
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["ok"], true, "{json}");
+        (count, json)
+    };
+    let conflicting = |json: &Value| {
+        let pairs = json["overlaps"].as_array().unwrap();
+        assert_eq!(pairs.len(), 6);
+        pairs
+            .iter()
+            .filter(|p| p["conflicts"] == serde_json::json!(["b.txt"]))
+            .count()
+    };
+    let (count, first) = merges();
+    assert_eq!((count, conflicting(&first)), (6, 6));
+    let (count, again) = merges();
+    assert_eq!((count, &again), (0, &first), "all remembered");
+
+    // Only the pairs of the workspace that changed are merged.
+    write(&spaces[0], "b.txt", "something new\n");
+    let (count, json) = merges();
+    assert_eq!((count, conflicting(&json)), (3, 6));
+
+    // The same files as in w1: those merges are known, except with w1 itself.
+    write(&spaces[0], "b.txt", "from 1\n");
+    let (count, json) = merges();
+    assert_eq!((count, conflicting(&json)), (1, 5));
+
+    // Landed work is merged with too: one target merge for each that is left.
+    fit(&spaces[3], &["land", "-m", "x"]);
+    let (_, json) = merges();
+    assert_eq!(json["target_conflicts"].as_array().unwrap().len(), 3);
+    let (count, _) = merges();
+    assert_eq!(count, 0);
+
+    // How git merges can change without any file in a workspace changing.
+    write(&s.repo, ".gitattributes", "b.txt merge=union\n");
+    let (count, json) = merges();
+    assert!(count > 0);
+    assert_eq!(json["target_conflicts"], serde_json::json!([]));
+    git(&s.repo, &["config", "merge.renames", "false"]);
+    assert!(merges().0 > 0);
+
+    write(&s.repo, ".git/fit/merges.json", "broken");
+    assert_eq!(merges().1, json);
+}
+
+#[test]
 fn land_refuses_to_overwrite_local_edits() {
     let s = Sandbox::new();
     let ws = s.spawn("one");

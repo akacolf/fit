@@ -1,7 +1,7 @@
 //! Pull requests.
 
 use super::issue::{Changes, change_comment, comment_text, conversation, number_in, post_comment};
-use super::{Body, Hub, Which, done, encoded, indented, names, remote_for, site_of, str_of};
+use super::{Body, Hub, Which, done, encoded, indented, names, pause, remote_for, site_of, str_of};
 use crate::commands::{Report, short};
 use crate::error::{Error, Result};
 use crate::git::Git;
@@ -892,14 +892,6 @@ fn check_lines(checks: &[Value]) -> String {
 /// How often to look again if there are no checks yet, which GitHub may take a
 /// while to start. Not a time, which slow answers alone could use up.
 const PATIENCE: u32 = 6;
-
-/// How long to wait before looking again. Tests are less patient.
-fn pause() -> Duration {
-    let chosen = std::env::var("FIT_CHECKS_PAUSE_MS").ok();
-    let chosen = chosen.filter(|_| cfg!(debug_assertions));
-    let ms = chosen.and_then(|ms| ms.parse().ok());
-    ms.map_or(Duration::from_secs(10), Duration::from_millis)
-}
 
 fn wait_for_checks(hub: &Hub, pull: &Value, limit: Option<Duration>) -> Result<Report> {
     let commit = str_of(&pull["head"]["sha"]);

@@ -29,7 +29,7 @@ impl Error {
         match self.code {
             "conflict" | "pull_conflict" | "merge_conflict" | "pick_conflict"
             | "revert_conflict" => 3,
-            "verify_failed" | "changed_during_verify" | "checks_failed" => 4,
+            "verify_failed" | "changed_during_verify" | "checks_failed" | "run_failed" => 4,
             "unknown_command" | "unknown_option" | "bad_usage" => 2,
             _ => 1,
         }

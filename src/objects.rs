@@ -5,6 +5,7 @@
 use crate::store::{ObjectFormat, ObjectType, Oid};
 use std::collections::HashMap;
 use std::fs::{self, File};
+use std::hash::Hash;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -30,13 +31,18 @@ const MOST_ALTERNATES: usize = 5;
 const LONGEST_CHAIN: usize = 10_000;
 /// How much to keep of what other objects are made from.
 const CACHE_SIZE: usize = 32 << 20;
+/// Up to this size, commits, directories and tags are remembered, as libgit2 does.
+const SMALL: usize = 4096;
 
 pub struct Objects {
     dirs: Vec<PathBuf>,
     format: ObjectFormat,
     /// The one used last comes first, as the next object is often there too.
     packs: Mutex<Vec<Listed>>,
-    bases: Mutex<Bases>,
+    /// By the address of the pack, none of which is ever let go, and the place in it.
+    bases: Mutex<Kept<(usize, usize)>>,
+    /// What was read and checked before. An id never gets another content.
+    small: Mutex<Kept<Oid>>,
 }
 
 /// A pack that is there. Most are never needed, so they are opened late.
@@ -52,11 +58,31 @@ enum State {
     Unusable,
 }
 
-#[derive(Default)]
-struct Bases {
-    /// By the address of the pack, none of which is ever let go, and the place in it.
-    known: HashMap<(usize, usize), Object>,
+/// Objects to use again, up to a size at which it forgets them all.
+struct Kept<K> {
+    known: HashMap<K, Object>,
     size: usize,
+}
+
+impl<K> Default for Kept<K> {
+    fn default() -> Self {
+        Self {
+            known: HashMap::new(),
+            size: 0,
+        }
+    }
+}
+
+impl<K: Eq + Hash> Kept<K> {
+    fn add(&mut self, key: K, object: Object) {
+        let size = object.1.len();
+        if self.size + size > CACHE_SIZE {
+            *self = Self::default();
+        }
+        if self.known.insert(key, object).is_none() {
+            self.size += size;
+        }
+    }
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -73,19 +99,28 @@ impl Objects {
             format,
             packs: Mutex::default(),
             bases: Mutex::default(),
+            small: Mutex::default(),
         };
         new.find_packs();
         new
     }
 
     pub fn read(&self, id: Oid) -> Read<Object> {
+        if let Some((kind, content)) = lock(&self.small).known.get(&id) {
+            return Ok((*kind, content.clone()));
+        }
         let found = match self.look(id) {
             // Someone may have packed the objects since we looked.
             Err(Missing) if self.find_packs() => self.look(id)?,
             other => other?,
         };
         match Oid::hash_object_ext(found.0, &found.1, self.format) {
-            Ok(real) if real == id => Ok(found),
+            Ok(real) if real == id => {
+                if found.0 != ObjectType::Blob && found.1.len() <= SMALL {
+                    lock(&self.small).add(id, found.clone());
+                }
+                Ok(found)
+            }
             _ => Err(Damaged("the content does not match the id")),
         }
     }
@@ -199,16 +234,8 @@ impl Objects {
 
     /// Remember an object that others are made from.
     fn keep(&self, key: (usize, usize), object: Object) {
-        let size = object.1.len();
-        if size > CACHE_SIZE / 8 {
-            return;
-        }
-        let mut bases = lock(&self.bases);
-        if bases.size + size > CACHE_SIZE {
-            *bases = Bases::default();
-        }
-        if bases.known.insert(key, object).is_none() {
-            bases.size += size;
+        if object.1.len() <= CACHE_SIZE / 8 {
+            lock(&self.bases).add(key, object);
         }
     }
 }
@@ -237,7 +264,7 @@ fn add_dirs(dir: &Path, depth: usize, all: &mut Vec<PathBuf>) {
 }
 
 /// A file in memory, read as needed.
-struct Mapped {
+pub struct Mapped {
     start: *mut libc::c_void,
     len: usize,
 }
@@ -247,7 +274,7 @@ unsafe impl Send for Mapped {}
 unsafe impl Sync for Mapped {}
 
 impl Mapped {
-    fn open(path: &Path) -> Option<Self> {
+    pub fn open(path: &Path) -> Option<Self> {
         let file = File::open(path).ok()?;
         let meta = file.metadata().ok()?;
         let len = usize::try_from(meta.len()).ok()?;
@@ -739,7 +766,16 @@ fn item(tree: &[u8], width: usize) -> Option<(Item<'_>, &[u8])> {
 
 /// The id that a commit or tag names in its first line, such as after `tree`.
 pub fn first_id(content: &[u8], name: &str) -> Option<Oid> {
-    let line = content.split(|b| *b == b'\n').next()?;
+    named_id(content.split(|b| *b == b'\n').next()?, name)
+}
+
+/// The ids that a commit names in the lines after its first, such as after `parent`.
+pub fn ids<'a>(commit: &'a [u8], name: &'a str) -> impl Iterator<Item = Oid> + 'a {
+    let lines = commit.split(|b| *b == b'\n').skip(1);
+    lines.map_while(move |line| named_id(line, name))
+}
+
+fn named_id(line: &[u8], name: &str) -> Option<Oid> {
     let hex = line.strip_prefix(name.as_bytes())?.strip_prefix(b" ")?;
     let format = match hex.len() {
         40 => ObjectFormat::Sha1,
@@ -751,11 +787,17 @@ pub fn first_id(content: &[u8], name: &str) -> Option<Oid> {
 
 /// The message in a commit, without empty lines before it.
 pub fn message(commit: &[u8]) -> &[u8] {
-    let start = commit.windows(2).position(|two| two == b"\n\n");
-    let mut message = start.map_or(&[][..], |at| &commit[at + 2..]);
+    let mut message = tag_message(commit);
     while let [b'\n', rest @ ..] = message {
         message = rest;
     }
+    message
+}
+
+/// The message in a tag, which is all after the first empty line.
+pub fn tag_message(tag: &[u8]) -> &[u8] {
+    let start = tag.windows(2).position(|two| two == b"\n\n");
+    let message = start.map_or(&[][..], |at| &tag[at + 2..]);
     // As libgit2 has it, a zero ends the text.
     message.split(|b| *b == 0).next().unwrap_or_default()
 }
@@ -828,6 +870,8 @@ mod tests {
                 ObjectType::Tag => {
                     let theirs = r.find_tag(*id).unwrap();
                     assert_eq!(first_id(&content, "object"), Some(theirs.target_id()));
+                    let theirs = theirs.message_bytes().unwrap_or_default();
+                    assert_eq!(tag_message(&content), theirs, "{id}");
                 }
                 _ => {}
             }

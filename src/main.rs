@@ -23,6 +23,7 @@ mod names;
 mod net;
 mod objects;
 mod queue;
+mod refs;
 mod remote;
 mod repo;
 mod rules;

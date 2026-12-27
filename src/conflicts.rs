@@ -51,14 +51,17 @@ pub fn show(
     all: bool,
 ) -> Result<Report> {
     let finish = |mut facts: Value, mut files: Vec<Value>, sides, text: String| {
-        if !all && only.is_empty() {
-            let omitted = limit::versions(&mut files, sides);
-            if !omitted.is_empty() {
-                facts["hint"] = "files with `omitted` are in conflict too, but too long to show \
-                                 here: run fit conflicts <files> for them"
-                    .into();
-            }
-        }
+        let omitted = if all || !only.is_empty() {
+            Vec::new()
+        } else {
+            limit::versions(&mut files, sides)
+        };
+        limit::note(
+            &mut facts,
+            omitted,
+            "the files in `omitted` are in conflict too, but too long to show here: run \
+             fit conflicts <path> for all versions of one, or add --all for everything",
+        );
         facts["files"] = files.into();
         report(facts, text)
     };

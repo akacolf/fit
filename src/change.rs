@@ -61,7 +61,15 @@ pub fn transfer(
             Err(open) => {
                 let (mut files, _) =
                     versions(repo, (&ours, WORKSPACE), (&theirs, INCOMING), &open)?;
-                limit::versions(&mut files, [WORKSPACE, INCOMING]);
+                let omitted = limit::versions(&mut files, [WORKSPACE, INCOMING]);
+                let mut details = json!({ "commit": id, "files": open, "versions": files });
+                limit::note(
+                    &mut details,
+                    omitted,
+                    "the files in `omitted` are too long to show here: the workspace has your \
+                     version, fit show <commit>:<path> gives the one after the commit, and \
+                     fit show <commit>^:<path> the one before it",
+                );
                 return Err(Error::new(
                     code,
                     format!(
@@ -73,7 +81,7 @@ pub fn transfer(
                         open.join(" "),
                     ),
                 )
-                .with(json!({ "commit": id, "files": open, "versions": files })));
+                .with(details));
             }
         };
         let message = repo.git.run(&["log", "-1", "--format=%B", &id])?;

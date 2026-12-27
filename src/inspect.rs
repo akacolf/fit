@@ -243,20 +243,17 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
     report(json!({ "range": range, "commits": commits }), text)
 }
 
-/// Put a patch into `facts`, without files that would make it too long, unless `all`
-/// of it was asked for. `options` are those that `git diff-tree` made it with.
-fn add_patch(
-    facts: &mut Value,
+/// The part of a patch to show, without files that would make it too long unless `all`
+/// of it was asked for, and what was left out. `options` are those that
+/// `git diff-tree` made it with.
+fn short_patch(
     git: &Git,
     patch: &str,
     all: bool,
     options: &[&str],
-    hint: &str,
-) -> Result<()> {
-    facts["omitted"] = json!([]);
+) -> Result<(String, Vec<Value>)> {
     if all || !limit::is_long(patch) {
-        facts["patch"] = patch.into();
-        return Ok(());
+        return Ok((patch.to_string(), Vec::new()));
     }
     let mut args = vec!["diff-tree", "-r", "-M", "--name-status", "-z"];
     args.extend(options);
@@ -273,11 +270,7 @@ fn add_patch(
         }
         changes.push((status, path));
     }
-    let (kept, omitted) = limit::patch(patch, &changes);
-    facts["patch"] = kept.into();
-    facts["omitted"] = json!(omitted);
-    facts["hint"] = hint.into();
-    Ok(())
+    Ok(limit::patch(patch, &changes))
 }
 
 /// A commit with its changes or, as `<commit>:<path>`, a file or directory in it.
@@ -302,15 +295,8 @@ pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
     let before = here.tree_before(&id)?;
     let patch = here.run(&["diff-tree", "-r", "-p", "-M", "--no-ext-diff", &before, &id])?;
     commit["files"] = as_rows(&here.changes(&before, &id)?).into();
-    add_patch(
-        &mut commit,
-        &here,
-        &patch,
-        all,
-        &[&before, &id],
-        "the patch leaves out the files in `omitted`: add --all for everything, or run \
-         fit show <commit>:<path> for one file",
-    )?;
+    let (kept, omitted) = short_patch(&here, &patch, all, &[&before, &id])?;
+    commit["patch"] = kept.into();
     let landing = repo.checkpoint(&Repo::landed_ref(&id)).ok();
     commit["landing"] = json!(landing);
 
@@ -333,7 +319,14 @@ pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
         "\n{}\n\n{patch}",
         commit["message"].as_str().unwrap_or_default()
     );
-    report(json!({ "commit": commit }), text)
+    let mut facts = json!({ "commit": commit });
+    limit::note(
+        &mut facts,
+        omitted,
+        "the patch leaves out the files in `omitted`: run fit show <commit>:<path> for the \
+         full contents of one, or add --all for the whole patch",
+    );
+    report(facts, text)
 }
 
 fn show_file(git: &Git, rev: &str, path: &str) -> Result<Report> {
@@ -437,15 +430,15 @@ pub fn diff(
     } else {
         let mut options = vec![base.as_str(), new.as_str(), "--"];
         options.extend(args.paths.iter().map(String::as_str));
-        add_patch(
+        let all = args.all || !args.paths.is_empty();
+        let (kept, omitted) = short_patch(&repo.git, &shown, all, &options)?;
+        facts["patch"] = kept.into();
+        limit::note(
             &mut facts,
-            &repo.git,
-            &shown,
-            args.all || !args.paths.is_empty(),
-            &options,
-            "the patch leaves out the files in `omitted`: name them with --path, or add \
-             --all for everything",
-        )?;
+            omitted,
+            "the patch leaves out the files in `omitted`: add --path <path> for all of one, \
+             or --all for everything",
+        );
     }
     report(facts, shown)
 }

@@ -76,12 +76,12 @@ pub fn status(repo: &Repo) -> Result<Report> {
         );
     }
 
-    let here = Git::at(&repo.cwd_top);
+    let here = repo.git_here();
     let branch = here.current_branch();
     let head = here.commit_id("HEAD").ok();
     let changes = here.with(uncommitted)?;
     let rows = as_rows(&changes);
-    let busy = in_progress(&here)?;
+    let busy = in_progress(here)?;
     let mut text = match &branch {
         Some(branch) => format!("on {branch}\n"),
         None => "HEAD is detached\n".to_string(),
@@ -116,7 +116,24 @@ fn uncommitted(r: &store::Repository) -> Result<Vec<(String, String)>> {
         .recurse_untracked_dirs(true)
         .update_index(true);
     let index = files::index_of(r)?;
-    let found = r.statuses(Some(&mut options))?;
+    // To compare the index with the newest commit, libgit2 reads every directory of it. If
+    // the index itself says that it holds the very tree of that commit, leave that out.
+    let clean_index = || {
+        let tree = r.head().and_then(|head| head.peel_to_tree());
+        tree.is_ok_and(|tree| {
+            files::staged_tree(&r.path().join("index")).is_some_and(|id| id == tree.id().as_bytes())
+        })
+    };
+    let skipped = clean_index();
+    if skipped {
+        options.show(store::StatusShow::Workdir);
+    }
+    let mut found = r.statuses(Some(&mut options))?;
+    // Someone may have staged something in the meantime.
+    if skipped && !clean_index() {
+        options.show(store::StatusShow::IndexAndWorkdir);
+        found = r.statuses(Some(&mut options))?;
+    }
     let mut all: Vec<_> = found
         .iter()
         .filter_map(|entry| {
@@ -189,7 +206,7 @@ fn not_an_option(rev: &str) -> Result<()> {
 }
 
 pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
-    let here = Git::at(&repo.cwd_top);
+    let here = repo.git_here();
     let range = match args.range {
         Some(range) => range,
         None => match branch_or_default(repo, cwd, None) {
@@ -335,7 +352,7 @@ pub fn write_file(repo: &Repo, cwd: &Path, what: &str, output: &Path) -> Result<
 }
 
 pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
-    let here = Git::at(&repo.cwd_top);
+    let here = repo.git_here();
     not_an_option(what)?;
     // A search such as `HEAD^{/fix: x}` or `:/text` has a colon of its own.
     if what.contains(':') && here.commit_id(what).is_err() {
@@ -345,13 +362,13 @@ pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
             .map(|(rest, path)| (&what[..braces + rest.len()], path))
             .filter(|(rev, _)| !rev.is_empty())
             .ok_or_else(|| Error::new("unknown_revision", format!("no such commit: {what}")))?;
-        return show_file(&here, rev, path.trim_end_matches('/'));
+        return show_file(here, rev, path.trim_end_matches('/'));
     }
     let id = here.commit_id(what)?;
     let mut commit = here.with(|r| history::describe(r, &id))?;
     // A merge is shown as what it brought to the branch.
     let before = here.tree_before(&id)?;
-    let (patch, kept, omitted) = patches(&here, (&before, &id), all, &[], &[])?;
+    let (patch, kept, omitted) = patches(here, (&before, &id), all, &[], &[])?;
     commit["files"] = as_rows(&here.changes(&before, &id)?).into();
     let shown = if limit::limits_text() {
         limit::marked(&kept, &omitted)
@@ -448,7 +465,7 @@ pub fn diff(
     place: impl FnOnce() -> Result<crate::repo::Workspace>,
     args: Diff,
 ) -> Result<Report> {
-    let here = Git::at(&repo.cwd_top);
+    let here = repo.git_here();
     let commit = |rev: &str| {
         let is_path = std::fs::symlink_metadata(repo.cwd_top.join(rev)).is_ok();
         here.commit_id(rev)

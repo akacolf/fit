@@ -10,11 +10,11 @@ pub use libgit2_sys as raw;
 // Objects and refs.
 pub use git2::{
     Binding, BranchType, Commit, ObjectFormat, ObjectType, Oid, Repository, RepositoryInitOptions,
-    RepositoryOpenFlags, ResetType, Revwalk, Signature, Sort, Tree,
+    RepositoryOpenFlags, ResetType, Revwalk, Signature, Sort, Tree, TreeEntry,
 };
 
 // The index and the working tree.
-pub use git2::{Index, IndexEntry, IndexTime, Status, StatusOptions};
+pub use git2::{Index, IndexEntry, IndexTime, Status, StatusOptions, StatusShow};
 
 // Comparing and merging.
 pub use git2::{

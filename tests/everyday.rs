@@ -1918,6 +1918,86 @@ fn a_remote_branch_is_replaced_only_as_it_was_seen() {
 }
 
 #[test]
+fn status_sees_what_is_staged_also_where_the_files_are_as_committed() {
+    let s = Sandbox::new();
+    let changes = || fit(&s.repo, &["status"])["changes"].clone();
+    let one = |path: &str, status: &str| json!([{ "path": path, "status": status }]);
+    commit(&s.repo, "c.txt", "c\n");
+    assert_eq!(changes(), json!([]));
+
+    // Staged, and then put back in the working tree.
+    write(&s.repo, "c.txt", "staged\n");
+    git(&s.repo, &["add", "c.txt"]);
+    write(&s.repo, "c.txt", "c\n");
+    assert_eq!(changes(), one("c.txt", "modified"));
+    // Git now notes the tree of what is staged in the index, which is not the commit's.
+    git(&s.repo, &["write-tree"]);
+    assert_eq!(changes(), one("c.txt", "modified"));
+    git(&s.repo, &["reset", "-q", "--hard"]);
+    assert_eq!(changes(), json!([]));
+
+    // The branch moved, and the index did not.
+    git(&s.repo, &["reset", "-q", "--soft", "HEAD~1"]);
+    assert_eq!(changes(), one("c.txt", "added"));
+    git(&s.repo, &["reset", "-q", "--hard"]);
+
+    write(&s.repo, "new.txt", "new\n");
+    git(&s.repo, &["add", "-N", "new.txt"]);
+    assert_eq!(changes(), one("new.txt", "added"));
+}
+
+#[test]
+fn files_of_a_working_tree_are_listed_as_those_of_a_commit() {
+    let s = Sandbox::new();
+    for dir in ["d/e", "d-e"] {
+        fs::create_dir_all(s.repo.join(dir)).unwrap();
+    }
+    for file in ["d/e/f", "d/g", "d-e/h", "d.txt"] {
+        write(&s.repo, file, "x\n");
+    }
+    std::os::unix::fs::symlink("d.txt", s.repo.join("link")).unwrap();
+    git(&s.repo, &["add", "."]);
+    git(&s.repo, &["commit", "-q", "-m", "more"]);
+    let ws = s.spawn("one");
+    for paths in [
+        &[][..],
+        &["d"],
+        &["d/"],
+        &["./d/e", "d.txt"],
+        &["link"],
+        &["."],
+    ] {
+        let now = fit(&ws, &[&["files"], paths].concat());
+        let then = fit(&ws, &[&["files", "--at", "main"], paths].concat());
+        assert_eq!(now["files"], then["files"], "{paths:?}");
+    }
+    for path in ["d/e/f/g", "d/.", "d//e", "/d", "nothing"] {
+        let (now, then) = (
+            raw(&ws, &["files", path]),
+            raw(&ws, &["files", "--at", "main", path]),
+        );
+        assert_eq!(now, then, "{path}");
+        assert_ne!(now.0, 0, "{path}");
+    }
+}
+
+#[test]
+fn a_search_for_plain_text_finds_what_a_pattern_finds() {
+    let s = Sandbox::new();
+    commit(&s.repo, "c.txt", "one two\r\nTwo\nthree {2}\n");
+    let ws = s.spawn("one");
+    let found = |args: &[&str]| fit(&ws, &[&["grep"], args].concat())["matches"].clone();
+    // With brackets or a class, the pattern is left to the system's library.
+    assert_eq!(found(&["two"]), found(&["tw[o]"]));
+    assert_eq!(found(&["two"]).as_array().unwrap().len(), 1);
+    assert_eq!(found(&["-i", "two"]).as_array().unwrap().len(), 2);
+    assert_eq!(found(&["one two"]).as_array().unwrap().len(), 1);
+    assert_eq!(found(&["two$"]).as_array().unwrap().len(), 0);
+    assert_eq!(found(&["three "]).as_array().unwrap().len(), 1);
+    fit_err(&ws, &["grep", "e ("], "bad_arguments");
+}
+
+#[test]
 fn a_remote_on_this_computer_has_a_say() {
     let s = Sandbox::new();
     let base = git(&s.repo, &["rev-parse", "main"]);

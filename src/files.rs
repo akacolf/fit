@@ -231,6 +231,92 @@ pub fn left_out(index: &Index, path: &[u8]) -> bool {
         .is_some_and(|e| is_absent(&e))
 }
 
+/// Every file at or below a path in an index, or all of them, as mode, object id and path.
+/// The same as `Git::files_under` gives for the tree of the index.
+pub fn files_in(index: &Index, path: &str) -> Vec<(String, String, String)> {
+    let path = names::bytes(path.trim_end_matches('/'));
+    // Only announced with `add -N`, and so not in the tree.
+    const INTENT_TO_ADD: u16 = 1 << 13;
+    index
+        .iter()
+        .filter(|e| e.flags_extended & INTENT_TO_ADD == 0)
+        .filter(|e| {
+            path.is_empty()
+                || e.path
+                    .strip_prefix(&*path)
+                    .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+        })
+        .map(|e| {
+            let path = names::shown(&e.path);
+            (crate::git::mode(e.mode), e.id.to_string(), path)
+        })
+        .collect()
+}
+
+/// The id of the tree that the index file says it holds, without reading any object. Git and
+/// libgit2 keep the trees of directories in the index, and forget those of a directory as
+/// soon as something in it is staged. `None` if the index does not say, or is in a form
+/// that is not read here.
+pub fn staged_tree(index: &Path) -> Option<Vec<u8>> {
+    tree_in(&fs::read(index).ok()?).map(<[u8]>::to_vec)
+}
+
+/// `staged_tree` of the contents of an index file of a repository with SHA-1 ids.
+fn tree_in(data: &[u8]) -> Option<&[u8]> {
+    const ID: usize = 20;
+    let number = |at: usize| {
+        let bytes = data.get(at..at + 4)?;
+        Some(u32::from_be_bytes(bytes.try_into().ok()?) as usize)
+    };
+    // Version 4 shortens the names, and is rare.
+    if data.get(..4)? != b"DIRC" || !matches!(number(4)?, 2 | 3) {
+        return None;
+    }
+    let mut at = 12;
+    for _ in 0..number(8)? {
+        // Ten numbers about the file, the id, and the flags.
+        let fixed = 40 + ID + 2;
+        let flags = data.get(at + fixed - 2..at + fixed)?;
+        let flags = u16::from_be_bytes([flags[0], flags[1]]);
+        let mut name = at + fixed;
+        if flags & 0x4000 != 0 {
+            // Only announced with `add -N`: in the index, but not in its trees.
+            if data.get(name)? & 0x20 != 0 {
+                return None;
+            }
+            name += 2;
+        }
+        let length = match usize::from(flags & 0x0fff) {
+            0x0fff => data.get(name..)?.iter().position(|b| *b == 0)?,
+            length => length,
+        };
+        // One to eight zero bytes make the entry a multiple of eight long.
+        at += (name - at + length + 8) & !7;
+    }
+    // What follows are extensions, and then the checksum.
+    let end = data.len().checked_sub(ID)?;
+    let mut found = None;
+    while at + 8 <= end {
+        let (kind, size) = (data.get(at..at + 4)?, number(at + 4)?);
+        let body = data.get(at + 8..(at + 8).checked_add(size)?)?;
+        at += 8 + size;
+        // One whose name starts in lower case changes what the entries mean.
+        if !kind[0].is_ascii_uppercase() {
+            return None;
+        }
+        if kind == b"TREE" {
+            // The top comes first: no name, how many entries and subtrees, and the id.
+            let body = body.strip_prefix(b"\0")?;
+            let line = body.iter().position(|b| *b == b'\n')?;
+            if body.first()? == &b'-' {
+                return None; // forgotten
+            }
+            found = Some(body.get(line + 1..line + 1 + ID)?);
+        }
+    }
+    found.filter(|_| at == end)
+}
+
 /// Change the files of a working tree from those of one tree to those of another, as
 /// far as they differ. Refuses, changing nothing, if a file that would change has edits
 /// that the index does not have.
@@ -848,4 +934,71 @@ pub fn read_tree(repo: &Repository, tree: &Tree, other: Option<&Index>) -> Resul
     }
     index.write()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim_end().into()
+    }
+
+    #[test]
+    fn the_tree_that_an_index_says_it_holds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q"]);
+        fs::create_dir_all(dir.join("d/e")).unwrap();
+        for name in ["a", "d/b", "d/e/a-name-that-is-longer"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        let said = || {
+            let tree = staged_tree(&dir.join(".git/index"))?;
+            Some(tree.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        };
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-qm", "one"]);
+        assert_eq!(said(), Some(git(dir, &["rev-parse", "HEAD^{tree}"])));
+        // With a flag that needs the longer form of an entry.
+        git(dir, &["update-index", "--skip-worktree", "a"]);
+        git(dir, &["write-tree"]);
+        assert_eq!(said(), Some(git(dir, &["rev-parse", "HEAD^{tree}"])));
+        // A name too long for the field that gives its length.
+        let long = vec!["x".repeat(200); 25].join("/");
+        let id = git(dir, &["rev-parse", "HEAD:d/b"]);
+        git(
+            dir,
+            &["update-index", "--add", "--cacheinfo", "100644", &id, &long],
+        );
+        // Something was staged, so the trees are not all known.
+        assert_eq!(said(), None);
+        let written = git(dir, &["write-tree"]);
+        assert_eq!(said(), Some(written));
+        fs::write(dir.join("new"), "new").unwrap();
+        git(dir, &["add", "-N", "new"]);
+        git(dir, &["write-tree"]);
+        assert_eq!(said(), None);
+        git(dir, &["rm", "-q", "--cached", "new"]);
+        git(dir, &["write-tree"]);
+        assert!(said().is_some());
+        git(dir, &["update-index", "--index-version", "4"]);
+        assert_eq!(said(), None);
+        // Nothing that is cut off is taken for an index.
+        git(dir, &["update-index", "--index-version", "2"]);
+        let whole = fs::read(dir.join(".git/index")).unwrap();
+        for length in (0..whole.len()).step_by(7) {
+            assert_eq!(tree_in(&whole[..length]), None, "{length}");
+        }
+    }
 }

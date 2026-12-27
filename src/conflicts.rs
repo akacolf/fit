@@ -6,14 +6,26 @@
 
 use crate::commands::{Report, conflict, move_to, report, short};
 use crate::error::{Error, Result};
-use crate::git::Stage;
+use crate::git::{Git, Merge, Stage};
 use crate::repo::{Repo, Workspace};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-// How conflict markers begin in the text that `conflicts` hands out.
-const OPENING: &str = "<<<<<<< target";
-const CLOSING: &str = ">>>>>>> workspace";
+/// What comes of a merge, or the files that are still in conflict.
+pub type Settled<T> = std::result::Result<T, Vec<String>>;
+
+// The sides of a conflict, as named in the text and the JSON that fit hands out.
+pub const TARGET: &str = "target";
+pub const WORKSPACE: &str = "workspace";
+/// Whatever is merged, picked or reverted.
+pub const INCOMING: &str = "incoming";
+
+/// Whether a line is a conflict marker that fit wrote.
+fn is_marker(line: &str) -> bool {
+    let side = |rest: &str| [TARGET, WORKSPACE, INCOMING].contains(&rest.trim_end());
+    line.strip_prefix("<<<<<<< ").is_some_and(side)
+        || line.strip_prefix(">>>>>>> ").is_some_and(side)
+}
 
 /// The mode of a submodule, whose id is not that of a file.
 const SUBMODULE: &str = "160000";
@@ -28,21 +40,64 @@ fn file_and_directory(repo: &Repo, merged: &str, workspace: &str, path: &str) ->
     Ok(false)
 }
 
-pub fn show(repo: &Repo, ws: &Workspace) -> Result<Report> {
+/// Show the conflicts of a workspace with its target, or those of the target with
+/// another branch that is to be merged into it.
+pub fn show(repo: &Repo, ws: &Workspace, with: Option<&str>) -> Result<Report> {
     let _lock = repo.lock(&ws.name)?;
     let tip = repo.branch_tip(&ws.target)?;
+    if let Some(rev) = with {
+        let theirs = Git::at(&ws.path).commit_id(rev)?;
+        let (files, mut text) = versions(repo, (&tip, TARGET), (&theirs, INCOMING))?;
+        if files.is_empty() {
+            text = format!("no conflicts between {} and {rev}", ws.target);
+        } else {
+            text += &format!(
+                "\nwrite the merged versions into the workspace, then: fit merge {} --at {} --resolved <files>",
+                short(&theirs),
+                short(&tip)
+            );
+        }
+        return report(
+            json!({
+                "target": ws.target, "target_commit": tip, "incoming_commit": theirs,
+                "files": files,
+            }),
+            text,
+        );
+    }
     let base = repo.head(ws)?.meta.base;
     let tree = repo.snapshot(ws)?;
     let change = repo.as_change(&tree, &base)?;
-    let merge = repo.git.merge(&tip, &change)?;
+    let (files, mut text) = versions(repo, (&tip, TARGET), (&change, WORKSPACE))?;
+    if files.is_empty() {
+        text = format!("no conflicts with {}", ws.target);
+    } else {
+        text += &format!(
+            "\nedit these files in the workspace, then: fit resolve --at {} <files>",
+            short(&tip)
+        );
+    }
+    report(
+        json!({ "target": ws.target, "target_commit": tip, "files": files }),
+        text,
+    )
+}
 
+/// Every version of the files that conflict between two commits, each given with
+/// the name of its side.
+pub fn versions(
+    repo: &Repo,
+    (ours, our_name): (&str, &str),
+    (theirs, their_name): (&str, &str),
+) -> Result<(Vec<Value>, String)> {
+    let merge = repo.git.merge(ours, theirs)?;
     let mut versions: BTreeMap<String, [Option<Stage>; 3]> = merge
         .conflicts
         .iter()
         .map(|path| (path.clone(), [None, None, None]))
         .collect();
     if !versions.is_empty() {
-        for s in repo.git.conflict_stages(&tip, &change)? {
+        for s in repo.git.conflict_stages(ours, theirs)? {
             if let Some(slot) = versions.get_mut(&s.path)
                 && (1..=3).contains(&s.stage)
             {
@@ -77,46 +132,147 @@ pub fn show(repo: &Repo, ws: &Workspace) -> Result<Report> {
                 }
             }
         }
-        let [base, target, workspace] = contents;
-        let clash = file_and_directory(repo, &merge.tree, &tree, path)?;
+        let [base, our, their] = contents;
+        let clash = file_and_directory(repo, &merge.tree, theirs, path)?;
         // With a side missing there is nothing to mark up.
         let merged = match repo.git.entry(&merge.tree, path)? {
-            Some((_, blob)) if !binary && !target.is_null() && !workspace.is_null() => {
-                read(&blob)?.map(|t| label(&t, &tip, &change))
+            Some((_, blob)) if !binary && !our.is_null() && !their.is_null() => {
+                read(&blob)?.map(|t| {
+                    t.replace(&format!("<<<<<<< {ours}"), &format!("<<<<<<< {our_name}"))
+                        .replace(
+                            &format!(">>>>>>> {theirs}"),
+                            &format!(">>>>>>> {their_name}"),
+                        )
+                })
             }
             _ => None,
         };
-        text += &format!("== {path}\n");
-        text += match &merged {
-            Some(m) => m,
-            None if clash => "(a file on one side and a directory on the other: move one)\n",
-            None if binary => "(binary)\n",
-            None if target.is_null() => "(deleted or renamed on the target)\n",
-            None => "(deleted or renamed in the workspace)\n",
+        let place = |name: &str| match name {
+            TARGET => "on the target",
+            WORKSPACE => "in the workspace",
+            _ => "in what is coming in",
         };
-        files.push(json!({
+        text += &format!("== {path}\n");
+        text += &match &merged {
+            Some(m) => m.clone(),
+            None if clash => "(a file on one side and a directory on the other: move one)\n".into(),
+            None if binary => "(binary)\n".into(),
+            None if our.is_null() => format!("(deleted or renamed {})\n", place(our_name)),
+            None => format!("(deleted or renamed {})\n", place(their_name)),
+        };
+        let mut row = json!({
             "path": path, "binary": binary, "file_and_directory": clash, "base": base,
-            "target": target, "workspace": workspace, "merged": merged,
-        }));
+            "merged": merged,
+        });
+        row[our_name] = our;
+        row[their_name] = their;
+        files.push(row);
     }
-    if files.is_empty() {
-        text = format!("no conflicts with {}", ws.target);
-    } else {
-        text += &format!(
-            "\nedit these files in the workspace, then: fit resolve --at {} <files>",
-            short(&tip)
-        );
-    }
-    report(
-        json!({ "target": ws.target, "target_commit": tip, "files": files }),
-        text,
-    )
+    Ok((files, text))
 }
 
-/// Name the sides in conflict markers, where git puts commit ids.
-fn label(text: &str, target: &str, workspace: &str) -> String {
-    text.replace(&format!("<<<<<<< {target}"), OPENING)
-        .replace(&format!(">>>>>>> {workspace}"), CLOSING)
+/// The change, for `edit_tree`, that gives a file in `merged` the version it has in
+/// `mine`, or removes it there if `mine` does not have it.
+fn take(repo: &Repo, merged: &str, mine: &str, file: &str) -> Result<Vec<u8>> {
+    if file_and_directory(repo, merged, mine, file)? {
+        return Err(Error::new(
+            "file_and_directory",
+            format!(
+                "nothing was changed: {file} is a file on one side and a directory on the \
+                 other; move yours in the workspace, then run sync"
+            ),
+        ));
+    }
+    let mut update = format!("0 {}\t{file}\0", "0".repeat(merged.len())).into_bytes();
+    if let Some((mode, id)) = repo.git.entry(mine, file)? {
+        let marked = mode != SUBMODULE
+            && String::from_utf8_lossy(&repo.git.blob(&id)?)
+                .lines()
+                .any(is_marker);
+        if marked {
+            return Err(Error::new(
+                "unresolved_markers",
+                format!("nothing was changed: {file} still has conflict markers"),
+            ));
+        }
+        update.extend(format!("{mode} {id}\t{file}\0").bytes());
+    }
+    Ok(update)
+}
+
+/// How conflicts were settled by hand.
+#[derive(clap::Args)]
+pub struct Choice {
+    /// Take the workspace's version of this file, which you have merged by hand
+    #[arg(long, value_name = "FILE", num_args = 1..)]
+    pub resolved: Vec<String>,
+    /// Settle the conflict in this file by leaving the file out
+    #[arg(long, value_name = "FILE", num_args = 1..)]
+    pub delete: Vec<String>,
+}
+
+impl Choice {
+    pub fn is_empty(&self) -> bool {
+        self.resolved.is_empty() && self.delete.is_empty()
+    }
+
+    fn files(&self) -> impl Iterator<Item = &String> {
+        self.resolved.iter().chain(&self.delete)
+    }
+}
+
+/// Settle a merge that was tried, taking what `choice` names from the workspace's
+/// files `mine`. What is still open is returned as an error. `own` tells that
+/// `mine` is itself a side of the merge.
+pub fn settle(
+    repo: &Repo,
+    ws: &Workspace,
+    merge: &Merge,
+    mine: &str,
+    choice: &Choice,
+    own: bool,
+) -> Result<Settled<String>> {
+    let open: Vec<String> = merge
+        .conflicts
+        .iter()
+        .filter(|f| !choice.files().any(|named| named == *f))
+        .cloned()
+        .collect();
+    if !open.is_empty() {
+        return Ok(Err(open));
+    }
+    // Taking the workspace's version of any other file would undo a side of it. In
+    // the workspace's own files, writing the merged version can end the conflict.
+    let mistake = |f: &&String| !own && !merge.conflicts.contains(f);
+    if let Some(file) = choice.files().find(mistake) {
+        return Err(
+            Error::new("not_in_conflict", format!("{file} is not in conflict"))
+                .with(json!({ "conflicts": merge.conflicts })),
+        );
+    }
+    if choice.is_empty() {
+        return Ok(Ok(merge.tree.clone()));
+    }
+    let mut updates = Vec::new();
+    for file in &choice.resolved {
+        // It may be missing because the other side renamed or added it, and then
+        // nobody has decided to delete it.
+        if repo.git.entry(mine, file)?.is_none() {
+            return Err(Error::new(
+                "missing_file",
+                format!(
+                    "nothing was changed: the workspace has no {file}; write the merged version \
+                     there first, or leave the file out with --delete {file}"
+                ),
+            ));
+        }
+        updates.extend(take(repo, &merge.tree, mine, file)?);
+    }
+    for file in &choice.delete {
+        let none = "0".repeat(merge.tree.len());
+        updates.extend(format!("0 {none}\t{file}\0").bytes());
+    }
+    Ok(Ok(repo.edit_tree(ws, &merge.tree, &updates)?))
 }
 
 pub fn resolve(repo: &Repo, ws: &Workspace, at: &str, files: &[String]) -> Result<Report> {
@@ -172,20 +328,12 @@ pub fn resolve(repo: &Repo, ws: &Workspace, at: &str, files: &[String]) -> Resul
     };
     let mut updates = Vec::new();
     for file in files {
-        if file_and_directory(repo, &merge.tree, &head.tree, file)? {
-            return Err(Error::new(
-                "file_and_directory",
-                format!(
-                    "nothing was changed: {file} is a file on one side and a directory on the \
-                     other; move yours in the workspace, then run sync"
-                ),
-            ));
-        }
-        updates.extend(format!("0 {}\t{file}\0", "0".repeat(at.len())).bytes());
-        let entry = repo.git.entry(&head.tree, file)?;
+        let update = take(repo, &merge.tree, &head.tree, file)?;
         // Renamed on the target: the workspace has it under its old name. Only
         // if the workspace deleted it does its absence mean anything.
-        if entry.is_none() && stages.iter().any(|s| s.stage == 3 && s.path == *file) {
+        if repo.git.entry(&head.tree, file)?.is_none()
+            && stages.iter().any(|s| s.stage == 3 && s.path == *file)
+        {
             return Err(Error::new(
                 "missing_file",
                 format!(
@@ -194,19 +342,7 @@ pub fn resolve(repo: &Repo, ws: &Workspace, at: &str, files: &[String]) -> Resul
                 ),
             ));
         }
-        if let Some((mode, id)) = entry {
-            let marked = mode != SUBMODULE
-                && String::from_utf8_lossy(&repo.git.blob(&id)?)
-                    .lines()
-                    .any(|l| l.starts_with(OPENING) || l.starts_with(CLOSING));
-            if marked {
-                return Err(Error::new(
-                    "unresolved_markers",
-                    format!("nothing was changed: {file} still has conflict markers"),
-                ));
-            }
-            updates.extend(format!("{mode} {id}\t{file}\0").bytes());
-        }
+        updates.extend(update);
     }
     let tree = if files.is_empty() {
         merge.tree

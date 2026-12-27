@@ -1,0 +1,718 @@
+//! GitHub, without needing its command line.
+//!
+//! Requests go through curl, like those of `update`. It gets the token on its
+//! standard input, because other users can see the arguments of a process.
+
+pub mod issue;
+pub mod pr;
+pub mod release;
+pub mod repos;
+pub mod run;
+
+use crate::commands::Report;
+use crate::error::{Error, Result};
+use crate::remote::pick_remote;
+use crate::repo::Repo;
+use clap::Args;
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// Which repository on GitHub a command is about.
+#[derive(Args)]
+pub struct Which {
+    /// Repository, as [HOST/]OWNER/NAME [default: that of the remote `upstream`,
+    /// the only remote, or origin]
+    #[arg(short = 'R', long = "repo", global = true, value_name = "REPO")]
+    // Being global, it must not have the name of any other argument.
+    which_repo: Option<String>,
+}
+
+/// A text to post, which can be long.
+#[derive(Args)]
+pub struct Body {
+    /// Text, in Markdown
+    #[arg(short, long)]
+    body: Option<String>,
+    /// Read the text from this file, or from standard input if it is `-`
+    #[arg(long, value_name = "FILE", conflicts_with = "body")]
+    body_file: Option<String>,
+}
+
+impl Body {
+    fn text(&self) -> Result<Option<String>> {
+        match (&self.body, &self.body_file) {
+            (Some(text), _) => Ok(Some(text.clone())),
+            (None, Some(file)) => read_input(file).map(Some),
+            (None, None) => Ok(None),
+        }
+    }
+
+    fn required(&self) -> Result<String> {
+        self.text()?
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    "empty_message",
+                    "there is no text; use --body or --body-file",
+                )
+            })
+    }
+}
+
+fn read_input(file: &str) -> Result<String> {
+    let mut text = String::new();
+    if file == "-" {
+        std::io::stdin().read_to_string(&mut text)?;
+    } else {
+        text = std::fs::read_to_string(file)
+            .map_err(|e| Error::new("unknown_file", format!("cannot read {file}: {e}")))?;
+    }
+    Ok(text)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Site {
+    pub host: String,
+    pub owner: String,
+    pub name: String,
+}
+
+impl Site {
+    /// From the URL of a remote.
+    fn from_url(url: &str) -> Option<Self> {
+        let (address, path) = match url.split_once("://") {
+            Some((scheme, rest)) if ["https", "http", "ssh", "git"].contains(&scheme) => {
+                rest.split_once('/')?
+            }
+            Some(_) => return None,
+            // user@host:path, unless it is a file with a colon in its name.
+            None => url
+                .split_once(':')
+                .filter(|(host, _)| !host.contains('/'))?,
+        };
+        let host = address.rsplit('@').next()?.split(':').next()?;
+        Self::new(host, path)
+    }
+
+    /// From `[HOST/]OWNER/NAME`.
+    fn from_name(name: &str) -> Option<Self> {
+        match name.matches('/').count() {
+            1 => Self::new("github.com", name),
+            2 => name
+                .split_once('/')
+                .and_then(|(host, path)| Self::new(host, path)),
+            _ => None,
+        }
+    }
+
+    fn new(host: &str, path: &str) -> Option<Self> {
+        let path = path.trim_matches('/');
+        let (owner, name) = path.strip_suffix(".git").unwrap_or(path).split_once('/')?;
+        let valid = |part: &str| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        if ![host, owner, name].into_iter().all(valid) {
+            return None;
+        }
+        let host = match host.to_ascii_lowercase().as_str() {
+            "www.github.com" | "ssh.github.com" => "github.com".to_string(),
+            host => host.to_string(),
+        };
+        Some(Self {
+            host,
+            owner: owner.into(),
+            name: name.into(),
+        })
+    }
+
+    pub fn full(&self) -> String {
+        format!("{}/{}", self.owner, self.name)
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.host == other.host && self.full().eq_ignore_ascii_case(&other.full())
+    }
+}
+
+/// How often to ask at most.
+const TRIES: usize = 3;
+
+/// What a request sends.
+enum Payload<'a> {
+    Nothing,
+    Json(&'a Value),
+    File(&'a Path),
+}
+
+pub struct Hub {
+    pub site: Site,
+    token: Option<String>,
+}
+
+impl Hub {
+    pub fn open(repo: Option<&Repo>, which: &Which) -> Result<Self> {
+        let site = match &which.which_repo {
+            Some(name) => Site::from_name(name).ok_or_else(|| {
+                Error::new(
+                    "bad_arguments",
+                    format!("'{name}' is not a repository; write it as OWNER/NAME"),
+                )
+            })?,
+            None => {
+                let repo = repo.ok_or_else(|| {
+                    Error::new(
+                        "not_a_repo",
+                        "not inside a git working tree; name a repository with --repo OWNER/NAME",
+                    )
+                })?;
+                let has_upstream = repo.git.succeeds(&["remote", "get-url", "upstream"])?;
+                let asked = has_upstream.then(|| "upstream".to_string());
+                site_of(repo, &pick_remote(repo, asked, &[])?)?
+            }
+        };
+        Self::at(site)
+    }
+
+    /// `repo` is optional in the commands that can create one.
+    pub fn at(site: Site) -> Result<Self> {
+        let token = find_token(&site.host)?;
+        // Another forge would not understand us, and must not get our requests.
+        let known = site.host == "github.com"
+            || site.host.ends_with(".ghe.com")
+            || token.is_some()
+            || std::env::var("GH_HOST").is_ok_and(|host| host == site.host);
+        if !known {
+            return Err(Error::new(
+                "not_github",
+                format!(
+                    "{} is not GitHub; if it is a GitHub Enterprise server, set GH_ENTERPRISE_TOKEN",
+                    site.host
+                ),
+            ));
+        }
+        Ok(Self { site, token })
+    }
+
+    /// The API path of this repository, with `rest` after it.
+    pub fn path(&self, rest: &str) -> String {
+        format!("repos/{}/{}{rest}", self.site.owner, self.site.name)
+    }
+
+    fn root(&self) -> String {
+        match self.site.host.as_str() {
+            "github.com" => "https://api.github.com/".into(),
+            host if host.ends_with(".ghe.com") => format!("https://api.{host}/"),
+            host => format!("https://{host}/api/v3/"),
+        }
+    }
+
+    fn graphql_url(&self) -> String {
+        match self.site.host.as_str() {
+            host if host == "github.com" || host.ends_with(".ghe.com") => {
+                format!("{}graphql", self.root())
+            }
+            host => format!("https://{host}/api/graphql"),
+        }
+    }
+
+    pub fn get(&self, path: &str) -> Result<Value> {
+        self.send("GET", path, None)
+    }
+
+    pub fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        let url = if path == "graphql" {
+            self.graphql_url()
+        } else {
+            format!("{}{path}", self.root())
+        };
+        let payload = body.map_or(Payload::Nothing, Payload::Json);
+        let bytes = self.request(method, &url, "application/vnd.github+json", payload, None)?;
+        parse(&bytes)
+    }
+
+    /// An answer that is not JSON, such as a diff or a log.
+    pub fn text(&self, path: &str, accept: &str) -> Result<String> {
+        let url = format!("{}{path}", self.root());
+        let bytes = self.request("GET", &url, accept, Payload::Nothing, None)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Up to `limit` items that `keep` wants, from as many pages as that takes.
+    /// Some answers have the items in a field, `key`.
+    pub fn list(
+        &self,
+        path: &str,
+        key: Option<&str>,
+        limit: usize,
+        keep: impl Fn(&Value) -> bool,
+    ) -> Result<Vec<Value>> {
+        let mut all = Vec::new();
+        let joint = if path.contains('?') { '&' } else { '?' };
+        for page in 1.. {
+            let found = self.get(&format!("{path}{joint}per_page=100&page={page}"))?;
+            let items = key.map_or(&found, |key| &found[key]);
+            let items = items.as_array().cloned().unwrap_or_default();
+            let last = items.len() < 100;
+            all.extend(items.into_iter().filter(&keep));
+            if last || all.len() >= limit {
+                break;
+            }
+        }
+        all.truncate(limit);
+        Ok(all)
+    }
+
+    pub fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
+        let body = json!({ "query": query, "variables": variables });
+        let mut answer = self.send("POST", "graphql", Some(&body))?;
+        if let Some(errors) = answer["errors"].as_array().filter(|e| !e.is_empty()) {
+            let all: Vec<&str> = errors
+                .iter()
+                .filter_map(|e| e["message"].as_str())
+                .collect();
+            return Err(
+                Error::new("github_refused", all.join("; ")).with(json!({ "errors": errors }))
+            );
+        }
+        Ok(answer["data"].take())
+    }
+
+    /// Send a file to a URL that GitHub gave us.
+    fn upload(&self, url: &str, file: &Path) -> Result<Value> {
+        self.check_ours(url)?;
+        parse(&self.request(
+            "POST",
+            url,
+            "application/vnd.github+json",
+            Payload::File(file),
+            None,
+        )?)
+    }
+
+    /// Write what is at a URL that GitHub gave us to a file.
+    fn download(&self, url: &str, to: &Path) -> Result<()> {
+        self.check_ours(url)?;
+        self.request(
+            "GET",
+            url,
+            "application/octet-stream",
+            Payload::Nothing,
+            Some(to),
+        )
+        .map(drop)
+    }
+
+    /// The token must not go anywhere else.
+    fn check_ours(&self, url: &str) -> Result<()> {
+        let host = url
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or_default();
+        let ours = &self.site.host;
+        if host == ours
+            || host
+                .strip_suffix(ours.as_str())
+                .is_some_and(|sub| sub.ends_with('.'))
+        {
+            return Ok(());
+        }
+        Err(Error::new(
+            "github_failed",
+            format!("{url} is not on {ours}"),
+        ))
+    }
+
+    /// Ask, and if that does not change anything, ask again after trouble that may
+    /// pass. curl could do this too, but then the answers of all tries would come
+    /// out as one.
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        accept: &str,
+        payload: Payload,
+        save_as: Option<&Path>,
+    ) -> Result<Vec<u8>> {
+        let mut pause = Duration::from_secs(1);
+        for _ in 1..TRIES {
+            let answer = self.request_once(method, url, accept, &payload, save_as);
+            let passing = answer.as_ref().is_err_and(|e| {
+                e.code == "remote_failed"
+                    || matches!(e.details["status"].as_u64(), Some(500 | 502 | 503 | 504))
+            });
+            if method != "GET" || !passing {
+                return answer;
+            }
+            std::thread::sleep(pause);
+            pause *= 2;
+        }
+        self.request_once(method, url, accept, &payload, save_as)
+    }
+
+    fn request_once(
+        &self,
+        method: &str,
+        url: &str,
+        accept: &str,
+        payload: &Payload,
+        save_as: Option<&Path>,
+    ) -> Result<Vec<u8>> {
+        let mut config = String::new();
+        let mut set = |key: &str, value: &str| {
+            config += &format!("{key} = {}\n", quoted(value));
+        };
+        set("url", url);
+        set("request", method);
+        set("header", &format!("Accept: {accept}"));
+        set(
+            "header",
+            concat!("User-Agent: fit/", env!("CARGO_PKG_VERSION")),
+        );
+        set("header", "X-GitHub-Api-Version: 2022-11-28");
+        if let Some(token) = &self.token {
+            // curl leaves this header out if it is redirected to another host.
+            set("header", &format!("Authorization: Bearer {token}"));
+        }
+        let mut moves_files = save_as.is_some();
+        match payload {
+            Payload::Nothing => {}
+            Payload::Json(value) => {
+                set("header", "Content-Type: application/json");
+                set("data-raw", &value.to_string());
+            }
+            Payload::File(file) => {
+                set("header", "Content-Type: application/octet-stream");
+                set("upload-file", &file.to_string_lossy());
+                moves_files = true;
+            }
+        }
+        let mut cmd = Command::new("curl");
+        cmd.args(["--silent", "--show-error", "--location", "--globoff"])
+            .args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"])
+            .args(["--connect-timeout", "20", "--write-out", "\n%{http_code}"]);
+        if !moves_files {
+            cmd.args(["--max-time", "120"]);
+        }
+        if let Some(path) = save_as {
+            cmd.arg("--output").arg(path);
+        }
+        let mut child = cmd
+            .args(["--config", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| Error::new("curl_missing", format!("could not run curl: {e}")))?;
+        // If curl exits early, its status tells more than this error would.
+        let _ = child
+            .stdin
+            .take()
+            .expect("stdin is piped")
+            .write_all(config.as_bytes());
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            if let Some(path) = save_as {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(Error::new(
+                "remote_failed",
+                format!(
+                    "could not reach {}: {}",
+                    self.site.host,
+                    crate::git::text(&out.stderr)
+                ),
+            ));
+        }
+        let split = out.stdout.iter().rposition(|b| *b == b'\n').unwrap_or(0);
+        let status: u16 = String::from_utf8_lossy(&out.stdout[split..])
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        let mut body = out.stdout;
+        body.truncate(split);
+        if (200..300).contains(&status) {
+            return Ok(body);
+        }
+        if let Some(path) = save_as {
+            body = std::fs::read(path).unwrap_or_default();
+            let _ = std::fs::remove_file(path);
+        }
+        Err(self.refusal(status, &body))
+    }
+
+    fn refusal(&self, status: u16, body: &[u8]) -> Error {
+        let answer: Value = serde_json::from_slice(body).unwrap_or_default();
+        let mut why = answer["message"].as_str().unwrap_or_default().to_string();
+        for e in answer["errors"].as_array().into_iter().flatten() {
+            let more = e["message"].as_str().or(e.as_str());
+            let field = || Some(format!("{} {}", e["field"].as_str()?, e["code"].as_str()?));
+            if let Some(more) = more.map(String::from).or_else(field) {
+                why += &format!("; {more}");
+            }
+        }
+        if why.is_empty() {
+            why = format!("status {status}");
+        }
+        let code = match status {
+            401 => "not_signed_in",
+            403 | 429 if why.to_lowercase().contains("rate limit") => "rate_limited",
+            403 => "forbidden",
+            404 | 410 => "not_found",
+            405 | 409 | 422 => "github_refused",
+            _ => "github_failed",
+        };
+        let mut message = format!("{} said: {why}", self.site.host);
+        if status == 404 {
+            message += &format!(
+                " (is it in {}, and may your account see it?)",
+                self.site.full()
+            );
+        }
+        if self.token.is_none() || status == 401 {
+            message += "; to sign in, set GH_TOKEN, or run: gh auth login";
+        }
+        Error::new(code, message).with(json!({ "status": status }))
+    }
+}
+
+fn parse(bytes: &[u8]) -> Result<Value> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|e| Error::new("github_failed", format!("the answer was not JSON: {e}")))
+}
+
+/// A value in a curl config file.
+fn quoted(value: &str) -> String {
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '"' => out += "\\\"",
+            '\\' => out += "\\\\",
+            '\n' => out += "\\n",
+            '\r' => out += "\\r",
+            '\t' => out += "\\t",
+            c => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+/// Encode a value for use in a URL.
+pub fn encoded(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            }
+            b => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+pub fn site_of(repo: &Repo, remote: &str) -> Result<Site> {
+    let url = repo.git.run(&["remote", "get-url", "--", remote])?;
+    Site::from_url(&url).ok_or_else(|| {
+        Error::new(
+            "not_github",
+            format!(
+                "remote '{remote}' is not a repository on GitHub; name one with --repo OWNER/NAME"
+            ),
+        )
+    })
+}
+
+/// The remote that is this repository, to fetch from it.
+pub fn remote_for(repo: &Repo, site: &Site) -> Result<String> {
+    for remote in repo.git.run(&["remote"])?.lines() {
+        if site_of(repo, remote).is_ok_and(|found| found.same(site)) {
+            return Ok(remote.to_string());
+        }
+    }
+    Err(Error::new(
+        "unknown_remote",
+        format!("no remote is {} on {}", site.full(), site.host),
+    ))
+}
+
+/// A token from the environment, from GitHub's own command line, or as a last
+/// resort the one that git pushes with.
+fn find_token(host: &str) -> Result<Option<String>> {
+    let public = host == "github.com" || host.ends_with(".ghe.com");
+    let names = if public {
+        ["GH_TOKEN", "GITHUB_TOKEN"]
+    } else {
+        ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+    };
+    let usable = |token: &str| !token.is_empty() && token.chars().all(|c| c.is_ascii_graphic());
+    for name in names {
+        if let Ok(token) = std::env::var(name)
+            && usable(token.trim())
+        {
+            return Ok(Some(token.trim().to_string()));
+        }
+    }
+    let gh = Command::new("gh")
+        .args(["auth", "token", "--hostname", host])
+        .stdin(Stdio::null())
+        .output();
+    if let Ok(out) = gh
+        && out.status.success()
+    {
+        let token = crate::git::text(&out.stdout);
+        if usable(&token) {
+            return Ok(Some(token));
+        }
+    }
+    if !public {
+        return Ok(None); // whatever git has may be for another kind of server
+    }
+    let git = crate::git::Git::at(std::env::current_dir()?);
+    let asked = format!("protocol=https\nhost={host}\n\n");
+    let found = git.credential(asked.as_bytes()).unwrap_or_default();
+    Ok(found
+        .lines()
+        .find_map(|line| line.strip_prefix("password="))
+        .filter(|token| usable(token))
+        .map(String::from))
+}
+
+/// Other people wrote most of this. Keep it from steering the terminal.
+fn harmless(mut report: Report) -> Report {
+    report
+        .text
+        .retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    report
+}
+
+pub fn done(json: Value, text: impl Into<String>) -> Result<Report> {
+    crate::commands::report(json, text).map(harmless)
+}
+
+/// The names in a list of users, labels or teams.
+fn names(list: &Value, key: &str) -> Vec<String> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item[key].as_str().map(String::from))
+        .collect()
+}
+
+fn str_of(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
+/// Indent a text that belongs to the line above it.
+fn indented(text: &str) -> String {
+    text.lines().map(|l| format!("    {l}\n")).collect()
+}
+
+/// `fit api`: whatever has no command of its own.
+pub fn api(
+    repo: Option<&Repo>,
+    which: &Which,
+    method: &str,
+    path: &str,
+    data: Option<&str>,
+) -> Result<Report> {
+    let hub = Hub::open(repo, which)?;
+    let method = method.to_ascii_uppercase();
+    if !["GET", "POST", "PUT", "PATCH", "DELETE"].contains(&method.as_str()) {
+        return Err(Error::new(
+            "bad_arguments",
+            format!(
+                "'{method}' is not a method; as in: fit api GET repos/{{owner}}/{{repo}}/labels"
+            ),
+        ));
+    }
+    let path = path
+        .trim_start_matches('/')
+        .replace("{owner}", &hub.site.owner)
+        .replace("{repo}", &hub.site.name);
+    if path.contains("://") || path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(Error::new(
+            "bad_arguments",
+            "give the path only, as in: repos/{owner}/{repo}/labels",
+        ));
+    }
+    let body = match data {
+        None => None,
+        Some(data) => {
+            let text = match data.strip_prefix('@') {
+                Some(file) => read_input(file)?,
+                None => data.to_string(),
+            };
+            Some(
+                serde_json::from_str::<Value>(&text)
+                    .map_err(|e| Error::new("bad_arguments", format!("--data is not JSON: {e}")))?,
+            )
+        }
+    };
+    let answer = hub.send(&method, &path, body.as_ref())?;
+    let text = if answer.is_null() {
+        "done".into()
+    } else {
+        serde_json::to_string_pretty(&answer)?
+    };
+    // GraphQL reports failures in a successful answer.
+    if let Some(errors) = answer["errors"].as_array().filter(|_| path == "graphql") {
+        let all = names(&answer["errors"], "message").join("; ");
+        return Err(Error::new("github_refused", all).with(json!({ "errors": errors })));
+    }
+    done(json!({ "response": answer }), text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Site, encoded, quoted};
+
+    #[test]
+    fn remotes_are_recognised() {
+        for url in [
+            "https://github.com/o/n.git",
+            "https://user:token@github.com/o/n",
+            "http://www.github.com/o/n/",
+            "git@github.com:o/n.git",
+            "ssh://git@github.com:22/o/n.git",
+            "ssh://git@ssh.github.com:443/o/n.git",
+            "GitHub.com:/o/n",
+        ] {
+            let site = Site::from_url(url).unwrap_or_else(|| panic!("{url}"));
+            assert_eq!(
+                (site.host.as_str(), site.full()),
+                ("github.com", "o/n".into())
+            );
+        }
+        for url in [
+            "/srv/git/o/n.git",
+            "../o/n",
+            "file:///o/n",
+            "https://github.com/o",
+            "https://github.com/a/b/c",
+            "https://github.com/../n",
+            "https://github.com/o/n?x=1",
+            "./a:b/c",
+        ] {
+            assert_eq!(Site::from_url(url), None, "{url}");
+        }
+        assert_eq!(
+            Site::from_name("ghe.example/o/n").unwrap().host,
+            "ghe.example"
+        );
+        assert_eq!(Site::from_name("n"), None);
+    }
+
+    #[test]
+    fn nothing_escapes_from_a_quoted_value() {
+        assert_eq!(quoted("a\"\nurl = \\b"), "\"a\\\"\\nurl = \\\\b\"");
+        assert_eq!(encoded("a b/ü&"), "a%20b%2F%C3%BC%26");
+    }
+}

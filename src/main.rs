@@ -1,19 +1,28 @@
+mod bisect;
+mod change;
 mod commands;
 mod conflicts;
 mod crash;
 mod error;
 mod git;
+mod github;
+mod inspect;
 mod known;
+mod merge;
 mod queue;
 mod remote;
 mod repo;
+mod setup;
+mod tags;
 mod update;
 mod verify;
 mod watch;
 mod why;
 
+use change::Way;
 use clap::{Args, Parser, Subcommand};
 use commands::{CheckpointArgs, Land, Report, Spawn};
+use conflicts::Choice;
 use error::{Error, Result};
 use repo::{Repo, Workspace};
 use serde_json::json;
@@ -28,7 +37,7 @@ use std::time::Duration;
     name = "fit",
     version,
     after_help = "\
-Exit codes: 0 ok, 1 error, 2 bad usage, 3 merge conflict, 4 verification failed"
+Exit codes: 0 ok, 1 error, 2 bad usage, 3 merge conflict, 4 verification or checks failed"
 )]
 struct Cli {
     /// Print one JSON object on stdout, for errors too
@@ -57,6 +66,32 @@ struct Place {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Start a repository, with the files that are there as its first commit
+    Init {
+        /// [default: here]
+        dir: Option<PathBuf>,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        #[arg(short, long, default_value = "Initial commit")]
+        message: String,
+        /// Also commit files that look like keys or passwords
+        #[arg(long)]
+        allow_secrets: bool,
+    },
+    /// Copy a repository from somewhere else
+    Clone {
+        url: String,
+        /// [default: named after the repository]
+        dir: Option<String>,
+        /// Check out this branch
+        #[arg(long)]
+        branch: Option<String>,
+        /// Get only this many of the newest commits
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        depth: Option<u32>,
+    },
+    /// Show where you are and what changed
+    Status,
     /// Create an isolated workspace
     Spawn {
         name: String,
@@ -126,10 +161,91 @@ enum Cmd {
         #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..))]
         interval: u64,
     },
-    /// Show everything a workspace changed since its base
+    /// Show what a workspace changed since its base, or what differs between commits
     Diff {
+        /// Compare with this commit instead of the base
+        from: Option<String>,
+        /// Compare up to this commit instead of the files as they are now
+        to: Option<String>,
+        #[command(flatten)]
+        place: Place,
+        /// Only this file or directory (repeatable)
+        #[arg(long = "path", value_name = "PATH")]
+        paths: Vec<String>,
+        /// Only count the lines
+        #[arg(long)]
+        stat: bool,
+    },
+    /// List the commits of a branch, or of a range such as v1..main
+    History {
+        /// [default: the branch you are on or land on]
+        range: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+        /// Only commits that changed this file or directory (repeatable)
+        #[arg(long = "path", value_name = "PATH")]
+        paths: Vec<String>,
+        #[arg(long)]
+        author: Option<String>,
+        /// Only commits with this in their message
+        #[arg(long, value_name = "PATTERN")]
+        grep: Option<String>,
+        #[arg(long, value_name = "DATE")]
+        since: Option<String>,
+        #[arg(long, value_name = "DATE")]
+        until: Option<String>,
+    },
+    /// Show a commit, or as <commit>:<path> a file as it was
+    Show {
+        #[arg(value_name = "COMMIT[:PATH]")]
+        what: String,
+    },
+    /// Make the changes of a commit again, in a workspace
+    Pick {
+        #[arg(required = true)]
+        commits: Vec<String>,
         #[command(flatten)]
         target: Target,
+        #[command(flatten)]
+        choice: Choice,
+    },
+    /// Take the changes of a commit back, in a workspace
+    Revert {
+        #[arg(required = true)]
+        commits: Vec<String>,
+        #[command(flatten)]
+        target: Target,
+        #[command(flatten)]
+        choice: Choice,
+    },
+    /// Give files or directories back the contents they had
+    Restore {
+        /// Relative to the top of the workspace
+        #[arg(required = true)]
+        paths: Vec<String>,
+        /// Commit or checkpoint [default: the workspace's base]
+        #[arg(long, value_name = "COMMIT")]
+        from: Option<String>,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Find the commit that broke something, by running a command
+    Bisect {
+        /// A commit where the command passes
+        #[arg(long, value_name = "COMMIT")]
+        good: String,
+        /// A commit where it fails [default: the newest]
+        #[arg(long, value_name = "COMMIT")]
+        bad: Option<String>,
+        /// Shell command; an exit status of 125 means that it cannot tell
+        #[arg(long, value_name = "COMMAND")]
+        run: String,
+        /// Also copy this git-ignored path, such as node_modules (repeatable)
+        #[arg(long, value_name = "PATH")]
+        warm: Vec<PathBuf>,
+        /// Seconds that one run of the command may take
+        #[arg(long, value_name = "SECONDS", default_value_t = 1800)]
+        timeout: u64,
     },
     /// Find workspaces that touch the same files or would conflict
     Overlaps,
@@ -142,6 +258,9 @@ enum Cmd {
     Conflicts {
         #[command(flatten)]
         target: Target,
+        /// Show those of the target branch with this branch or commit instead
+        #[arg(long, value_name = "COMMIT")]
+        with: Option<String>,
     },
     /// Sync, keeping the workspace's version of files you have merged by hand
     Resolve {
@@ -193,6 +312,104 @@ enum Cmd {
         /// Delete it here, if another branch has all its commits
         #[arg(long, requires = "name", conflicts_with = "from")]
         delete: bool,
+        /// With --delete: also on the remote
+        #[arg(long, requires = "delete")]
+        push: bool,
+        /// With --delete: even if no other branch has its commits
+        #[arg(long, requires = "delete")]
+        force: bool,
+        /// With --push: [default: the branch's own remote, the only remote, or origin]
+        #[arg(long, requires = "push")]
+        remote: Option<String>,
+        /// Give it another name
+        #[arg(long, value_name = "NEW NAME", requires = "name",
+              conflicts_with_all = ["from", "delete"])]
+        rename: Option<String>,
+    },
+    /// Check out another branch in the main working tree
+    Switch { branch: String },
+    /// Merge a branch or commit into a branch, also if they conflict
+    Merge {
+        #[arg(value_name = "BRANCH OR COMMIT")]
+        from: String,
+        /// [default: the branch you are on or land on]
+        #[arg(long, value_name = "BRANCH")]
+        into: Option<String>,
+        #[arg(short, long)]
+        message: Option<String>,
+        /// The target commit you merged with, as shown by `conflicts --with`
+        #[arg(long, value_name = "COMMIT")]
+        at: Option<String>,
+        #[command(flatten)]
+        choice: Choice,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Create, push or delete a tag, or list all tags
+    Tag {
+        /// Leave out to list
+        name: Option<String>,
+        /// What to tag [default: the branch you are on or land on]
+        #[arg(long, value_name = "COMMIT", requires = "name")]
+        at: Option<String>,
+        #[arg(short, long, requires = "name")]
+        message: Option<String>,
+        #[arg(long, requires = "name", conflicts_with_all = ["at", "message"])]
+        delete: bool,
+        /// Do the same on the remote; a tag that exists here is only pushed
+        #[arg(long, requires = "name")]
+        push: bool,
+        /// [default: the only remote, or origin]
+        #[arg(long, requires = "push")]
+        remote: Option<String>,
+    },
+    /// List or change the remotes
+    Remote {
+        #[command(subcommand)]
+        command: Option<RemoteCmd>,
+    },
+    /// Show or change a setting of git, such as user.name
+    Config {
+        key: String,
+        /// Leave out to show it
+        value: Option<String>,
+        #[arg(long, conflicts_with = "value")]
+        unset: bool,
+        /// For all your repositories
+        #[arg(long)]
+        global: bool,
+    },
+    /// Run any git command, after saving your work so that undo can bring it back
+    Git {
+        #[arg(
+            required = true,
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARGUMENTS"
+        )]
+        args: Vec<String>,
+    },
+    /// Pull requests on GitHub
+    Pr(github::pr::Pr),
+    /// Issues on GitHub
+    Issue(github::issue::Issue),
+    /// Releases on GitHub
+    Release(github::release::Release),
+    /// Runs of GitHub Actions
+    Run(github::run::Run),
+    /// Repositories on GitHub
+    Repo(github::repos::Repos),
+    /// Ask GitHub for anything else
+    Api {
+        /// GET, POST, PUT, PATCH or DELETE
+        method: String,
+        /// As in repos/{owner}/{repo}/labels, where the braces are filled in; or graphql
+        path: String,
+        /// JSON to send, or @<file>, or @- for standard input
+        #[arg(long, value_name = "JSON")]
+        data: Option<String>,
+        #[command(flatten)]
+        which: github::Which,
     },
     /// See what is new on a remote, without changing your branches
     Fetch {
@@ -235,11 +452,80 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum RemoteCmd {
+    /// List them (also without a command)
+    List,
+    Add {
+        name: String,
+        url: String,
+    },
+    Remove {
+        name: String,
+    },
+    Rename {
+        name: String,
+        new: String,
+    },
+    SetUrl {
+        name: String,
+        url: String,
+    },
+}
+
 fn run(command: Cmd, as_json: bool) -> Result<Report> {
-    if let Cmd::Update { check } = command {
-        return update::update(check); // works outside a repository too
-    }
     let cwd = std::env::current_dir()?;
+    let maybe_repo = || match Repo::discover(&cwd) {
+        Ok(repo) => Ok(Some(repo)),
+        Err(e) if e.code == "not_a_repo" => Ok(None),
+        Err(e) => Err(e),
+    };
+    // These work outside a repository too.
+    let command = match command {
+        Cmd::Update { check } => return update::update(check),
+        Cmd::Init {
+            dir,
+            branch,
+            message,
+            allow_secrets,
+        } => return setup::init(&cwd, dir.as_deref(), &branch, &message, allow_secrets),
+        Cmd::Clone {
+            url,
+            dir,
+            branch,
+            depth,
+        } => {
+            let args = setup::Clone {
+                url,
+                dir,
+                branch,
+                depth,
+            };
+            return setup::clone(&cwd, args);
+        }
+        Cmd::Config {
+            key,
+            value,
+            unset,
+            global,
+        } => return setup::config(&cwd, &key, value.as_deref(), unset, global),
+        Cmd::Git { args } => return setup::git(&cwd, &args, as_json),
+        Cmd::Pr(args) => return github::pr::run(maybe_repo()?.as_ref(), &cwd, args),
+        Cmd::Issue(args) => return github::issue::run(maybe_repo()?.as_ref(), args),
+        Cmd::Release(args) => return github::release::run(maybe_repo()?.as_ref(), &cwd, args),
+        Cmd::Run(args) => return github::run::run(maybe_repo()?.as_ref(), args),
+        Cmd::Repo(args) => return github::repos::run(maybe_repo()?.as_ref(), args),
+        Cmd::Api {
+            method,
+            path,
+            data,
+            which,
+        } => {
+            let repo = maybe_repo()?;
+            return github::api(repo.as_ref(), &which, &method, &path, data.as_deref());
+        }
+        other => other,
+    };
     let repo = Repo::discover(&cwd)?;
     let pick = |t: Target| repo.select(t.workspace.as_deref());
     let main_tree = || {
@@ -301,12 +587,81 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             watch::save(&repo, &here)
         }
         Cmd::Watch { interval } => watch::watch(&repo, Duration::from_secs(interval), as_json),
-        Cmd::Conflicts { target } => conflicts::show(&repo, &pick(target)?),
+        Cmd::Conflicts { target, with } => conflicts::show(&repo, &pick(target)?, with.as_deref()),
         Cmd::Resolve { target, at, files } => {
             conflicts::resolve(&repo, &pick(target)?, &at, &files)
         }
         Cmd::Why { spot } => why::why(&repo, &cwd, &spot),
-        Cmd::Diff { target } => commands::diff(&repo, &pick(target)?),
+        Cmd::Status => inspect::status(&repo),
+        Cmd::Diff {
+            from,
+            to,
+            place,
+            paths,
+            stat,
+        } => inspect::diff(
+            &repo,
+            || find(place),
+            inspect::Diff {
+                from,
+                to,
+                paths,
+                stat,
+            },
+        ),
+        Cmd::History {
+            range,
+            limit,
+            paths,
+            author,
+            grep,
+            since,
+            until,
+        } => inspect::history(
+            &repo,
+            &cwd,
+            inspect::History {
+                range,
+                limit,
+                paths,
+                author,
+                grep,
+                since,
+                until,
+            },
+        ),
+        Cmd::Show { what } => inspect::show(&repo, &what),
+        Cmd::Pick {
+            commits,
+            target,
+            choice,
+        } => change::transfer(&repo, &pick(target)?, Way::Pick, &commits, &choice),
+        Cmd::Revert {
+            commits,
+            target,
+            choice,
+        } => change::transfer(&repo, &pick(target)?, Way::Revert, &commits, &choice),
+        Cmd::Restore {
+            paths,
+            from,
+            target,
+        } => change::restore(&repo, &pick(target)?, &paths, from.as_deref()),
+        Cmd::Bisect {
+            good,
+            bad,
+            run,
+            warm,
+            timeout,
+        } => {
+            let args = bisect::Args {
+                good,
+                bad,
+                command: run,
+                warm,
+                limit: Duration::from_secs(timeout),
+            };
+            bisect::bisect(&repo, args)
+        }
         Cmd::Overlaps => commands::overlaps(&repo),
         Cmd::Sync { target } => commands::sync(&repo, &pick(target)?),
         Cmd::Land {
@@ -327,16 +682,103 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 reruns,
             },
         ),
-        Cmd::Branch { name, from, delete } => match name {
-            Some(name) if delete => remote::delete_branch(&repo, &name),
-            Some(name) => remote::create_branch(&repo, &cwd, &name, from),
-            None => remote::list_branches(&repo),
+        Cmd::Branch {
+            name,
+            from,
+            delete,
+            push,
+            force,
+            remote,
+            rename,
+        } => match (name, rename) {
+            (Some(name), Some(new)) => remote::rename_branch(&repo, &name, &new),
+            (Some(name), None) if delete => {
+                let args = remote::Delete {
+                    force,
+                    push,
+                    remote,
+                };
+                remote::delete_branch(&repo, &name, args)
+            }
+            (Some(name), None) => remote::create_branch(&repo, &cwd, &name, from),
+            (None, _) => remote::list_branches(&repo),
         },
+        Cmd::Switch { branch } => setup::switch(&repo, &branch),
+        Cmd::Merge {
+            from,
+            into,
+            message,
+            at,
+            choice,
+            target,
+        } => {
+            if !choice.is_empty() && at.is_none() {
+                return Err(Error::new(
+                    "bad_arguments",
+                    "with --resolved or --delete, say with --at which target commit you looked at; \
+                     fit conflicts --with shows it",
+                ));
+            }
+            // Only files merged by hand are taken from a workspace.
+            let workspace = if target.workspace.is_some() || !choice.is_empty() {
+                Some(pick(target)?)
+            } else {
+                None
+            };
+            let args = merge::Args {
+                from,
+                into,
+                message,
+                at,
+                choice,
+                workspace,
+            };
+            merge::merge(&repo, &cwd, args)
+        }
+        Cmd::Tag { name: None, .. } => tags::list(&repo),
+        Cmd::Tag {
+            name: Some(name),
+            at,
+            message,
+            delete,
+            push,
+            remote,
+        } => {
+            let args = tags::Args {
+                name,
+                at,
+                message,
+                delete,
+                push,
+                remote,
+            };
+            tags::change(&repo, &cwd, args)
+        }
+        Cmd::Remote { command } => {
+            let what = match command {
+                None | Some(RemoteCmd::List) => setup::Remote::List,
+                Some(RemoteCmd::Add { name, url }) => setup::Remote::Add(name, url),
+                Some(RemoteCmd::Remove { name }) => setup::Remote::Remove(name),
+                Some(RemoteCmd::Rename { name, new }) => setup::Remote::Rename(name, new),
+                Some(RemoteCmd::SetUrl { name, url }) => setup::Remote::SetUrl(name, url),
+            };
+            setup::remote(&repo, what)
+        }
         Cmd::Fetch { remote, prune } => remote::fetch(&repo, remote, prune),
         Cmd::Pull { branch, remote } => remote::pull(&repo, &cwd, branch, remote),
         Cmd::Push { branch, to, remote } => remote::push(&repo, &cwd, branch, to, remote),
         Cmd::Drop { target } => commands::drop_workspace(&repo, &pick(target)?),
-        Cmd::Update { .. } => unreachable!("handled above"),
+        Cmd::Update { .. }
+        | Cmd::Init { .. }
+        | Cmd::Clone { .. }
+        | Cmd::Config { .. }
+        | Cmd::Git { .. }
+        | Cmd::Pr(_)
+        | Cmd::Issue(_)
+        | Cmd::Release(_)
+        | Cmd::Run(_)
+        | Cmd::Repo(_)
+        | Cmd::Api { .. } => unreachable!("handled above"),
     }
 }
 
@@ -356,6 +798,18 @@ fn main() -> ExitCode {
         }
     };
     // Ignore a closed pipe, as in `fit log | head`.
-    let _ = writeln!(std::io::stdout(), "{out}");
+    if !out.is_empty() {
+        let _ = writeln!(std::io::stdout(), "{out}");
+    }
     ExitCode::from(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    #[test]
+    fn the_arguments_of_all_commands_make_sense() {
+        super::Cli::command().debug_assert();
+    }
 }

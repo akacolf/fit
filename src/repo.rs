@@ -765,6 +765,23 @@ impl Repo {
             .map_err(|e| Error::new("workspace_busy", e.message))
     }
 
+    /// Give the workspace other files on the same base, recorded as `meta`.
+    pub fn replace_files(
+        &self,
+        ws: &Workspace,
+        head: &Checkpoint,
+        tree: &str,
+        meta: Meta,
+    ) -> Result<Checkpoint> {
+        let new = self.append(ws, head, tree, meta)?;
+        if let Err(e) = self.switch_files(ws, &head.tree, tree) {
+            let name = Self::ws_ref(&ws.name);
+            self.git.update_ref(&name, &head.id, Expect::Id(&new.id))?;
+            return Err(e);
+        }
+        Ok(new)
+    }
+
     /// Point the workspace's own HEAD and staging area at a new base, so that
     /// plain `git status` and `git diff` stay meaningful inside it.
     pub fn set_base(&self, ws: &Workspace, base: &str) -> Result<()> {

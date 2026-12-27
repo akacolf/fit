@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stands in for ssh in tests/github.rs: whatever the host, it is the directory $HUB.
+for last; do :; done
+case "$last" in
+    git-upload-pack*) exec git upload-pack "$HUB" ;;
+    git-receive-pack*) exec git receive-pack "$HUB" ;;
+esac
+exit 1

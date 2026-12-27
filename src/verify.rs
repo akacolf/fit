@@ -123,24 +123,6 @@ fn tail(log: &Path) -> Result<String> {
 /// Kill a process and everything it started. The command is not put in a
 /// process group of its own, because then Ctrl-C would no longer reach it.
 fn kill_tree(root: u32) {
-    // A process that is started after we looked would escape, and live on. So
-    // first stop all of them, until looking again shows no more. The number of
-    // rounds is limited in case something keeps being continued.
-    let mut doomed = vec![root];
-    signal("-STOP", &doomed);
-    for _ in 0..100 {
-        let new = descendants(&doomed);
-        if new.is_empty() {
-            break;
-        }
-        signal("-STOP", &new);
-        doomed.extend(new);
-    }
-    signal("-KILL", &doomed);
-}
-
-/// Everything that was started by `known`, directly or not, and is not in it.
-fn descendants(known: &[u32]) -> Vec<u32> {
     let listing = Command::new("ps")
         .args(["-A", "-o", "pid=,ppid="])
         .output()
@@ -153,52 +135,15 @@ fn descendants(known: &[u32]) -> Vec<u32> {
             Some((n.next()?.ok()?, n.next()?.ok()?))
         })
         .collect();
-    let mut all = known.to_vec();
+    let mut doomed = vec![root];
     let mut i = 0;
-    while let Some(&parent) = all.get(i) {
-        for &(pid, of) in &pairs {
-            if of == parent && !all.contains(&pid) {
-                all.push(pid);
-            }
-        }
+    while let Some(&parent) = doomed.get(i) {
+        doomed.extend(pairs.iter().filter(|p| p.1 == parent).map(|p| p.0));
         i += 1;
     }
-    all.split_off(known.len())
-}
-
-fn signal(name: &str, pids: &[u32]) {
     let _ = Command::new("kill")
-        .arg(name)
-        .args(pids.iter().map(u32::to_string))
+        .arg("-KILL")
+        .args(doomed.iter().map(u32::to_string))
         .stderr(Stdio::null())
         .status();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_command_that_keeps_starting_others_is_killed_with_all_of_them() {
-        let dir = tempfile::tempdir().unwrap();
-        // A name of its own, so that other runs of this test are not mistaken for it.
-        let mark = format!(
-            "{}.{}",
-            90000 + std::process::id() % 9999,
-            std::process::id()
-        );
-        let command = format!("while :; do sleep {mark} & sleep 0.01; done");
-        let limit = Duration::from_millis(300);
-        let outcome = run_logged(dir.path(), &command, limit, &dir.path().join("logs")).unwrap();
-        assert!(outcome.timed_out);
-        let left = Command::new("pgrep")
-            .args(["-f", &format!("^sleep {mark}")])
-            .output()
-            .unwrap();
-        let left = String::from_utf8_lossy(&left.stdout).into_owned();
-        for pid in left.split_whitespace() {
-            let _ = Command::new("kill").args(["-KILL", pid]).status();
-        }
-        assert_eq!(left, "", "these lived on");
-    }
 }

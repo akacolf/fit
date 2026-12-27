@@ -1063,6 +1063,43 @@ fn land_verify_refuses_to_overwrite_local_edits() {
 // --- background saves
 
 #[test]
+fn a_save_without_changes_keeps_the_trees_for_the_next_one() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    fs::create_dir(ws.join("deep")).unwrap();
+    write(&ws, "deep/n.txt", "n");
+    // Git writes the index again as long as a file is as new as the index, in seconds.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    fit(&ws, &["save"]);
+    fit(&ws, &["save"]);
+    let index = || fs::read(s.repo.join(".git/fit/index/one")).unwrap();
+    let stored = index();
+    // A directory whose tree is known, with the number of files below it.
+    assert!(stored.windows(6).any(|w| w == b"deep\x001"));
+    fit(&ws, &["save"]);
+    assert!(index() == stored, "it was written again");
+    write(&ws, "deep/n.txt", "m");
+    fit(&ws, &["save"]);
+    assert_eq!(git(&s.repo, &["show", "refs/fit/ws/one:deep/n.txt"]), "m");
+}
+
+#[test]
+fn an_edit_right_after_a_save_is_never_missed() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    for i in 10..30 {
+        // Of the same size each time, so that only the time can tell.
+        write(&ws, "n.txt", &i.to_string());
+        fit(&ws, &["save"]);
+        let tree = git(&s.repo, &["show", "refs/fit/ws/one:n.txt"]);
+        assert_eq!(tree, i.to_string());
+        if i % 2 == 0 {
+            fit(&ws, &["save"]);
+        }
+    }
+}
+
+#[test]
 fn background_saves_are_a_net_that_undo_skips() {
     let s = Sandbox::new();
     let ws = s.spawn("one");

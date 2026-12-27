@@ -115,8 +115,12 @@ The workflow `bench.yml`, started by hand, makes such a comparison.
 - Git reads files again that are as new as its index. After a spawn, that can be all of
   them, once. 0.4.0 left this to the next `git status`; now the first `sync` does it, so
   the two belong together. Later syncs take 0.07 on Ubuntu in both versions.
-- A later `land --verify` takes more CPU time here than in 0.4.0. The time that passes
-  is about the same: 0.57 and 0.55 seconds on Ubuntu, 0.83 and 0.92 on macOS.
+- A later `land --verify` varies a lot. In another comparison, of 11 in a row, the median
+  was 0.76 in 0.4.0 and 0.61 now on Ubuntu, and 1.33 and 1.44 on macOS. Less time passed
+  on both: 0.71 and 0.49 seconds, and 1.31 and 1.16.
+- Not in the table: saves without a change after all files were edited. Each took 0.11 on
+  Ubuntu and 0.54 on macOS. Now the first takes 0.06 and 0.26, and later ones 0.03 and
+  0.07, as git keeps the trees of the directories in its index.
 
 Saving still looks at every file, so it takes longer the more files there are.
 

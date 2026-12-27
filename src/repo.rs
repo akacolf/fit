@@ -655,7 +655,9 @@ impl Repo {
         if moved.is_none() {
             git.run(&["update-ref", "--no-deref", "HEAD", base])?;
         }
-        git.run(&["read-tree", base])?;
+        // Without --reset, git forgets the size and time of every file, and the
+        // agent's next `git status` has to read them all again.
+        git.run(&["read-tree", "--reset", base])?;
         Ok(())
     }
 

@@ -16,7 +16,7 @@
 use crate::commands::{check_warm, clone_path, conflict, short};
 use crate::crash::step;
 use crate::error::{Error, Result};
-use crate::git::{By, Git};
+use crate::git::{By, Git, renew_file};
 use crate::repo::{Lock, Repo, Verify, Workspace};
 use crate::verify::{Outcome, run_logged};
 use serde::{Deserialize, Serialize};
@@ -523,7 +523,7 @@ impl<'a> TestSite<'a> {
         let in_use = repo.lock(&name)?;
         let path = home.join(name);
         let shown = path.to_string_lossy();
-        if let Err(e) = repo.git.add_worktree(&shown, commit) {
+        if let Err(e) = repo.git.add_worktree(&shown, commit, &repo.root) {
             remove(repo, &path);
             return Err(e);
         }
@@ -570,7 +570,12 @@ impl<'a> TestSite<'a> {
             // Git leaves files alone that stay the same. Build tools compare
             // times, and would take what was built from other versions of these
             // files, in a warm path or a shared cache, for up to date.
-            renew(&self.path, SystemTime::now())?;
+            let now = SystemTime::now();
+            // Git would take files with a new time for changed, and read all of
+            // them during the next steps, unless its index knows the new times.
+            if !git.renew_files(now)? {
+                renew(&self.path, now)?;
+            }
         }
         Ok(())
     }
@@ -628,7 +633,7 @@ fn renew(dir: &Path, now: SystemTime) -> Result<()> {
         if kind.is_dir() {
             renew(&entry.path(), now)?;
         } else if kind.is_file() {
-            File::open(entry.path())?.set_modified(now)?;
+            renew_file(&entry.path(), now)?;
         }
     }
     Ok(())

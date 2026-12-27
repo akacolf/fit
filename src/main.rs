@@ -1,3 +1,4 @@
+mod clone;
 mod commands;
 mod conflicts;
 mod crash;

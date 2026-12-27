@@ -6,6 +6,7 @@ bench/bench.py land --agents 1 5 20    # throughput and test runs
 bench/bench.py break                   # does the branch ever break?
 bench/bench.py lose                    # what survives a wiped working tree?
 bench/bench.py kill                    # what survives kill -9 during a landing?
+bench/bench.py scale --files 20000     # how long do commands take in a big repository?
 ```
 
 This needs Python 3 and git. Jujutsu is included if `jj` is installed, or with
@@ -88,7 +89,31 @@ again. A trial fails if work is missing, a landing is stuck or `git fsck` compla
 
 16 trials, of which 9 were killed after something had landed: no failures.
 
+## Big repositories
+
+`scale --files 10000`, CPU seconds of fit and all it starts. One run of the script per
+version, on the same dual-core Mac with APFS while it was busy with other work, so only
+large differences mean anything, and elapsed times are left out.
+
+| Command | 0.4.0 | now |
+| --- | ---: | ---: |
+| `git worktree add`, for comparison | 4.4 | 4.5 |
+| `fit spawn` | 4.4 | 1.6 |
+| `fit save`, no change | 0.4 | 0.5 |
+| `fit checkpoint`, one edit | 0.5 | 0.5 |
+| `fit land` | 1.5 | 1.5 |
+| `git status` after `fit land` | 2.3 | 0.5 |
+| `fit sync` | 1.1 | 1.0 |
+| `fit land --verify`, first | 8.0 | 4.8 |
+| `fit land --verify`, later | 6.1 | 4.4 |
+
+`spawn` and the first `land --verify` clone directories of the main working tree, which
+only works on macOS. On Linux git writes all files, as before. The more files are edited or ignored in
+the main working tree's directories, the less can be cloned.
+
+Saving still looks at every file, so it takes longer the more files there are.
+
 ## Not measured
 
 - GitButler, and real agents on real tasks, for example with CooperBench.
-- Large repositories and real test suites.
+- Repositories with more than 10,000 files, and real test suites.

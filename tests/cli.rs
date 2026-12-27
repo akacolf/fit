@@ -1984,3 +1984,145 @@ fn a_push_refused_by_a_hook_says_so() {
     let message = json["error"]["message"].as_str().unwrap();
     assert!(message.contains("no pushing on fridays"), "{message}");
 }
+
+// --- big repositories
+
+/// Files that git would have to read again to know whether they changed.
+fn forgotten(dir: &Path) -> String {
+    git(dir, &["diff-files", "--name-only"])
+}
+
+#[test]
+fn landing_and_syncing_keep_what_git_knows_about_files() {
+    let s = Sandbox::new();
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    write(&one, "n.txt", "n");
+    fit(&one, &["land", "-m", "n"]);
+    fit(&two, &["sync"]);
+    for ws in [&one, &two] {
+        // At most the file that is new, never those that stayed the same.
+        assert!(!forgotten(ws).contains("a.txt"));
+        assert_eq!(git(ws, &["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn files_with_a_new_time_are_not_read_again() {
+    if std::env::var_os("FIT_GIT_ONLY").is_some() {
+        return;
+    }
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    let known = "test -z \"$(git diff-files --name-only)\"";
+    for file in ["1.txt", "2.txt", "3.txt"] {
+        write(&ws, file, file);
+        fit(&ws, &["land", "-m", file, "--verify", known]);
+    }
+    // An edit of the same size is still noticed.
+    write(&ws, "4.txt", "4");
+    let sneaky = ["land", "-m", "4", "--verify", "echo c > b.txt"];
+    fit_err(&ws, &sneaky, "changed_during_verify");
+}
+
+/// Spawn in a sandbox with many files. Says whether directories were cloned.
+fn spawn_big(s: &Sandbox, name: &str) -> (PathBuf, bool) {
+    let trace = s.repo.with_file_name(format!("trace-{name}"));
+    let out = fit_command(&s.repo, &["spawn", name])
+        .env("GIT_TRACE2_EVENT", &trace)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let cloned = fs::read_to_string(&trace)
+        .unwrap()
+        .contains("--no-checkout");
+    (s.repo.with_file_name("proj.fit").join(name), cloned)
+}
+
+#[test]
+fn cloned_workspaces_hold_exactly_the_commit() {
+    let s = Sandbox::new();
+    for d in 0..21 {
+        let dir = s.repo.join(format!("d{}/e{d}", d % 3));
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..100 {
+            write(&dir, &format!("{i}"), &format!("{d} {i}\n"));
+        }
+    }
+    let link = |dir: &Path| std::os::unix::fs::symlink("../../a.txt", dir.join("link"));
+    link(&s.repo.join("d0/e0")).unwrap();
+    git(&s.repo, &["add", "."]);
+    git(&s.repo, &["update-index", "--chmod=+x", "d0/e0/1"]);
+    git(&s.repo, &["commit", "-q", "-m", "many"]);
+    git(&s.repo, &["checkout", "-q", "--", "."]);
+    // Files as new as the index are not trusted, so let some time go by.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    git(&s.repo, &["reset", "-q", "--hard"]);
+    git(&s.repo, &["update-index", "--really-refresh"]);
+
+    // None of this may reach the workspace: an edit of the same size, a new file,
+    // an ignored one, a deletion and an edit that was staged.
+    write(&s.repo, "d1/e1/5", "X 5\n");
+    write(&s.repo, "d1/e4/new", "new");
+    fs::create_dir(s.repo.join("d2/e2/cache")).unwrap();
+    write(&s.repo, "d2/e2/cache/x", "x");
+    fs::remove_file(s.repo.join("d2/e5/7")).unwrap();
+    write(&s.repo, "d2/e8/8", "staged");
+    git(&s.repo, &["add", "d2/e8/8"]);
+    let hook = s.repo.join(".git/hooks/post-checkout");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let ran = s.repo.with_file_name("hook-ran");
+    fs::write(
+        &hook,
+        format!("#!/bin/sh\necho \"$2 $3\" >> '{}'\n", ran.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    let exact = |ws: &Path| {
+        assert_eq!(forgotten(ws), "");
+        assert_eq!(git(ws, &["status", "--porcelain", "--ignored"]), "");
+        // Read everything, trusting no times.
+        let fresh = ws.with_extension("index");
+        let read_all = Command::new("git")
+            .current_dir(ws)
+            .env("GIT_INDEX_FILE", &fresh)
+            .args(["add", "-A"])
+            .status();
+        assert!(read_all.unwrap().success());
+        let tree = Command::new("git")
+            .current_dir(ws)
+            .env("GIT_INDEX_FILE", &fresh)
+            .arg("write-tree")
+            .output();
+        let tree = String::from_utf8(tree.unwrap().stdout).unwrap();
+        assert_eq!(tree.trim(), git(&s.repo, &["rev-parse", "main^{tree}"]));
+        assert_eq!(fit(ws, &["checkpoint"])["created"], false);
+    };
+    let can_clone = cfg!(target_os = "macos") && std::env::var_os("FIT_GIT_ONLY").is_none();
+    let (one, cloned) = spawn_big(&s, "one");
+    assert_eq!(cloned, can_clone);
+    exact(&one);
+    let tip = git(&s.repo, &["rev-parse", "main"]);
+    assert_eq!(fs::read_to_string(&ran).unwrap(), format!("{tip} 1\n"));
+
+    // An edit in one is not an edit in the other.
+    write(&one, "d0/e3/3", "mine");
+    assert_eq!(read(&s.repo, "d0/e3/3"), "3 3\n");
+    fit(
+        &one,
+        &[
+            "land",
+            "-m",
+            "x",
+            "--verify",
+            "test \"$(cat d0/e3/3)\" = mine",
+        ],
+    );
+
+    // Other attributes can mean other contents, so then git writes all files.
+    write(&s.repo, "d1/.gitattributes", "* text eol=crlf\n");
+    git(&s.repo, &["add", "d1/.gitattributes"]);
+    let (two, cloned) = spawn_big(&s, "two");
+    assert!(!cloned);
+    exact(&two);
+}

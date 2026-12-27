@@ -76,7 +76,7 @@ fit drop                              # remove the workspace, keep its history
 
 | Command | What it does |
 | --- | --- |
-| `spawn <name>` | Create an isolated workspace. `--from <checkpoint>` forks existing work. |
+| `spawn <name>` | Create an isolated workspace. `--from <checkpoint>` forks existing work, `--only <dir>` leaves out the rest of a big repository. |
 | `list` | Show workspaces, what they changed and how far behind they are. |
 | `checkpoint` | Save all files, including untracked ones, with optional agent, model, prompt and test result. |
 | `log` | Show a workspace's checkpoints. |
@@ -131,6 +131,30 @@ the same time, so they should not need the same port or database.
   with all of it, in `.git/fit/logs`. The 50 newest are kept.
 - A command that runs for over 30 minutes is stopped and counts as failed. Change
   that with `--verify-timeout`.
+
+## Big repositories
+
+Most of the time it takes to create a workspace goes into writing files. An agent
+that works on one part of a big repository can leave out the others:
+
+```sh
+fit spawn search --only services/search --only libs/query
+```
+
+- The files at the top level, and those next to the directories that lead to the ones
+  you name, are always there.
+- Everything else is only absent, not deleted: `diff`, `land` and `overlaps` work as
+  usual, and `land --verify` runs in a checkout with all files.
+- Files in other directories can be created or resolved all the same. Once they have
+  landed they may disappear from the workspace, like their neighbours.
+- To bring in another directory later: `git sparse-checkout add <dir>`. To bring in
+  all of them: `git sparse-checkout disable`.
+- This uses git's sparse checkout, which turns on `extensions.worktreeConfig` in the
+  repository. The main working tree keeps all of its files.
+
+`git config core.fsmonitor true` makes git's file monitor tell which files changed,
+which makes `checkpoint`, `list` and `git status` cheaper in big workspaces. Git runs
+one background process per workspace for it.
 
 ## Branches and remotes
 

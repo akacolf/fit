@@ -84,6 +84,7 @@ pub struct Spawn {
     pub from: Option<String>,
     pub path: Option<PathBuf>,
     pub warm: Vec<PathBuf>,
+    pub only: Vec<String>,
     pub agent: Option<String>,
 }
 
@@ -124,6 +125,13 @@ pub fn spawn(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
         check_warm(repo, warm)?;
     }
 
+    let mut only = Vec::new();
+    // What the checkpoint added is not in its base.
+    let files = origin.as_ref().map_or(&base, |c| &c.id);
+    for dir in &args.only {
+        only.push(check_only(repo, files, dir)?);
+    }
+
     let path = match args.path {
         Some(p) => cwd.join(p),
         None => repo.workspace_home().join(&args.name),
@@ -132,7 +140,11 @@ pub fn spawn(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
         fs::create_dir_all(parent)?;
     }
     let path_arg = path.to_string_lossy().into_owned();
-    repo.git.add_worktree(&path_arg, &base)?;
+    if only.is_empty() {
+        repo.git.add_worktree(&path_arg, &base)?;
+    } else {
+        repo.git.add_sparse_worktree(&path_arg, &base, &only)?;
+    }
 
     let ws = Workspace {
         name: args.name,
@@ -140,6 +152,7 @@ pub fn spawn(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
         target,
         agent: args.agent,
         warm: args.warm,
+        only,
     };
     let created = populate(repo, &ws, &base, origin.as_ref());
     let head = match created {
@@ -188,8 +201,33 @@ fn populate(
         clone_path(&repo.root.join(dir), &ws.path.join(dir))?;
     }
     let head = repo.write(ws, &tree, &[parent], None, Meta::new(ws, Kind::Spawn, base))?;
+    repo.reveal(ws, &head)?;
     repo.save(ws)?;
     Ok(head)
+}
+
+/// The name git has for a directory that is given to `--only`.
+fn check_only(repo: &Repo, commit: &str, dir: &str) -> Result<String> {
+    let bad = |why: &str| Error::new("invalid_only_path", format!("--only {dir}: {why}"));
+    let mut parts = Vec::new();
+    for part in Path::new(dir).components() {
+        match part {
+            Component::Normal(name) => parts.push(name.to_string_lossy()),
+            Component::CurDir => {}
+            _ => return Err(bad("must be relative to the repository root")),
+        }
+    }
+    if parts.is_empty() {
+        return Err(bad(
+            "must name a directory; leave --only out to get all files",
+        ));
+    }
+    let name = parts.join("/");
+    match repo.git.entry(commit, &name)? {
+        Some((mode, _)) if mode == "040000" => Ok(name),
+        Some(_) => Err(bad("is not a directory")),
+        None => Err(bad(&format!("does not exist in {}", short(commit)))),
+    }
 }
 
 pub fn check_warm(repo: &Repo, path: &Path) -> Result<()> {
@@ -496,6 +534,7 @@ pub fn undo(repo: &Repo, ws: &Workspace, steps: usize, to: Option<String>) -> Re
     if goal.meta.base != head.meta.base && !ws.is_main() {
         repo.set_base(ws, &goal.meta.base)?;
     }
+    repo.reveal(ws, &new)?;
 
     let place = if ws.is_main() {
         "--main".to_string()

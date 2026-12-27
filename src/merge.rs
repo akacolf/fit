@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use crate::git::Git;
 use crate::remote::{combine, default_branch};
 use crate::repo::{Repo, Workspace};
+use crate::signoff::SignOff;
 use serde_json::json;
 use std::path::Path;
 
@@ -13,6 +14,7 @@ pub struct Args {
     pub from: String,
     pub into: Option<String>,
     pub message: Option<String>,
+    pub signoff: SignOff,
     /// The tip of the branch that the conflicts were looked at with.
     pub at: Option<String>,
     pub choice: Choice,
@@ -70,6 +72,7 @@ pub fn merge(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
         }
         None => format!("Merge {} into {branch}\n", args.from),
     };
+    let message = args.signoff.apply(&repo.git, &message)?;
     let done = combine(repo, &branch, &tip, &theirs, &message, |m| match &mine {
         Some((_, tree, _)) => settle(repo, m, tree, &args.choice, false),
         None if m.conflicts.is_empty() => Ok(Ok(m.tree.clone())),

@@ -6,19 +6,21 @@ use crate::files;
 use crate::git::{By, Expect, Git};
 use crate::net;
 use crate::repo::{Kind, Repo};
+use crate::signoff::SignOff;
 use crate::store;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub struct Init {
+    pub branch: String,
+    pub message: String,
+    pub signoff: SignOff,
+    pub allow_secrets: bool,
+}
+
 /// Make `dir` a repository that fit can work with, which takes a first commit.
-pub fn init(
-    cwd: &Path,
-    dir: Option<&Path>,
-    branch: &str,
-    message: &str,
-    allow_secrets: bool,
-) -> Result<Report> {
+pub fn init(cwd: &Path, dir: Option<&Path>, args: Init) -> Result<Report> {
     let dir = dir.map_or(cwd.to_path_buf(), |d| cwd.join(d));
     fs::create_dir_all(&dir)?;
     let dir = fs::canonicalize(dir)?;
@@ -44,7 +46,7 @@ pub fn init(
     }
     if git.open().is_err() {
         let mut options = store::RepositoryInitOptions::new();
-        options.initial_head(branch)?.external_template(true);
+        options.initial_head(&args.branch)?.external_template(true);
         store::Repository::init_opts(&dir, &options)?;
     }
     let repo = git.open()?;
@@ -56,7 +58,7 @@ pub fn init(
         .map(|e| String::from_utf8_lossy(&e.path).into_owned())
         .collect();
     secrets.retain(|path| looks_secret(path));
-    if !secrets.is_empty() && !allow_secrets {
+    if !secrets.is_empty() && !args.allow_secrets {
         // Once committed, they would stay in the history for everyone to read.
         return Err(Error::new(
             "likely_secrets",
@@ -69,7 +71,8 @@ pub fn init(
         .with(json!({ "files": secrets })));
     }
     let tree = index.write_tree_to(&repo)?.to_string();
-    let commit = git.commit_tree(&tree, &[], message, By::User)?;
+    let message = args.signoff.apply(&git, &args.message)?;
+    let commit = git.commit_tree(&tree, &[], &message, By::User)?;
     index.write()?;
     let head = repo.find_reference("HEAD")?;
     let head = head.symbolic_target()?.unwrap_or("HEAD").to_string();

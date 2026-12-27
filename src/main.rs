@@ -28,6 +28,7 @@ mod search;
 mod settings;
 mod setup;
 mod sign;
+mod signoff;
 mod sparse;
 mod store;
 mod tags;
@@ -47,6 +48,7 @@ use conflicts::Choice;
 use error::{Error, Result};
 use repo::{Outside, Repo, Workspace};
 use serde_json::json;
+use signoff::{SignOff, SignOffMerge};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -107,6 +109,8 @@ enum Cmd {
         branch: String,
         #[arg(short, long, default_value = "Initial commit")]
         message: String,
+        #[command(flatten)]
+        signoff: SignOff,
         /// Also commit files that look like keys or passwords
         #[arg(long)]
         allow_secrets: bool,
@@ -347,6 +351,8 @@ enum Cmd {
         target: Target,
         #[arg(short, long)]
         message: String,
+        #[command(flatten)]
+        signoff: SignOff,
         /// Refuse unless exactly these files passed checkpoint --verify
         #[arg(long)]
         verified: bool,
@@ -422,6 +428,8 @@ enum Cmd {
         into: Option<String>,
         #[arg(short, long)]
         message: Option<String>,
+        #[command(flatten)]
+        signoff: SignOffMerge,
         /// The target commit you merged with, as shown by `conflicts --with`
         #[arg(long, value_name = "COMMIT")]
         at: Option<String>,
@@ -459,6 +467,8 @@ Settings of fit, which options override:
   fit.verify        The command that `land` and `check` run
   fit.warm          Git-ignored paths to copy to new workspaces and checkouts for
                     tests, separated by commas
+  fit.signoff       true if `land`, `commit`, `merge` and `init` are to add a line
+                    Signed-off-by
   fit.authorEmail   Your address in the commits of `pr merge`
   fit.deleteBranch  true if `pr merge` is to delete the branch on GitHub")]
     Config {
@@ -475,6 +485,8 @@ Settings of fit, which options override:
     Commit {
         #[arg(short, long)]
         message: String,
+        #[command(flatten)]
+        signoff: SignOff,
         /// Even if a new file looks like it holds a key or a password
         #[arg(long)]
         allow_secrets: bool,
@@ -648,8 +660,17 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             dir,
             branch,
             message,
+            signoff,
             allow_secrets,
-        } => return setup::init(&cwd, dir.as_deref(), &branch, &message, allow_secrets),
+        } => {
+            let args = setup::Init {
+                branch,
+                message,
+                signoff,
+                allow_secrets,
+            };
+            return setup::init(&cwd, dir.as_deref(), args);
+        }
         Cmd::Clone {
             url,
             dir,
@@ -824,8 +845,9 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
         },
         Cmd::Commit {
             message,
+            signoff,
             allow_secrets,
-        } => tree::commit(&repo, &message, allow_secrets),
+        } => tree::commit(&repo, &message, signoff, allow_secrets),
         Cmd::Reset { to, branch } => tree::reset(&repo, &cwd, &to, branch),
         Cmd::Moves { branch, limit } => tree::moves(&repo, &cwd, branch, limit),
         Cmd::Abort => tree::abort(&repo),
@@ -892,6 +914,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
         Cmd::Land {
             target,
             message,
+            signoff,
             verified,
             verify,
             no_verify,
@@ -913,6 +936,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             }
             let args = Land {
                 message,
+                signoff,
                 hooks: !no_hooks,
                 verified,
                 verify,
@@ -974,6 +998,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             from,
             into,
             message,
+            signoff,
             at,
             choice,
             target,
@@ -995,6 +1020,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 from,
                 into,
                 message,
+                signoff: signoff.into(),
                 at,
                 choice,
                 workspace,

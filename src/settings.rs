@@ -12,10 +12,12 @@ use std::path::PathBuf;
 pub const VERIFY: &str = "fit.verify";
 /// Git-ignored paths to copy, separated by commas.
 pub const WARM: &str = "fit.warm";
+/// Whether to sign off the commits that you give a message for.
+pub const SIGNOFF: &str = "fit.signoff";
 pub const AUTHOR_EMAIL: &str = "fit.authorEmail";
 pub const DELETE_BRANCH: &str = "fit.deleteBranch";
 
-const ALL: [&str; 4] = [VERIFY, WARM, AUTHOR_EMAIL, DELETE_BRANCH];
+const ALL: [&str; 5] = [VERIFY, WARM, SIGNOFF, AUTHOR_EMAIL, DELETE_BRANCH];
 
 /// A misspelled setting would be ignored, and work would land untested.
 pub fn check_key(key: &str) -> Result<()> {

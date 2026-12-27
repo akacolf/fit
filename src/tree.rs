@@ -7,6 +7,7 @@ use crate::git::{By, Expect, Git, text};
 use crate::remote::branch_or_default;
 use crate::repo::{Repo, SharedIndex, Workspace};
 use crate::setup::{looks_secret, save_first};
+use crate::store;
 use crate::{files, hooks, inspect, sparse};
 use serde_json::{Value, json};
 use std::fs;
@@ -194,7 +195,7 @@ pub fn abort(repo: &Repo) -> Result<Report> {
         _ => here.commit_id("HEAD")?,
     };
     let target = r.find_object(crate::git::oid(&commit)?, None)?;
-    r.reset(&target, git2::ResetType::Hard, None)?;
+    r.reset(&target, store::ResetType::Hard, None)?;
     r.cleanup_state()?;
     let mut shown = format!(
         "gave up the {what}; the files are those of {}",

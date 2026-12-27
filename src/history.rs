@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::git::{oid, pathspecs};
-use git2::{Commit, DiffOptions, Oid, Repository, Tree};
+use crate::store::{self, Commit, DiffOptions, Oid, Repository, Tree};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::ffi::CString;
@@ -157,7 +157,7 @@ fn ends(repo: &Repository, range: &str) -> Result<(Vec<Oid>, Vec<Oid>)> {
     Ok((vec![resolve(repo, range)?], Vec::new()))
 }
 
-fn start(repo: &Repository, walk: &mut git2::Revwalk, range: &str) -> Result<()> {
+fn start(repo: &Repository, walk: &mut store::Revwalk, range: &str) -> Result<()> {
     let (tips, hidden) = ends(repo, range)?;
     for id in tips {
         walk.push(id)?;
@@ -173,7 +173,7 @@ pub fn describe(repo: &Repository, id: &str) -> Result<serde_json::Value> {
     let commit = repo.find_commit(oid(id)?)?;
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     let (author, committer) = (commit.author(), commit.committer());
-    let person = |who: &git2::Signature| serde_json::json!({ "name": text(who.name_bytes()), "email": text(who.email_bytes()) });
+    let person = |who: &store::Signature| serde_json::json!({ "name": text(who.name_bytes()), "email": text(who.email_bytes()) });
     let parents: Vec<String> = commit.parent_ids().map(|id| id.to_string()).collect();
     Ok(serde_json::json!({
         "id": id,

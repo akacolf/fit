@@ -5,6 +5,7 @@ use crate::error::{Error, Result};
 use crate::git::{Git, oid};
 use crate::queue::{remove, renew_all};
 use crate::repo::{Lock, Repo};
+use crate::store;
 use crate::verify::{Outcome, run_logged};
 use crate::{files, worktree};
 use serde_json::json;
@@ -227,7 +228,7 @@ impl Suspects {
     fn new(git: &Git, good: &str, bad: &str) -> Result<Self> {
         let history = git.with(|r| {
             let mut walk = r.revwalk()?;
-            walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::REVERSE)?;
+            walk.set_sorting(store::Sort::TOPOLOGICAL | store::Sort::REVERSE)?;
             walk.push(oid(bad)?)?;
             walk.hide(oid(good)?)?;
             let mut all = Vec::new();

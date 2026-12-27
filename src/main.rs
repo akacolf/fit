@@ -28,6 +28,7 @@ mod settings;
 mod setup;
 mod sign;
 mod sparse;
+mod store;
 mod tags;
 mod transport;
 mod tree;

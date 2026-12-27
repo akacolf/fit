@@ -18,6 +18,7 @@ use crate::crash::step;
 use crate::error::{Error, Result};
 use crate::git::{By, Git, oid, renew_file};
 use crate::repo::{Lock, Repo, Verify, Workspace};
+use crate::store;
 use crate::verify::{Outcome, run_logged};
 use crate::{files, worktree};
 use serde::{Deserialize, Serialize};
@@ -154,7 +155,7 @@ pub fn submit(repo: &Repo, request: &Request) -> Result<Answer> {
 /// Name of the lock for landing on `target`. Branch names can have slashes and
 /// be as long as a file name may be, or differ only in case, so use a hash.
 fn turn(target: &str) -> Result<String> {
-    let hash = git2::Oid::hash_object(git2::ObjectType::Blob, target.as_bytes())
+    let hash = store::Oid::hash_object(store::ObjectType::Blob, target.as_bytes())
         .map_err(|e| Error::new("git_failed", e.message()))?;
     Ok(format!("_queue-{hash}"))
 }

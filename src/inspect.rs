@@ -8,6 +8,7 @@ use crate::history;
 use crate::limit;
 use crate::remote::{branch_or_default, distance};
 use crate::repo::Repo;
+use crate::store;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -107,8 +108,8 @@ pub fn status(repo: &Repo) -> Result<Report> {
 }
 
 /// The files that differ from the newest commit, each with a letter for how.
-fn uncommitted(r: &git2::Repository) -> Result<Vec<(String, String)>> {
-    let mut options = git2::StatusOptions::new();
+fn uncommitted(r: &store::Repository) -> Result<Vec<(String, String)>> {
+    let mut options = store::StatusOptions::new();
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
@@ -118,7 +119,7 @@ fn uncommitted(r: &git2::Repository) -> Result<Vec<(String, String)>> {
     let mut all: Vec<_> = found
         .iter()
         .filter_map(|entry| {
-            use git2::Status as S;
+            use crate::store::Status as S;
             let s = entry.status();
             let any = |of: S| s.intersects(of);
             if s == S::WT_DELETED && files::left_out(&index, entry.path_bytes()) {

@@ -1,3 +1,4 @@
+use crate::store;
 use serde_json::{Value, json};
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -53,8 +54,8 @@ impl From<serde_json::Error> for Error {
     }
 }
 
-impl From<git2::Error> for Error {
-    fn from(e: git2::Error) -> Self {
+impl From<store::Error> for Error {
+    fn from(e: store::Error) -> Self {
         Error::new("git_failed", e.message())
     }
 }

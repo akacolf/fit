@@ -41,11 +41,12 @@ impl<'a> Site<'a> {
             path: home.join(&name),
             _in_use: repo.lock(&name)?,
         };
-        repo.git
-            .add_worktree(&site.path.to_string_lossy(), commit, &repo.root)?;
-        // Only now: from here on, git gives a new time to the files that differ between
-        // commits, and what was built from the others can be used again.
-        renew_all(&site.path)?;
+        let shown = site.path.to_string_lossy();
+        if repo.git.add_worktree(&shown, commit, &repo.root)? {
+            // Only now: from here on, git gives a new time to the files that differ
+            // between commits, and what was built from the others can be used again.
+            renew_all(&site.path)?;
+        }
         Ok(site)
     }
 

@@ -286,18 +286,20 @@ impl Git {
     }
 
     /// Create a working tree with the files of `commit`. `from` is one that may have
-    /// many of them already.
-    pub fn add_worktree(&self, path: &str, commit: &str, from: &Path) -> Result<()> {
+    /// many of them already. Says whether files were cloned from there: if so, they have
+    /// the times they have there, and not new ones.
+    pub fn add_worktree(&self, path: &str, commit: &str, from: &Path) -> Result<bool> {
         if let Some(plan) = clone::Plan::new(from, commit) {
             let empty = ["worktree", "add", "--quiet", "--detach", "--no-checkout"];
             self.run(&[&empty[..], &["--", path, commit]].concat())?;
             if plan.fill(&self.dir.join(path), commit).is_ok() {
-                return Ok(());
+                return Ok(true);
             }
             self.run(&["worktree", "remove", "--force", "--", path])?;
         }
         let whole = ["worktree", "add", "--quiet", "--detach", "--"];
-        self.run_parallel(&[&whole[..], &[path, commit]].concat())
+        self.run_parallel(&[&whole[..], &[path, commit]].concat())?;
+        Ok(false)
     }
 
     /// Run a git command that writes many files.

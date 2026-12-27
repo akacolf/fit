@@ -91,25 +91,32 @@ again. A trial fails if work is missing, a landing is stuck or `git fsck` compla
 
 ## Big repositories
 
-`scale --files 10000`, CPU seconds of fit and all it starts. One run of the script per
-version, on the same dual-core Mac with APFS while it was busy with other work, so only
-large differences mean anything, and elapsed times are left out.
+`scale --files 10000`, CPU seconds of fit and all it starts, on GitHub's `ubuntu-latest`
+and `macos-latest` runners on 2026-12-27. The median of three runs of the script per
+version, in turns on the same machine. Runners differ, so compare only within a system.
+The workflow `bench.yml`, started by hand, makes such a comparison.
 
-| Command | 0.4.0 | now |
-| --- | ---: | ---: |
-| `git worktree add`, for comparison | 4.4 | 4.5 |
-| `fit spawn` | 4.4 | 1.6 |
-| `fit save`, no change | 0.4 | 0.5 |
-| `fit checkpoint`, one edit | 0.5 | 0.5 |
-| `fit land` | 1.5 | 1.5 |
-| `git status` after `fit land` | 2.3 | 0.5 |
-| `fit sync` | 1.1 | 1.0 |
-| `fit land --verify`, first | 8.0 | 4.8 |
-| `fit land --verify`, later | 6.1 | 4.4 |
+| Command | Ubuntu, 0.4.0 | Ubuntu, now | macOS, 0.4.0 | macOS, now |
+| --- | ---: | ---: | ---: | ---: |
+| `git worktree add`, for comparison | 0.55 | 0.55 | 0.93 | 0.95 |
+| `fit spawn` | 0.55 | 0.55 | 0.92 | 0.24 |
+| `fit save`, no change | 0.05 | 0.05 | 0.05 | 0.04 |
+| `fit checkpoint`, one edit | 0.05 | 0.05 | 0.05 | 0.05 |
+| `fit land` | 0.10 | 0.11 | 0.12 | 0.13 |
+| `git status` after `fit land` | 0.14 | 0.03 | 0.24 | 0.04 |
+| `fit sync`, the first | 0.24 | 0.35 | 0.29 | 0.08 |
+| `git status` after `fit sync` | 0.15 | 0.03 | 0.23 | 0.04 |
+| `fit land --verify`, first | 1.13 | 1.10 | 1.46 | 1.18 |
+| `fit land --verify`, later | 0.62 | 0.69 | 0.81 | 1.06 |
 
-`spawn` and the first `land --verify` clone directories of the main working tree, which
-only works on macOS. On Linux git writes all files, as before. The more files are edited or ignored in
-the main working tree's directories, the less can be cloned.
+- `spawn` and the first `land --verify` clone directories of the main working tree, which
+  only works on macOS. On Linux git writes all files, as before. The more files are edited
+  or ignored in the main working tree's directories, the less can be cloned.
+- Git reads files again that are as new as its index. After a spawn, that can be all of
+  them, once. 0.4.0 left this to the next `git status`; now the first `sync` does it, so
+  the two belong together. Later syncs take 0.07 on Ubuntu in both versions.
+- A later `land --verify` takes more CPU time here than in 0.4.0. The time that passes
+  is about the same: 0.57 and 0.55 seconds on Ubuntu, 0.83 and 0.92 on macOS.
 
 Saving still looks at every file, so it takes longer the more files there are.
 

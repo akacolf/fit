@@ -2435,6 +2435,8 @@ fn cloned_files_are_tested_with_new_times() {
     let s = Sandbox::with_many_files();
     let ws = s.spawn("one");
     write(&ws, "n.txt", "n");
+    // So that git writes some directories and the others are cloned.
+    write(&s.repo, "d1/e1/5", "X 5\n");
     let built = s.repo.with_file_name("built");
     fs::write(&built, "").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1100));
@@ -2501,6 +2503,23 @@ fn if_cloning_fails_halfway_git_writes_the_files() {
     assert_eq!(read(&ws, "d2/e20/99"), "20 99\n");
     assert_eq!(fit(&ws, &["checkpoint"])["created"], false);
     assert_eq!(git(&s.repo, &["worktree", "list"]).lines().count(), 2);
+
+    // The same for a test checkout, whose files must all be new.
+    write(&ws, "n.txt", "n");
+    let built = s.repo.with_file_name("built");
+    fs::write(&built, "").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let rebuilds = format!(
+        "test $(find d0 d1 d2 -type f -newer '{}' | wc -l) = 2100",
+        built.display()
+    );
+    let out = fit_command(&ws, &["land", "-m", "n", "--verify", &rebuilds])
+        .env("FIT_FAIL_AT", "clone")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    // The main tree, the workspace and the one test checkout that is kept.
+    assert_eq!(git(&s.repo, &["worktree", "list"]).lines().count(), 3);
 }
 
 #[test]

@@ -602,7 +602,8 @@ pub fn reset(repo: &Repository, commit: Oid, ignored: bool) -> Result<()> {
     }
     repo.set_head_detached(commit)?;
     index.write()?;
-    hooks::run(repo, "post-checkout", &[&old, &commit.to_string(), "1"], "").map(drop)
+    hooks::tell(repo, "post-checkout", &[&old, &commit.to_string(), "1"], "");
+    Ok(())
 }
 
 /// Remove what is not in the index.

@@ -927,6 +927,34 @@ fn hooks_have_a_say_in_commits() {
 }
 
 #[test]
+fn a_hook_that_cannot_run_afterwards_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new();
+    for name in ["post-merge", "post-commit", "post-checkout"] {
+        let file = s.repo.join(".git/hooks").join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "#!/no/such/program\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let ws = s.spawn("one");
+    for verify in [&[][..], &["--verify", "true"]] {
+        write(&ws, "n.txt", &format!("{}\n", verify.len()));
+        let out = fit(&ws, &[&["land", "-m", "x"], verify].concat());
+        assert_eq!(out["landed"], true);
+        assert_eq!(out["warning"], Value::Null);
+        assert_eq!(git(&s.repo, &["rev-parse", "main"]), out["commit"]);
+        assert_eq!(fit(&ws, &["status"])["behind"], 0);
+    }
+    write(&s.repo, "a.txt", "new\n");
+    assert_eq!(fit(&s.repo, &["commit", "-m", "x"])["created"], true);
+    fit(&s.repo, &["branch", "side"]);
+    fit(&s.repo, &["switch", "side"]);
+    let out = command(&s.repo, &["switch", "main"]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("warning: could not run the hook"), "{said}");
+}
+
+#[test]
 fn hooks_have_a_say_in_landings() {
     for verify in [&[][..], &["--verify", "true"]] {
         let s = Sandbox::new();

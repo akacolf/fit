@@ -87,7 +87,7 @@ pub fn commit(repo: &Repo, message: &str, allow_secrets: bool) -> Result<Report>
     let tree = index.write_tree_to(&r)?.to_string();
     let id = here.commit_tree(&tree, &[&tip], &message, By::User)?;
     here.update_ref(&format!("refs/heads/{branch}"), &id, Expect::Id(&tip))?;
-    hooks::run(&r, "post-commit", &[], "")?;
+    hooks::tell(&r, "post-commit", &[], "");
     let names: Vec<String> = here
         .changes(&tip, &id)?
         .into_iter()

@@ -443,7 +443,8 @@ impl Repo {
                 }
                 drop((from, to));
                 shared.finish()?;
-                hooks::run(&Git::at(&dir).open()?, "post-merge", &["0"], "").map(drop)
+                hooks::tell(&Git::at(&dir).open()?, "post-merge", &["0"], "");
+                Ok(())
             }
             None => {
                 let name = format!("refs/heads/{branch}");
@@ -470,7 +471,8 @@ impl Repo {
         there.set_head(&format!("refs/heads/{branch}"))?;
         shared.finish()?;
         let there = Git::at(dir).open()?;
-        hooks::run(&there, "post-checkout", &[&old, commit, "1"], "").map(drop)
+        hooks::tell(&there, "post-checkout", &[&old, commit, "1"], "");
+        Ok(())
     }
 
     // --- landings

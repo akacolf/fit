@@ -641,16 +641,16 @@ pub fn add_all(repo: &Repository) -> Result<bool> {
 }
 
 /// Make a working tree hold exactly the files of `commit`, whatever was done to them, and
-/// check it out there. Also removes untracked files, and with `ignored` those that are
-/// ignored.
-pub fn reset(repo: &Repository, commit: Oid, ignored: bool) -> Result<()> {
+/// check it out there. Also removes untracked files other than those in `keep`, and with
+/// `ignored` those that are ignored.
+pub fn reset(repo: &Repository, commit: Oid, ignored: bool, keep: &[PathBuf]) -> Result<()> {
     let top = top_of(repo)?;
     let old = repo.head().and_then(|h| h.peel_to_commit());
     let old = old.map_or("0".repeat(commit.to_string().len()), |c| c.id().to_string());
     let mut index = repo.index()?;
     index.read(false)?;
     index.read_tree(&repo.find_commit(commit)?.tree()?)?;
-    clean(repo, &index, ignored)?;
+    clean(repo, &index, ignored, keep)?;
     let mut options = DiffOptions::new();
     options.include_typechange(true);
     let mut wrong = Vec::new();
@@ -672,8 +672,8 @@ pub fn reset(repo: &Repository, commit: Oid, ignored: bool) -> Result<()> {
     Ok(())
 }
 
-/// Remove what is not in the index.
-pub fn clean(repo: &Repository, index: &Index, ignored: bool) -> Result<()> {
+/// Remove what is not in the index, nor at one of the paths in `keep`.
+pub fn clean(repo: &Repository, index: &Index, ignored: bool, keep: &[PathBuf]) -> Result<()> {
     let mut files = HashSet::new();
     let mut dirs = HashSet::new();
     for entry in index.iter() {
@@ -691,6 +691,7 @@ pub fn clean(repo: &Repository, index: &Index, ignored: bool) -> Result<()> {
         dir: &Path,
         (files, dirs): (&HashSet<PathBuf>, &HashSet<PathBuf>),
         ignored: bool,
+        keep: &[PathBuf],
     ) -> Result<()> {
         for found in fs::read_dir(top.join(dir))? {
             let found = found?;
@@ -701,10 +702,10 @@ pub fn clean(repo: &Repository, index: &Index, ignored: bool) -> Result<()> {
             }
             let is_dir = found.file_type()?.is_dir();
             if is_dir && dirs.contains(&path) {
-                go(repo, top, &path, (files, dirs), ignored)?;
+                go(repo, top, &path, (files, dirs), ignored, keep)?;
                 continue;
             }
-            if !ignored && repo.is_path_ignored(&path)? {
+            if keep.contains(&path) || (!ignored && repo.is_path_ignored(&path)?) {
                 continue;
             }
             if !is_dir {
@@ -713,7 +714,7 @@ pub fn clean(repo: &Repository, index: &Index, ignored: bool) -> Result<()> {
                 fs::remove_dir_all(found.path())?;
             } else {
                 // Something in it may be ignored.
-                go(repo, top, &path, (files, dirs), ignored)?;
+                go(repo, top, &path, (files, dirs), ignored, keep)?;
                 let _ = fs::remove_dir(found.path());
             }
         }
@@ -725,6 +726,7 @@ pub fn clean(repo: &Repository, index: &Index, ignored: bool) -> Result<()> {
         Path::new(""),
         (&files, &dirs),
         ignored,
+        keep,
     )
 }
 

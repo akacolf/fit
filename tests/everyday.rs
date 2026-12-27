@@ -1075,6 +1075,54 @@ fn what_git_left_unfinished_can_be_given_up() {
 }
 
 #[test]
+fn giving_up_a_merge_keeps_what_was_there_before_it() {
+    let s = Sandbox::new();
+    git(&s.repo, &["switch", "-q", "-c", "side"]);
+    commit(&s.repo, "new.txt", "new\n");
+    commit(&s.repo, "a.txt", "side\n");
+    git(&s.repo, &["switch", "-q", "main"]);
+    commit(&s.repo, "a.txt", "older\n");
+    let main = commit(&s.repo, "a.txt", "main\n");
+    // One that fit does not look after, so nothing there is saved first.
+    let other = s.repo.with_file_name("other");
+    let shown = other.to_str().unwrap();
+    git(&s.repo, &["worktree", "add", "-q", "-b", "other", shown]);
+    let stuck = |dir: &Path, args: &[&str]| {
+        let mut cmd = Command::new("git");
+        let out = cmd.arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(!out.status.success(), "{args:?} should conflict");
+    };
+
+    for dir in [&s.repo, &other] {
+        // With two commits, the first has been picked when the second conflicts.
+        for args in [
+            &["merge", "side"][..],
+            &["cherry-pick", "side~1", "side"],
+            &["revert", "HEAD~1"],
+        ] {
+            write(dir, "b.txt", "precious\n");
+            stuck(dir, args);
+            let brought = dir.join("new.txt").exists();
+            assert_eq!(brought, args[0] != "revert", "{args:?}");
+            assert_eq!(fit(dir, &["abort"])["commit"], main);
+            assert!(!dir.join("new.txt").exists());
+            assert_eq!(git(dir, &["rev-parse", "HEAD"]), main);
+            assert_eq!(read(dir, "b.txt"), "precious\n");
+            assert_eq!(read(dir, "a.txt"), "main\n");
+            assert_eq!(git(dir, &["status", "--porcelain"]), " M b.txt");
+            fit_err(dir, &["abort"], "nothing_in_progress");
+        }
+    }
+
+    // What the merge brought was edited since, and nobody has saved that.
+    stuck(&other, &["merge", "side"]);
+    write(&other, "new.txt", "edited\n");
+    fit_err(&other, &["abort"], "target_busy");
+    assert_eq!(read(&other, "new.txt"), "edited\n");
+    assert_eq!(fit(&other, &["status"])["in_progress"], "merge");
+}
+
+#[test]
 fn files_and_lines_can_be_found() {
     let s = Sandbox::new();
     fs::create_dir(s.repo.join("src")).unwrap();

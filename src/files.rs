@@ -367,7 +367,7 @@ fn check_names<'a>(repo: &Repository, all: impl Iterator<Item = &'a IndexEntry>)
 }
 
 /// Remove a file, and the directories that are empty then.
-fn remove_file(top: &Path, path: &Path) -> Result<()> {
+pub fn remove_file(top: &Path, path: &Path) -> Result<()> {
     let full = top.join(path);
     match fs::symlink_metadata(&full) {
         // A submodule. Git leaves its files, too.
@@ -692,13 +692,13 @@ pub fn fill(repo: &Repository, commit: Oid, known: &[IndexEntry]) -> Result<()> 
 }
 
 /// Write files of the index that are absent on purpose, and note that they are here.
-pub fn bring(repo: &Repository, paths: &[String]) -> Result<()> {
+pub fn bring(repo: &Repository, paths: &[impl AsRef<Path>]) -> Result<()> {
     let top = top_of(repo)?;
     let mut index = repo.index()?;
     index.read(false)?;
     let wanted: Vec<_> = paths
         .iter()
-        .filter_map(|p| index.get_path(Path::new(p), 0))
+        .filter_map(|p| index.get_path(p.as_ref(), 0))
         .map(|e| new_entry(e.path, e.id, e.mode))
         .collect();
     for entry in write_all(repo, &top, wanted)? {

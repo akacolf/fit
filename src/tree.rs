@@ -10,8 +10,11 @@ use crate::setup::{looks_secret, save_first};
 use crate::store;
 use crate::{files, hooks, inspect, sparse};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 /// Commit everything that changed in the main working tree.
 pub fn commit(repo: &Repo, message: &str, allow_secrets: bool) -> Result<Report> {
@@ -192,15 +195,26 @@ pub fn abort(repo: &Repo) -> Result<Report> {
             }
             start
         }
-        _ => here.commit_id("HEAD")?,
+        _ => match before_picks(&r)?.filter(|_| what != "merge") {
+            Some(start) => start,
+            None => here.commit_id("HEAD")?,
+        },
     };
-    let target = r.find_object(crate::git::oid(&commit)?, None)?;
-    r.reset(&target, store::ResetType::Hard, None)?;
+    if what == "rebase" {
+        let target = r.find_object(crate::git::oid(&commit)?, None)?;
+        r.reset(&target, store::ResetType::Hard, None)?;
+    } else {
+        take_back(&r, &commit, saved.is_some())?;
+    }
     r.cleanup_state()?;
-    let mut shown = format!(
-        "gave up the {what}; the files are those of {}",
-        short(&commit)
-    );
+    // libgit2 does not find these where git has them in a linked working tree.
+    for name in ["CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+        match fs::remove_file(r.path().join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    let mut shown = format!("gave up the {what}; back at {}", short(&commit));
     if saved.is_some() {
         shown += "\n  to get back what was here: fit undo --main";
     }
@@ -211,6 +225,64 @@ pub fn abort(repo: &Repo) -> Result<Report> {
         json!({ "aborted": what, "commit": commit, "saved": saved, "put_aside": stashed }),
         shown,
     )
+}
+
+/// Where a row of cherry-picks or reverts began, if there is one that was not finished.
+fn before_picks(r: &store::Repository) -> Result<Option<String>> {
+    let read = |name: &str| {
+        let text = fs::read_to_string(r.path().join("sequencer").join(name)).ok()?;
+        crate::git::oid(text.trim()).ok()
+    };
+    let head = r.head()?.peel_to_commit()?.id();
+    // Like git, do not go back over commits that something else made meanwhile.
+    let safe = read("abort-safety") == Some(head);
+    Ok(read("head").filter(|_| safe).map(|id| id.to_string()))
+}
+
+/// Go back to `target`, changing only the files that a merge changed. Edits to others were
+/// there before it, and like git's `reset --merge` this keeps them.
+fn take_back(r: &store::Repository, commit: &str, saved: bool) -> Result<()> {
+    let target = r.find_object(crate::git::oid(commit)?, None)?;
+    let tree = target.peel_to_tree()?;
+    let index = r.index()?;
+    let paths = |diff: store::Diff| -> Vec<PathBuf> {
+        let found = diff.deltas().filter_map(|d| {
+            let path = d.new_file().path_bytes().or(d.old_file().path_bytes())?;
+            Some(PathBuf::from(OsStr::from_bytes(path)))
+        });
+        found.collect()
+    };
+    let merged: BTreeSet<PathBuf> = paths(r.diff_tree_to_index(Some(&tree), Some(&index), None)?)
+        .into_iter()
+        .collect();
+    // A file in conflict holds nothing but the merge, but others can have been edited since.
+    let edited: Vec<String> = paths(r.diff_index_to_workdir(Some(&index), None)?)
+        .into_iter()
+        .filter(|path| merged.contains(path) && index.get_path(path, 0).is_some())
+        .map(|path| path.display().to_string())
+        .collect();
+    if !saved && !edited.is_empty() {
+        return Err(Error::new(
+            "target_busy",
+            format!(
+                "nothing was changed: these have edits that are not saved: {}",
+                edited.join(", ")
+            ),
+        )
+        .with(json!({ "files": edited })));
+    }
+    drop(index);
+    r.reset(&target, store::ResetType::Mixed, None)?;
+    let top = r.workdir().unwrap_or(r.path());
+    let mut there = Vec::new();
+    for path in merged {
+        if tree.get_path(&path).is_ok() {
+            there.push(path);
+        } else {
+            files::remove_file(top, &path)?;
+        }
+    }
+    files::bring(r, &there)
 }
 
 pub struct Only {

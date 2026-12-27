@@ -130,11 +130,11 @@ Elsewhere, they are about the one that is checked out.
 - If the two sides conflict, `pull` changes nothing, exits with 3 and the code
   `pull_conflict`, and says which `git merge` to run. `fit conflicts` is not for this.
 - `pull <branch>` also gets a branch that only the remote has.
+- For ssh, use an agent or a key without a passphrase, and connect to a new host
+  once by hand: fit fails instead of asking.
 - `branch <name> --delete` only deletes your copy, not the one on the remote. It
   refuses if the branch is in use, or if no other branch has all its commits. After
   a squash or rebase merge that is the case, because those make new commits.
-- For ssh, use an agent or a key without a passphrase, and connect to a new host
-  once by hand: fit fails instead of asking.
 
 ## Never losing work
 

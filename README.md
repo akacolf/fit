@@ -94,6 +94,7 @@ fit drop                              # remove the workspace, keep its history
 | `conflicts` | Show the base, both sides and a marked-up merge of every conflicting file. |
 | `resolve` | Sync, keeping your version of the files you merged by hand. |
 | `land` | Squash the workspace into one commit. `--verify` tests the merged result first; `--verified` accepts an earlier passing `checkpoint --verify` on the same files. |
+| `check [<branch>]` | Test a branch as it is. If it fails, find the commit that broke it. |
 | `why <file>:<line>` | Show the commit, agent, model, prompt and test run behind a line. |
 | `bisect --good <commit> --run <command>` | Find the commit that broke something, in a checkout of its own. |
 | `branch [<name>]` | Create a branch, `--from` any commit; also `--rename` and `--delete`. Without a name, list branches and how far they are from the remote. |
@@ -168,6 +169,28 @@ fit spawn search --only services/search --only libs/query
 `git config core.fsmonitor true` makes git's file monitor tell which files changed,
 which makes `checkpoint`, `list` and `git status` cheaper in big workspaces. Git runs
 one background process per workspace for it.
+
+### When there are too many to test first
+
+`land --verify` tests changes that arrive together in one run, but each still waits
+for that run, and every bad change costs a few more. If changes arrive much faster
+than the tests run, land them at once and test the branch afterwards, over and over:
+
+```sh
+fit land -m "Add login form"                        # agents: no waiting
+fit check main --verify "npm test" --warm node_modules   # one place, in a loop
+```
+
+- `check` tests the newest commit in a checkout of its own. Landings go on meanwhile.
+- It remembers the newest commit that passed this command. If a later one fails, it
+  halves the commits in between until it knows which one broke it: 1000 landings take
+  about 10 runs. `error.details.culprit` has the commit, workspace and agent.
+- The first time, there may be no such commit: name one with `--good`.
+- To search between two commits you know, once, use `fit bisect`.
+- It exits with 4 if the branch fails and changes nothing, so undoing or repairing the
+  culprit is up to you. If several commits are broken, it finds one of them.
+- The branch can be broken for a while. Whatever ships from it should use a commit that
+  passed: `commit` if it passed, or else `error.details.last_good`.
 
 ## Branches and remotes
 

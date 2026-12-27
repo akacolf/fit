@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// What an object is, and its content.
 pub type Object = (ObjectType, Arc<Vec<u8>>);
@@ -34,8 +34,22 @@ const CACHE_SIZE: usize = 32 << 20;
 pub struct Objects {
     dirs: Vec<PathBuf>,
     format: ObjectFormat,
-    packs: Mutex<Vec<Arc<Pack>>>,
+    /// The one used last comes first, as the next object is often there too.
+    packs: Mutex<Vec<Listed>>,
     bases: Mutex<Bases>,
+}
+
+/// A pack that is there. Most are never needed, so they are opened late.
+struct Listed {
+    /// Of the index.
+    path: PathBuf,
+    state: State,
+}
+
+enum State {
+    New,
+    Open(Arc<Pack>),
+    Unusable,
 }
 
 #[derive(Default)]
@@ -77,11 +91,8 @@ impl Objects {
     }
 
     fn look(&self, id: Oid) -> Read<Object> {
-        let packs = lock(&self.packs).clone();
-        for pack in packs {
-            if let Some(at) = pack.find(id.as_bytes())? {
-                return self.unpack(&pack, at);
-            }
+        if let Some((pack, at)) = self.in_packs(id)? {
+            return self.unpack(&pack, at);
         }
         let hex = id.to_string();
         for dir in &self.dirs {
@@ -94,24 +105,58 @@ impl Objects {
         Err(Missing)
     }
 
-    /// Open packs that are new. Says whether there were any.
+    /// The pack that has the object, and where.
+    fn in_packs(&self, id: Oid) -> Read<Option<(Arc<Pack>, usize)>> {
+        let mut packs = lock(&self.packs);
+        for i in 0..packs.len() {
+            let listed = &mut packs[i];
+            if matches!(listed.state, State::New) {
+                listed.state = match Pack::open(&listed.path, self.format) {
+                    Some(pack) => State::Open(Arc::new(pack)),
+                    None => State::Unusable,
+                };
+            }
+            let State::Open(pack) = &listed.state else {
+                continue;
+            };
+            // Another pack may have what is in an index without its pack.
+            if let Some(at) = pack.find(id.as_bytes())?
+                && pack.data().is_some()
+            {
+                let found = (pack.clone(), at);
+                packs[..=i].rotate_right(1);
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// List packs that are new, the newest first. Says whether there were any.
     fn find_packs(&self) -> bool {
         let mut packs = lock(&self.packs);
-        let before = packs.len();
+        let mut new = Vec::new();
         for dir in &self.dirs {
             let Ok(entries) = fs::read_dir(dir.join("pack")) else {
                 continue;
             };
-            for path in entries.flatten().map(|e| e.path()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
                 if path.extension().is_some_and(|e| e == "idx")
-                    && !packs.iter().any(|p| p.path == path)
-                    && let Some(pack) = Pack::open(path, self.format)
+                    && !packs.iter().any(|p| p.path.as_os_str() == path.as_os_str())
                 {
-                    packs.push(Arc::new(pack));
+                    let changed = entry.metadata().and_then(|m| m.modified()).ok();
+                    new.push((changed, path));
                 }
             }
         }
-        packs.len() > before
+        new.sort_by(|a, b| b.cmp(a));
+        let any = !new.is_empty();
+        let new = new.into_iter().map(|(_, path)| Listed {
+            path,
+            state: State::New,
+        });
+        packs.splice(..0, new);
+        any
     }
 
     fn unpack(&self, pack: &Pack, at: usize) -> Read<Object> {
@@ -166,6 +211,15 @@ impl Objects {
             bases.size += size;
         }
     }
+}
+
+/// How many packs a directory such as `.git/objects` has.
+pub fn packs_in(dir: &Path) -> usize {
+    let entries = fs::read_dir(dir.join("pack")).into_iter().flatten();
+    entries
+        .flatten()
+        .filter(|e| e.file_name().as_bytes().ends_with(b".idx"))
+        .count()
 }
 
 /// The directory, and those that it names as further places to look.
@@ -236,7 +290,8 @@ struct Pack {
     /// Of the index.
     path: PathBuf,
     index: Mapped,
-    data: Mapped,
+    /// The pack itself, once it is needed. `None` if it is not the one of the index.
+    data: OnceLock<Option<Mapped>>,
     count: usize,
     /// How long an id is.
     width: usize,
@@ -262,14 +317,13 @@ fn number(bytes: &[u8], at: usize) -> Option<usize> {
 }
 
 impl Pack {
-    /// `None` if the index or the pack is not as it should be.
-    fn open(path: PathBuf, format: ObjectFormat) -> Option<Self> {
+    /// `None` if the index is not as it should be.
+    fn open(path: &Path, format: ObjectFormat) -> Option<Self> {
         let width = match format {
             ObjectFormat::Sha256 => 32,
             _ => 20,
         };
-        let index = Mapped::open(&path)?;
-        let data = Mapped::open(&path.with_extension("pack"))?;
+        let index = Mapped::open(path)?;
         let old = !index.starts_with(b"\xfftOc");
         if !old && number(&index, 4)? != 2 {
             return None;
@@ -293,20 +347,30 @@ impl Pack {
         if index.len() < least || index.len() > most {
             return None;
         }
-        // The pack has to be the one that the index is about.
-        let same = data.len() >= 12 + width
-            && data.starts_with(b"PACK")
-            && matches!(number(&data, 4)?, 2 | 3)
-            && number(&data, 8)? == count
-            && data[data.len() - width..] == index[index.len() - 2 * width..index.len() - width];
-        same.then_some(Self {
-            path,
+        Some(Self {
+            path: path.to_path_buf(),
             index,
-            data,
+            data: OnceLock::new(),
             count,
             width,
             old,
         })
+    }
+
+    fn data(&self) -> Option<&[u8]> {
+        let data = self.data.get_or_init(|| {
+            let (index, width) = (&self.index, self.width);
+            let data = Mapped::open(&self.path.with_extension("pack"))?;
+            // It has to be the one that the index is about.
+            let same = data.len() >= 12 + width
+                && data.starts_with(b"PACK")
+                && matches!(number(&data, 4)?, 2 | 3)
+                && number(&data, 8)? == self.count
+                && data[data.len() - width..]
+                    == index[index.len() - 2 * width..index.len() - width];
+            same.then_some(data)
+        });
+        data.as_deref()
     }
 
     /// Where an object is in the pack.
@@ -359,8 +423,8 @@ impl Pack {
 
     /// All from this place to the end of the objects.
     fn after(&self, at: usize) -> Read<&[u8]> {
-        self.data
-            .get(at..self.data.len() - self.width)
+        let data = self.data().ok_or(Damaged("a pack is missing"))?;
+        data.get(at..data.len() - self.width)
             .ok_or(Damaged("a pack is too short"))
     }
 
@@ -835,6 +899,41 @@ mod tests {
         assert_eq!(ours.read(id).unwrap().0, ObjectType::Commit);
         let absent = Oid::from_str(&"1".repeat(40)).unwrap();
         assert_eq!(ours.read(absent), Err(Missing));
+    }
+
+    #[test]
+    fn every_pack_is_searched() {
+        let dir = sample("sha1");
+        let packs = dir.path().join(".git/objects/pack");
+        let names = |end: &str| -> Vec<PathBuf> {
+            let all = fs::read_dir(&packs).unwrap().map(|e| e.unwrap().path());
+            all.filter(|p| p.extension().is_some_and(|e| e == end))
+                .collect()
+        };
+        git(dir.path(), &["repack", "-dq"]);
+        let first = names("idx");
+        for i in 0..3 {
+            fs::write(dir.path().join("small"), format!("again {i}")).unwrap();
+            git(dir.path(), &["commit", "-aqm", "again"]);
+            git(dir.path(), &["repack", "-dq"]);
+        }
+        assert_eq!(names("idx").len(), 4);
+        assert_eq!(packs_in(&dir.path().join(".git/objects")), 4);
+        let (count, ..) = compare(dir.path());
+
+        // An index whose pack is gone does not hide the same objects elsewhere.
+        let r = Repository::open(dir.path()).unwrap();
+        let id = r.revparse_single("HEAD~3").unwrap().id();
+        let ours = Objects::at(&dir.path().join(".git/objects"), r.object_format());
+        let pack = first[0].with_extension("pack");
+        let copy = packs.join("pack-copy.pack");
+        fs::copy(&pack, &copy).unwrap();
+        fs::copy(&first[0], copy.with_extension("idx")).unwrap();
+        fs::remove_file(&pack).unwrap();
+        assert_eq!(ours.read(id).unwrap().0, ObjectType::Commit);
+        // While a repository is open, libgit2 counts the pack that is gone.
+        drop(r);
+        assert_eq!(compare(dir.path()).0, count);
     }
 
     #[test]

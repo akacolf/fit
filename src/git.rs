@@ -30,9 +30,14 @@ pub struct Git {
     /// Open repositories that nobody uses right now. A libgit2 repository is for one
     /// thread at a time, and commands look at many workspaces at once.
     pool: Mutex<Vec<Repository>>,
-    /// `None` if the objects are not where they usually are.
+    /// `None` if libgit2 is to read them all.
     objects: OnceLock<Option<Objects>>,
 }
+
+/// With more packs than this, libgit2 reads the objects. It lists all packs whenever it
+/// opens a repository, which it still does to find refs, and with many of them a second
+/// list takes longer than we save. Git packs anew when there are more than 50.
+const MOST_PACKS: usize = 50;
 
 /// What a ref must hold for an update to go ahead.
 #[derive(Clone, Copy)]
@@ -529,7 +534,8 @@ impl Git {
                         .iter()
                         .any(|name| std::env::var_os(name).is_some());
                     let dir = r.commondir().join("objects");
-                    Ok((!moved).then(|| Objects::at(&dir, r.object_format())))
+                    let ours = !moved && objects::packs_in(&dir) <= MOST_PACKS;
+                    Ok(ours.then(|| Objects::at(&dir, r.object_format())))
                 })?;
                 self.objects.get_or_init(|| found)
             }

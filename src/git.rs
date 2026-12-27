@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 /// The git to run. On macOS, `/usr/bin/git` is a launcher that looks up the real
@@ -160,7 +160,10 @@ impl Git {
         for var in REDIRECTING_VARS {
             cmd.env_remove(var);
         }
-        cmd.env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0");
+        // Nobody is there to answer a question or to close an editor.
+        cmd.env("LC_ALL", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_EDITOR", "true");
         if let Some(index) = &self.index {
             cmd.env("GIT_INDEX_FILE", index);
         }
@@ -261,6 +264,29 @@ impl Git {
 
     /// Like `output`, for commands that talk to a remote.
     pub fn remote_output(&self, args: &[&str]) -> Result<Output> {
+        self.networked(args, Stdio::null())
+    }
+
+    /// Run any git command for the user, who may be piping something into it.
+    pub fn pass_through(&self, args: &[&str]) -> Result<Output> {
+        self.networked(args, Stdio::inherit())
+    }
+
+    /// The same, with the output going where that of fit goes.
+    pub fn pass_through_shown(&self, args: &[&str]) -> Result<ExitStatus> {
+        self.network_command(args)?
+            .status()
+            .map_err(|e| Error::new("git_missing", format!("could not run git: {e}")))
+    }
+
+    fn networked(&self, args: &[&str], stdin: Stdio) -> Result<Output> {
+        self.network_command(args)?
+            .stdin(stdin)
+            .output()
+            .map_err(|e| Error::new("git_missing", format!("could not run git: {e}")))
+    }
+
+    fn network_command(&self, args: &[&str]) -> Result<Command> {
         let mut cmd = self.command(args);
         // Like GIT_TERMINAL_PROMPT, but for ssh: fail instead of asking for a
         // passphrase or about an unknown host. Leave any ssh of the user's own.
@@ -271,15 +297,24 @@ impl Git {
         if !chosen {
             cmd.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
         }
-        cmd.stdin(Stdio::null())
-            .output()
-            .map_err(|e| Error::new("git_missing", format!("could not run git: {e}")))
+        Ok(cmd)
     }
 
     /// Run a command that talks to a remote, and require success.
     pub fn remote(&self, args: &[&str]) -> Result<()> {
         let out = self.remote_output(args)?;
         check(args, &out).map_err(|e| Error::new("remote_failed", e.message))
+    }
+
+    /// Ask git's credential helpers for a sign-in, without letting any of them
+    /// open a window or a browser.
+    pub fn credential(&self, asked: &[u8]) -> Result<String> {
+        let args = ["-c", "core.askPass=", "credential", "fill"];
+        let mut cmd = self.command(&args);
+        cmd.env("GCM_INTERACTIVE", "never")
+            .env_remove("GIT_ASKPASS")
+            .env_remove("SSH_ASKPASS");
+        feed(cmd, &args, asked)
     }
 
     pub fn succeeds(&self, args: &[&str]) -> Result<bool> {
@@ -603,6 +638,68 @@ impl Git {
             .collect())
     }
 
+    /// Every file at or below a path in a tree, or in all of it, as mode, object id and path.
+    pub fn files_under(&self, tree: &str, path: &str) -> Result<Vec<(String, String, String)>> {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            tree,
+            "--",
+        ];
+        // An empty one, for everything, is not a path to git.
+        args.extend(Some(path).filter(|p| !p.is_empty()));
+        let out = self.output(&args)?;
+        check(&args, &out)?;
+        Ok(split_nul(&out.stdout)
+            .iter()
+            .filter_map(|line| {
+                let (info, path) = line.split_once('\t')?;
+                let mut words = info.split(' ');
+                let mode = words.next()?.to_string();
+                Some((mode, words.nth(1)?.to_string(), path.to_string()))
+            })
+            .collect())
+    }
+
+    /// The files that differ, each with git's letter for how: `A`, `M`, `D` or `T`.
+    pub fn changes(&self, from: &str, to: &str) -> Result<Vec<(String, String)>> {
+        let args = [
+            "diff-tree",
+            "-r",
+            "--name-status",
+            "--no-renames",
+            "-z",
+            from,
+            to,
+        ];
+        let out = self.output(&args)?;
+        check(&args, &out)?;
+        Ok(split_nul(&out.stdout)
+            .chunks_exact(2)
+            .map(|pair| (pair[0].clone(), pair[1].clone()))
+            .collect())
+    }
+
+    /// The files of the commit before this one, or none for the very first.
+    pub fn tree_before(&self, commit: &str) -> Result<String> {
+        if let Ok(parent) = self.commit_id(&format!("{commit}^1")) {
+            return self.tree_of(&parent);
+        }
+        // In a shallow clone, a commit can only seem to be the first.
+        if self.run(&["rev-parse", "--is-shallow-repository"])? == "true" {
+            return Err(Error::new(
+                "shallow_clone",
+                format!(
+                    "the commit before {commit} is not in this shallow clone; run: fit git fetch --unshallow"
+                ),
+            ));
+        }
+        self.run_with(&["mktree"], b"")
+    }
+
     pub fn changed_files(&self, from: &str, to: &str) -> Result<Vec<String>> {
         let found = self.fast(|r| {
             let tree = |rev: &str| r.find_object(Oid::from_str(rev)?, None)?.peel_to_tree();
@@ -789,11 +886,11 @@ fn check(args: &[&str], out: &Output) -> Result<()> {
     ))
 }
 
-fn text(bytes: &[u8]) -> String {
+pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim_end().to_string()
 }
 
-fn split_nul(bytes: &[u8]) -> Vec<String> {
+pub fn split_nul(bytes: &[u8]) -> Vec<String> {
     bytes
         .split(|b| *b == 0)
         .filter(|s| !s.is_empty())

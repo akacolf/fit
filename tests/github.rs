@@ -1,0 +1,721 @@
+//! The commands for GitHub, with stand-ins for it in `shim`.
+
+use serde_json::{Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::TempDir;
+
+struct Sandbox {
+    _tmp: TempDir,
+    repo: PathBuf,
+    hub: PathBuf,
+    fake: PathBuf,
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim_end().into()
+}
+
+/// What GitHub says about a pull request, as far as fit reads it.
+fn pull(number: u64, head: &str) -> Value {
+    json!({
+        "number": number, "title": "Add x", "state": "open", "draft": false, "body": "why",
+        "node_id": "PR_1", "user": { "login": "ann" }, "merged_at": null,
+        "head": { "ref": head, "sha": "a".repeat(40), "repo": { "full_name": "o/n" } },
+        "base": { "ref": "main" }, "mergeable_state": "clean",
+        "html_url": format!("https://github.com/o/n/pull/{number}"),
+    })
+}
+
+impl Sandbox {
+    /// A repository whose remote claims to be on GitHub, and is a directory.
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("proj");
+        let hub = tmp.path().join("hub.git");
+        let fake = tmp.path().join("fake");
+        for dir in [&repo, &hub, &fake] {
+            fs::create_dir(dir).unwrap();
+        }
+        git(&hub, &["init", "-q", "--bare", "-b", "main"]);
+        git(&repo, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.name", "Tester"),
+            ("user.email", "tester@example.com"),
+            ("commit.gpgsign", "false"),
+            ("remote.origin.url", "git@github.com:o/n.git"),
+            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+        ] {
+            git(&repo, &["config", key, value]);
+        }
+        let s = Self {
+            _tmp: tmp,
+            repo,
+            hub,
+            fake,
+        };
+        s.commit("a.txt", "a\n");
+        s
+    }
+
+    fn commit(&self, file: &str, text: &str) -> String {
+        fs::write(self.repo.join(file), text).unwrap();
+        git(&self.repo, &["add", "."]);
+        git(
+            &self.repo,
+            &["commit", "-q", "-m", &format!("Add {file}\n\nBecause.")],
+        );
+        git(&self.repo, &["rev-parse", "HEAD"])
+    }
+
+    fn answer(&self, request: &str, status: u16, body: Value) {
+        let name = request.replace('/', "_");
+        fs::write(self.fake.join(name), format!("{status}\n{body}")).unwrap();
+    }
+
+    fn list(&self, path: &str, items: Value) {
+        let joint = if path.contains('?') { '&' } else { '?' };
+        self.answer(&format!("GET {path}{joint}per_page=100&page=1"), 200, items);
+    }
+
+    /// The requests that changed something, with what they sent.
+    fn sent(&self) -> Vec<(String, String)> {
+        fs::read_to_string(self.fake.join("log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .filter(|(name, _)| !name.starts_with("GET ") && *name != "threads")
+            .map(|(name, body)| (name.to_string(), body.to_string()))
+            .collect()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let shim = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/shim");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fit"));
+        cmd.current_dir(&self.repo)
+            .arg("--json")
+            .args(args)
+            .env("PATH", format!("{shim}:{}", std::env::var("PATH").unwrap()))
+            .env("FAKE", &self.fake)
+            .env("HUB", &self.hub)
+            .env("GIT_SSH_COMMAND", format!("'{shim}/ssh'"))
+            .env("GH_TOKEN", "test-token")
+            .env_remove("GH_HOST");
+        cmd
+    }
+
+    fn raw(&self, args: &[&str]) -> (i32, Value) {
+        let out = self.command(args).output().unwrap();
+        let json = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "fit {args:?}: {e}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code().unwrap(), json)
+    }
+
+    fn fit(&self, args: &[&str]) -> Value {
+        let (code, json) = self.raw(args);
+        assert_eq!(code, 0, "fit {args:?}: {json}");
+        json
+    }
+
+    fn err(&self, args: &[&str], code: &str) -> Value {
+        let (status, json) = self.raw(args);
+        assert_ne!(status, 0, "fit {args:?} should fail: {json}");
+        assert_eq!(json["error"]["code"], code, "{json}");
+        json
+    }
+}
+
+fn body(sent: &(String, String)) -> Value {
+    serde_json::from_str(&sent.1).unwrap_or_else(|e| panic!("{e}: {}", sent.1))
+}
+
+#[test]
+fn a_pull_request_is_opened_once_and_then_updated() {
+    let s = Sandbox::new();
+    let tip = s.commit("x.txt", "x\n");
+    s.answer("GET repos/o/n", 200, json!({ "default_branch": "main" }));
+    // From main into main: that would push untested work onto main itself.
+    let json = s.err(&["pr", "open"], "same_branch");
+    assert!(json["error"]["message"].as_str().unwrap().contains("--to"));
+    assert_eq!(git(&s.hub, &["for-each-ref"]), "");
+
+    let query = "repos/o/n/pulls?state=open&head=o%3Aadd-x";
+    s.list(query, json!([]));
+    s.answer("POST repos/o/n/pulls", 201, pull(7, "add-x"));
+    let out = s.fit(&["pr", "open", "--to", "add-x", "--draft"]);
+    assert_eq!(
+        (&out["created"], &out["pushed"]),
+        (&true.into(), &true.into())
+    );
+    assert_eq!(out["pull_request"]["number"], 7);
+    assert_eq!(git(&s.hub, &["rev-parse", "add-x"]), tip);
+    let sent = s.sent();
+    assert_eq!(
+        body(&sent[0]),
+        json!({
+            "title": "Add x.txt", "body": "Because.", "head": "add-x", "base": "main",
+            "draft": true,
+        })
+    );
+
+    // Doing it again with more commits only pushes them.
+    let tip = s.commit("y.txt", "y\n");
+    s.list(query, json!([pull(7, "add-x")]));
+    let out = s.fit(&["pr", "open", "--to", "add-x"]);
+    assert_eq!(
+        (&out["created"], &out["pushed"]),
+        (&false.into(), &true.into())
+    );
+    assert_eq!(git(&s.hub, &["rev-parse", "add-x"]), tip);
+    assert_eq!(s.sent().len(), 1);
+}
+
+#[test]
+fn a_pull_request_can_come_from_a_fork() {
+    let s = Sandbox::new();
+    s.fit(&["remote", "add", "fork", "git@github.com:me/n.git"]);
+    s.answer("GET repos/o/n", 200, json!({ "default_branch": "main" }));
+    s.list("repos/o/n/pulls?state=open&head=me%3Amain", json!([]));
+    s.answer("POST repos/o/n/pulls", 201, pull(8, "main"));
+    s.fit(&["pr", "open", "--remote", "fork"]);
+    assert_eq!(body(&s.sent()[0])["head"], "me:main");
+}
+
+#[test]
+fn a_pull_request_can_be_found_by_its_branch() {
+    let s = Sandbox::new();
+    let mut old = pull(3, "side");
+    old["state"] = "closed".into();
+    s.list(
+        "repos/o/n/pulls?state=all&head=o%3Aside",
+        json!([old, pull(2, "side")]),
+    );
+    s.answer("GET repos/o/n/pulls/2", 200, pull(2, "side"));
+    s.answer(
+        "GET repos/o/n/issues/2/comments?per_page=100&page=1",
+        200,
+        json!([]),
+    );
+    s.answer(
+        "GET repos/o/n/pulls/2/reviews?per_page=100&page=1",
+        200,
+        json!([]),
+    );
+    let sha = "a".repeat(40);
+    let at = format!("repos/o/n/commits/{sha}");
+    s.list(&format!("{at}/check-runs"), json!({ "check_runs": [] }));
+    s.list(&format!("{at}/status"), json!({ "statuses": [] }));
+    // The open one, although it is not the newest.
+    let shown = s.fit(&["pr", "show", "side"]);
+    assert_eq!(shown["pull_request"]["number"], 2);
+    assert_eq!(shown["pull_request"]["checks_state"], "none");
+    let url = "https://github.com/O/N/pull/2/files";
+    assert_eq!(s.fit(&["pr", "show", url])["pull_request"]["number"], 2);
+    s.err(
+        &["pr", "show", "https://github.com/other/n/pull/2"],
+        "bad_arguments",
+    );
+}
+
+#[test]
+fn closing_and_reopening_say_whether_anything_changed() {
+    let s = Sandbox::new();
+    let mut closed = pull(7, "x");
+    closed["state"] = "closed".into();
+    s.answer("GET repos/o/n/pulls/7", 200, pull(7, "x"));
+    s.answer("PATCH repos/o/n/pulls/7", 200, closed.clone());
+    s.answer("POST repos/o/n/issues/7/comments", 201, json!({ "id": 1 }));
+    let out = s.fit(&["pr", "close", "7", "--comment", "not \"now\"\\\nlater"]);
+    assert_eq!(out["pull_request"]["state"], "closed");
+    let sent = s.sent();
+    assert_eq!(body(&sent[0]), json!({ "body": "not \"now\"\\\nlater" }));
+    assert_eq!(body(&sent[1]), json!({ "state": "closed" }));
+
+    s.answer("GET repos/o/n/pulls/7", 200, closed);
+    assert_eq!(s.fit(&["pr", "close", "7"])["changed"], false);
+    assert_eq!(s.sent().len(), 2);
+
+    let mut merged = pull(7, "x");
+    merged["merged_at"] = "2026-01-01".into();
+    s.answer("GET repos/o/n/pulls/7", 200, merged);
+    s.err(&["pr", "reopen", "7"], "github_refused");
+}
+
+#[test]
+fn merging_names_the_commit_it_is_about() {
+    let s = Sandbox::new();
+    s.answer("GET repos/o/n/pulls/7", 200, pull(7, "topic/x"));
+    s.answer(
+        "mergePullRequest",
+        200,
+        json!({ "data": { "mergePullRequest": { "pullRequest": { "mergeCommit": { "oid": "b".repeat(40) } } } } }),
+    );
+    s.answer("DELETE repos/o/n/git/refs/heads/topic/x", 204, Value::Null);
+    s.err(&["pr", "merge", "7", "--at", "bbbbbbbb"], "target_moved");
+    assert!(s.sent().is_empty());
+
+    let out = s.fit(&[
+        "pr",
+        "merge",
+        "7",
+        "--author-email",
+        "a@b",
+        "--delete-branch",
+    ]);
+    assert_eq!(out["commit"], "b".repeat(40));
+    assert_eq!(out["branch_deleted"], true);
+    let sent = s.sent();
+    assert_eq!(
+        body(&sent[0])["variables"]["input"],
+        json!({
+            "pullRequestId": "PR_1", "expectedHeadOid": "a".repeat(40),
+            "mergeMethod": "MERGE", "authorEmail": "a@b",
+        })
+    );
+    assert_eq!(sent[1].0, "DELETE repos_o_n_git_refs_heads_topic_x");
+
+    // GraphQL says no in an answer that looks like a success.
+    let no = json!({ "data": null, "errors": [{ "message": "not mergeable" }] });
+    s.answer("mergePullRequest", 200, no);
+    let json = s.err(&["pr", "merge", "7"], "github_refused");
+    assert_eq!(json["error"]["message"], "not mergeable");
+
+    // Waiting only makes sense if there is something to wait for.
+    let mut blocked = pull(7, "x");
+    blocked["mergeable_state"] = "blocked".into();
+    s.answer("GET repos/o/n/pulls/7", 200, blocked);
+    s.answer("enablePullRequestAutoMerge", 200, json!({ "data": {} }));
+    let out = s.fit(&["pr", "merge", "7", "--auto", "--method", "squash"]);
+    assert_eq!(
+        (&out["merged"], &out["auto_merge"]),
+        (&false.into(), &true.into())
+    );
+}
+
+#[test]
+fn comments_can_be_made_answered_changed_and_resolved() {
+    let s = Sandbox::new();
+    s.answer("GET repos/o/n/pulls/7", 200, pull(7, "x"));
+    let made =
+        json!({ "id": 5, "user": { "login": "me" }, "body": "hm", "path": "a.txt", "line": 3 });
+    s.answer("POST repos/o/n/pulls/7/comments", 201, made.clone());
+    s.answer(
+        "POST repos/o/n/pulls/7/comments/5/replies",
+        201,
+        made.clone(),
+    );
+    let out = s.fit(&["pr", "comment", "7", "-b", "hm", "--on", "a.txt:3"]);
+    assert_eq!(out["comment"]["line"], 3);
+    s.fit(&["pr", "comment", "7", "-b", "done", "--reply-to", "5"]);
+    s.err(
+        &["pr", "comment", "7", "-b", "x", "--on", "a.txt"],
+        "bad_location",
+    );
+    s.err(&["pr", "comment", "7", "-b", " "], "empty_message");
+    assert_eq!(
+        body(&s.sent()[0]),
+        json!({
+            "body": "hm", "commit_id": "a".repeat(40), "path": "a.txt", "line": 3, "side": "RIGHT",
+        })
+    );
+
+    // Two kinds of comments can have the same id: this one is of another issue.
+    s.answer(
+        "GET repos/o/n/issues/comments/5",
+        200,
+        json!({ "issue_url": "https://api.github.com/repos/o/n/issues/70" }),
+    );
+    s.err(&["pr", "comment", "7", "--delete", "5"], "not_found");
+    s.answer(
+        "GET repos/o/n/pulls/comments/5",
+        200,
+        json!({ "pull_request_url": "https://api.github.com/repos/o/n/pulls/7" }),
+    );
+    s.answer("DELETE repos/o/n/pulls/comments/5", 204, Value::Null);
+    s.fit(&["pr", "comment", "7", "--delete", "5"]);
+    assert_eq!(s.sent()[2].0, "DELETE repos_o_n_pulls_comments_5");
+
+    let thread = |id: &str, resolved: bool, comment: &str| {
+        json!({
+            "id": id, "isResolved": resolved, "isOutdated": false, "path": "a.txt", "line": 3,
+            "comments": { "totalCount": 1, "nodes": [{
+                "databaseId": comment, "author": { "login": "ann" }, "body": "why?",
+            }] },
+        })
+    };
+    let nodes = json!([thread("T1", true, "4"), thread("T2", false, "3000000005")]);
+    s.answer(
+        "threads",
+        200,
+        json!({ "data": { "repository": { "pullRequest": { "reviewThreads": {
+            "pageInfo": { "hasNextPage": false }, "nodes": nodes,
+        } } } } }),
+    );
+    let open = s.fit(&["pr", "comments", "7", "--unresolved"]);
+    assert_eq!(open["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(open["threads"][0]["comments"][0]["id"], 3_000_000_005_u64);
+    s.answer("resolveReviewThread", 200, json!({ "data": {} }));
+    assert_eq!(s.fit(&["pr", "resolve", "7", "4"])["changed"], false);
+    assert_eq!(
+        s.fit(&["pr", "resolve", "7", "3000000005"])["changed"],
+        true
+    );
+    assert_eq!(body(s.sent().last().unwrap())["variables"]["id"], "T2");
+    s.err(&["pr", "resolve", "7", "1"], "not_found");
+}
+
+#[test]
+fn reviews_need_a_verdict_and_a_reason() {
+    let s = Sandbox::new();
+    s.answer("GET repos/o/n/pulls/7", 200, pull(7, "x"));
+    s.answer(
+        "POST repos/o/n/pulls/7/reviews",
+        200,
+        json!({ "state": "APPROVED" }),
+    );
+    assert_eq!(
+        s.command(&["pr", "review", "7"]).status().unwrap().code(),
+        Some(2)
+    );
+    s.err(&["pr", "review", "7", "--request-changes"], "empty_message");
+    let out = s.fit(&["pr", "review", "7", "--approve"]);
+    assert_eq!(out["review"]["state"], "approved");
+    assert_eq!(body(&s.sent()[0])["event"], "APPROVE");
+}
+
+#[test]
+fn failed_checks_have_an_exit_code() {
+    let s = Sandbox::new();
+    s.answer("GET repos/o/n/pulls/7", 200, pull(7, "x"));
+    let at = format!("repos/o/n/commits/{}", "a".repeat(40));
+    let run = |name: &str, conclusion: Value| {
+        let status = if conclusion.is_null() {
+            "in_progress"
+        } else {
+            "completed"
+        };
+        json!({ "name": name, "status": status, "conclusion": conclusion })
+    };
+    let runs = |runs: Value| s.list(&format!("{at}/check-runs"), json!({ "check_runs": runs }));
+    s.list(&format!("{at}/status"), json!({ "statuses": [] }));
+
+    runs(json!([
+        run("a", "success".into()),
+        run("b", "skipped".into())
+    ]));
+    assert_eq!(s.fit(&["pr", "checks", "7", "--watch"])["state"], "passed");
+    runs(json!([run("a", "success".into()), run("b", Value::Null)]));
+    assert_eq!(s.fit(&["pr", "checks", "7"])["state"], "pending");
+    s.err(
+        &["pr", "checks", "7", "--watch", "--timeout", "1"],
+        "checks_pending",
+    );
+    runs(json!([run("a", "timed_out".into())]));
+    let (code, json) = s.raw(&["pr", "checks", "7"]);
+    assert_eq!((code, &json["error"]["code"]), (4, &"checks_failed".into()));
+
+    // The older kind of result counts too.
+    runs(json!([]));
+    s.list(
+        &format!("{at}/status"),
+        json!({ "statuses": [{ "context": "ci", "state": "error" }] }),
+    );
+    s.err(&["pr", "checks", "7"], "checks_failed");
+}
+
+#[test]
+fn a_pull_request_can_be_got_as_a_branch() {
+    let s = Sandbox::new();
+    let tip = s.commit("x.txt", "x\n");
+    let hub = s.hub.to_str().unwrap();
+    git(
+        &s.repo,
+        &["push", "-q", hub, &format!("{tip}:refs/pull/7/head")],
+    );
+    git(&s.repo, &["reset", "-q", "--hard", "HEAD~1"]);
+    s.answer("GET repos/o/n/pulls/7", 200, pull(7, "x"));
+    let out = s.fit(&["pr", "get", "7"]);
+    assert_eq!(
+        (&out["branch"], &out["result"]),
+        (&"pr-7".into(), &"created".into())
+    );
+    assert_eq!(git(&s.repo, &["rev-parse", "pr-7"]), tip);
+    assert_eq!(s.fit(&["pr", "get", "7"])["result"], "up_to_date");
+    // Work on the branch of that name is not thrown away.
+    s.fit(&["branch", "mine"]);
+    git(&s.repo, &["checkout", "-q", "mine"]);
+    s.commit("mine.txt", "m\n");
+    s.err(&["pr", "get", "7", "--as", "mine"], "branch_exists");
+}
+
+#[test]
+fn issues_are_told_apart_from_pull_requests() {
+    let s = Sandbox::new();
+    let issue = json!({
+        "number": 4, "title": "Broken", "state": "open", "user": { "login": "ann" },
+        "labels": [{ "name": "bug" }],
+    });
+    let mut other = pull(7, "x");
+    other["pull_request"] = json!({});
+    s.list(
+        "repos/o/n/issues?state=open&labels=bug",
+        json!([other, issue]),
+    );
+    let out = s.fit(&["issue", "list", "--label", "bug"]);
+    assert_eq!(out["issues"].as_array().unwrap().len(), 1);
+    assert_eq!(out["issues"][0]["labels"], json!(["bug"]));
+
+    s.answer("GET repos/o/n/issues/7", 200, other);
+    s.err(&["issue", "close", "7"], "bad_arguments");
+    s.answer("GET repos/o/n/issues/4", 200, issue.clone());
+    s.answer("PATCH repos/o/n/issues/4", 200, issue.clone());
+    s.fit(&["issue", "close", "#4", "--reason", "not-planned"]);
+    assert_eq!(
+        body(&s.sent()[0]),
+        json!({ "state": "closed", "state_reason": "not_planned" })
+    );
+
+    s.answer("POST repos/o/n/issues", 201, issue);
+    let file = s.repo.join("report.md");
+    fs::write(&file, "It\nbroke\t\"badly\"\n").unwrap();
+    s.fit(&["issue", "open", "-t", "Broken", "--body-file", "report.md"]);
+    assert_eq!(body(&s.sent()[1])["body"], "It\nbroke\t\"badly\"\n");
+    s.answer(
+        "DELETE repos/o/n/issues/4/labels/help%20wanted",
+        200,
+        json!([]),
+    );
+    s.fit(&["issue", "edit", "4", "--remove-label", "help wanted"]);
+    s.err(&["issue", "edit", "4"], "bad_arguments");
+}
+
+#[test]
+fn a_release_is_published_only_with_its_files() {
+    let s = Sandbox::new();
+    s.err(&["release", "create", "v1"], "unknown_tag");
+    assert!(s.sent().is_empty());
+    s.answer("GET repos/o/n/git/ref/tags/v1", 200, json!({}));
+    let release = json!({
+        "id": 9, "tag_name": "v1", "draft": true,
+        "upload_url": "https://uploads.github.com/repos/o/n/releases/9/assets{?name,label}",
+    });
+    s.answer("POST repos/o/n/releases", 201, release);
+    fs::write(s.repo.join("fit 1.tgz"), "bytes").unwrap();
+    s.err(&["release", "create", "v1", "nope.tgz"], "unknown_file");
+    let json = s.err(&["release", "create", "v1", "fit 1.tgz"], "not_found");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("as a draft")
+    );
+
+    s.answer(
+        "POST repos/o/n/releases/9/assets?name=fit%201.tgz",
+        201,
+        json!({}),
+    );
+    s.answer("PATCH repos/o/n/releases/9", 200, json!({ "draft": false }));
+    let before = s.sent().len();
+    s.fit(&["release", "create", "v1", "fit 1.tgz"]);
+    let sent = &s.sent()[before..];
+    assert_eq!(body(&sent[0])["draft"], true);
+    assert_eq!(sent[1].1, "file:bytes");
+    assert_eq!(body(&sent[2]), json!({ "draft": false }));
+}
+
+#[test]
+fn downloads_stay_in_their_directory() {
+    let s = Sandbox::new();
+    let release = |name: &str| {
+        json!({ "tag_name": "v1", "assets": [{
+            "name": name, "url": "https://api.github.com/repos/o/n/releases/assets/1",
+        }] })
+    };
+    s.answer("GET repos/o/n/releases/tags/v1", 200, release("fit.txt"));
+    fs::write(
+        s.fake.join("GET repos_o_n_releases_assets_1"),
+        "200\nbytes\n",
+    )
+    .unwrap();
+    s.fit(&["release", "download", "v1", "--dir", "out"]);
+    assert_eq!(
+        fs::read_to_string(s.repo.join("out/fit.txt")).unwrap(),
+        "bytes\n"
+    );
+    s.err(
+        &["release", "download", "v1", "--dir", "out"],
+        "file_exists",
+    );
+    s.answer("GET repos/o/n/releases/tags/v1", 200, release("../evil"));
+    s.err(
+        &["release", "download", "v1", "--dir", "out"],
+        "github_failed",
+    );
+}
+
+#[test]
+fn a_run_shows_the_end_of_failed_logs() {
+    let s = Sandbox::new();
+    s.answer(
+        "GET repos/o/n/actions/runs/3",
+        200,
+        json!({ "id": 3, "status": "completed", "conclusion": "failure" }),
+    );
+    s.list(
+        "repos/o/n/actions/runs/3/jobs",
+        json!({ "jobs": [
+            { "id": 1, "name": "good", "status": "completed", "conclusion": "success" },
+            { "id": 2, "name": "bad", "status": "completed", "conclusion": "failure",
+              "steps": [{ "name": "test", "conclusion": "failure" }] },
+        ] }),
+    );
+    let log: String = (0..300).map(|i| format!("line {i}\n")).collect();
+    fs::write(
+        s.fake.join("GET repos_o_n_actions_jobs_2_logs"),
+        format!("200\n{log}"),
+    )
+    .unwrap();
+    let out = s.fit(&["run", "show", "3"]);
+    let jobs = &out["run"]["jobs"];
+    assert_eq!(jobs[0]["log"], Value::Null);
+    assert_eq!(jobs[1]["failed_steps"], json!(["test"]));
+    let shown = jobs[1]["log"].as_str().unwrap();
+    assert!(shown.starts_with("line 200\n") && shown.ends_with("line 299"));
+    s.err(&["run", "cancel", "3"], "github_refused");
+}
+
+#[test]
+fn a_repository_is_created_private_and_becomes_origin() {
+    let s = Sandbox::new();
+    s.answer(
+        "POST user/repos",
+        201,
+        json!({ "full_name": "me/new", "clone_url": "https://github.com/me/new.git" }),
+    );
+    // There already is an origin.
+    assert_eq!(s.fit(&["repo", "create", "new"])["remote_added"], false);
+    assert_eq!(body(&s.sent()[0])["private"], true);
+    git(&s.repo, &["remote", "remove", "origin"]);
+    assert_eq!(s.fit(&["repo", "create", "new"])["remote_added"], true);
+    assert_eq!(
+        s.fit(&["remote"])["remotes"][0]["url"],
+        "https://github.com/me/new.git"
+    );
+}
+
+#[test]
+fn anything_else_can_be_asked_for() {
+    let s = Sandbox::new();
+    s.answer("GET repos/o/n/labels", 200, json!([{ "name": "bug" }]));
+    let out = s.fit(&["api", "get", "/repos/{owner}/{repo}/labels"]);
+    assert_eq!(out["response"][0]["name"], "bug");
+    s.answer("POST repos/x/y/labels", 201, json!({}));
+    s.fit(&[
+        "api",
+        "POST",
+        "repos/{owner}/{repo}/labels",
+        "--data",
+        r#"{"name":"a"}"#,
+        "-R",
+        "x/y",
+    ]);
+    assert_eq!(body(&s.sent()[0]), json!({ "name": "a" }));
+    s.err(&["api", "GET", "https://evil.example/x"], "bad_arguments");
+    s.err(&["api", "POST", "x", "--data", "{"], "bad_arguments");
+    s.err(&["api", "FETCH", "x"], "bad_arguments");
+}
+
+#[test]
+fn trouble_with_github_is_explained() {
+    let s = Sandbox::new();
+    let at = "GET repos/o/n/pulls/7";
+    s.err(&["pr", "show", "7"], "not_found");
+    s.answer(at, 403, json!({ "message": "API rate limit exceeded" }));
+    s.err(&["pr", "show", "7"], "rate_limited");
+    s.answer(at, 502, json!("<html>"));
+    s.err(&["pr", "show", "7"], "github_failed");
+    s.answer(
+        "PATCH repos/o/n/issues/7",
+        422,
+        json!({ "message": "Validation Failed", "errors": [{ "field": "title", "code": "missing" }] }),
+    );
+    let json = s.err(&["pr", "edit", "7", "-t", ""], "github_refused");
+    let message = json["error"]["message"].as_str().unwrap();
+    assert!(message.contains("title missing"), "{message}");
+
+    let out = s
+        .command(&["pr", "show", "7"])
+        .env("GH_TOKEN", "wrong")
+        .output()
+        .unwrap();
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["error"]["code"], "not_signed_in");
+    assert!(!json.to_string().contains("wrong"), "{json}");
+}
+
+#[test]
+fn the_token_only_goes_to_github() {
+    let s = Sandbox::new();
+    git(
+        &s.repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://gitlab.example/o/n.git",
+        ],
+    );
+    s.err(&["pr", "list"], "not_github");
+    git(&s.repo, &["remote", "set-url", "origin", "/srv/n.git"]);
+    s.err(&["pr", "list"], "not_github");
+    // Where a release says to send its files.
+    s.answer(
+        "GET repos/o/n/releases/tags/v1",
+        200,
+        json!({
+            "tag_name": "v1", "upload_url": "https://evilgithub.com/x{?name}",
+        }),
+    );
+    s.err(
+        &["release", "upload", "v1", "a.txt", "-R", "o/n"],
+        "github_failed",
+    );
+    assert!(s.sent().is_empty());
+}
+
+#[test]
+fn text_from_others_cannot_steer_the_terminal() {
+    let s = Sandbox::new();
+    let mut odd = pull(7, "x");
+    odd["title"] = "a\u{1b}]0;b\u{7}c".into();
+    s.list("repos/o/n/pulls?state=open", json!([odd]));
+    let shim = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/shim");
+    let out = Command::new(env!("CARGO_BIN_EXE_fit"))
+        .args(["pr", "list"])
+        .current_dir(&s.repo)
+        .env("PATH", format!("{shim}:{}", std::env::var("PATH").unwrap()))
+        .env("FAKE", &s.fake)
+        .env("GH_TOKEN", "test-token")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("a]0;bc"), "{text:?}");
+}

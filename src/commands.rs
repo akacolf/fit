@@ -503,20 +503,6 @@ pub fn undo(repo: &Repo, ws: &Workspace, steps: usize, to: Option<String>) -> Re
     )
 }
 
-pub fn diff(repo: &Repo, ws: &Workspace) -> Result<Report> {
-    let _lock = repo.lock(&ws.name)?;
-    let base = repo.head(ws)?.meta.base;
-    let tree = repo.snapshot(ws)?;
-    let files = repo.git.changed_files(&base, &tree)?;
-    let patch = repo
-        .git
-        .run(&["diff-tree", "-r", "-p", "-M", "--no-ext-diff", &base, &tree])?;
-    report(
-        json!({ "base": base, "files": files, "patch": patch }),
-        patch,
-    )
-}
-
 pub fn overlaps(repo: &Repo) -> Result<Report> {
     struct Live {
         ws: Workspace,

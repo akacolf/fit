@@ -704,18 +704,23 @@ fn land_verify_stops_commands_that_hang() {
     let s = Sandbox::new();
     let ws = s.spawn("one");
     write(&ws, "n.txt", "n");
+    // Not the same as in another run of these tests on this machine.
+    let sleep = format!("sleep 98765.{}", std::process::id());
+    let command = format!("{sleep} & wait");
     let args = [
         "land",
         "-m",
         "n",
         "--verify",
-        "sleep 98765 & wait",
+        &command,
         "--verify-timeout",
         "1",
     ];
     let e = fit_err(&ws, &args, "verify_failed");
     assert_eq!(e["error"]["details"]["timed_out"], true);
-    let left = Command::new("pgrep").args(["-f", "^sleep 98765"]).output();
+    let left = Command::new("pgrep")
+        .args(["-f", &format!("^{sleep}")])
+        .output();
     assert!(left.unwrap().stdout.is_empty(), "the command lives on");
 }
 

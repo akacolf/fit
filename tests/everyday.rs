@@ -1,0 +1,708 @@
+//! What fit does so that nobody has to use git next to it.
+
+use serde_json::{Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::TempDir;
+
+struct Sandbox {
+    _tmp: TempDir,
+    repo: PathBuf,
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim_end().into()
+}
+
+fn command(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fit"));
+    cmd.current_dir(dir).args(args);
+    // `init` is not in a repository that could say who is committing.
+    for role in ["AUTHOR", "COMMITTER"] {
+        cmd.env(format!("GIT_{role}_NAME"), "Tester")
+            .env(format!("GIT_{role}_EMAIL"), "tester@example.com");
+    }
+    cmd
+}
+
+fn raw(dir: &Path, args: &[&str]) -> (i32, Value) {
+    let mut all = vec!["--json"];
+    all.extend(args);
+    let out = command(dir, &all).output().unwrap();
+    let json = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "fit {args:?}: {e}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out.status.code().unwrap(), json)
+}
+
+fn fit(dir: &Path, args: &[&str]) -> Value {
+    let (code, json) = raw(dir, args);
+    assert_eq!(code, 0, "fit {args:?}: {json}");
+    json
+}
+
+fn fit_err(dir: &Path, args: &[&str], code: &str) -> Value {
+    let (status, json) = raw(dir, args);
+    assert_ne!(status, 0, "fit {args:?} should fail: {json}");
+    assert_eq!(json["error"]["code"], code, "{json}");
+    json
+}
+
+fn read(dir: &Path, file: &str) -> String {
+    fs::read_to_string(dir.join(file)).unwrap()
+}
+
+fn write(dir: &Path, file: &str, text: &str) {
+    fs::write(dir.join(file), text).unwrap();
+}
+
+fn commit(dir: &Path, file: &str, text: &str) -> String {
+    write(dir, file, text);
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", &format!("Change {file}")]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("proj");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.name", "Tester"),
+            ("user.email", "tester@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&repo, &["config", key, value]);
+        }
+        write(&repo, ".gitignore", "cache/\n");
+        write(&repo, "b.txt", "b\n");
+        commit(&repo, "a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+        Self { _tmp: tmp, repo }
+    }
+
+    fn spawn(&self, name: &str) -> PathBuf {
+        let out = fit(&self.repo, &["spawn", name]);
+        PathBuf::from(out["workspace"]["path"].as_str().unwrap())
+    }
+
+    /// A bare repository that is the remote `origin`.
+    fn hub(&self) -> PathBuf {
+        let hub = self.repo.with_file_name("hub.git");
+        let shown = hub.to_str().unwrap();
+        git(&self.repo, &["init", "-q", "--bare", "-b", "main", shown]);
+        fit(&self.repo, &["remote", "add", "origin", shown]);
+        fit(&self.repo, &["push"]);
+        hub
+    }
+}
+
+#[test]
+fn a_repository_can_be_started_and_cloned() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("new")).unwrap();
+    write(&dir.join("new"), ".gitignore", "secret\n");
+    write(&dir.join("new"), "secret", "s");
+    write(&dir.join("new"), "f.txt", "f");
+    let out = fit(dir, &["init", "new"]);
+    assert_eq!((&out["branch"], &out["files"]), (&"main".into(), &2.into()));
+    assert_eq!(fit(dir, &["init", "new"])["created"], false);
+    fs::create_dir(dir.join("new/sub")).unwrap();
+    fit_err(&dir.join("new"), &["init", "sub"], "inside_repo");
+    // Ready to work in.
+    fit(&dir.join("new"), &["spawn", "one"]);
+    fit(dir, &["init", "empty"]);
+    fit(&dir.join("empty"), &["spawn", "one"]);
+
+    let out = fit(dir, &["clone", dir.join("new").to_str().unwrap(), "copy"]);
+    assert_eq!(out["branch"], "main");
+    assert_eq!(read(&dir.join("copy"), "f.txt"), "f");
+    fit_err(dir, &["clone", "/does/not/exist"], "remote_failed");
+}
+
+#[test]
+fn status_tells_where_you_are() {
+    let s = Sandbox::new();
+    s.hub();
+    commit(&s.repo, "c.txt", "c\n");
+    write(&s.repo, "new.txt", "n");
+    fs::remove_file(s.repo.join("b.txt")).unwrap();
+    let out = fit(&s.repo, &["status"]);
+    assert_eq!(
+        (&out["workspace"], &out["branch"]),
+        (&Value::Null, &"main".into())
+    );
+    assert_eq!(
+        (&out["remote"]["ahead"], &out["remote"]["behind"]),
+        (&1.into(), &0.into())
+    );
+    let changes = json!([
+        { "path": "b.txt", "status": "deleted" }, { "path": "new.txt", "status": "added" },
+    ]);
+    assert_eq!(out["changes"], changes);
+
+    let ws = s.spawn("one");
+    commit(&s.repo, "d.txt", "d\n");
+    write(&ws, "a.txt", "x\n");
+    let out = fit(&ws, &["status"]);
+    assert_eq!(
+        (&out["workspace"], &out["behind"]),
+        (&"one".into(), &1.into())
+    );
+    assert_eq!(out["unsaved"], true);
+    assert_eq!(
+        out["changes"],
+        json!([{ "path": "a.txt", "status": "modified" }])
+    );
+}
+
+#[test]
+fn history_and_commits_can_be_read() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "n.txt", "n\n");
+    fit(&ws, &["checkpoint", "--agent", "bot"]);
+    let id = fit(&ws, &["land", "-m", "Add n\n\nWith a body."])["commit"].clone();
+    commit(&s.repo, "m.txt", "m\n");
+
+    let all = fit(&ws, &["history"]);
+    assert_eq!(all["commits"].as_array().unwrap().len(), 3);
+    let one = fit(&s.repo, &["history", "--path", "n.txt"]);
+    assert_eq!(one["commits"].as_array().unwrap().len(), 1);
+    assert_eq!(one["commits"][0]["id"], id);
+    assert_eq!(one["commits"][0]["message"], "Add n\n\nWith a body.");
+    assert_eq!(one["commits"][0]["author"]["name"], "Tester");
+    let range = format!("{}..main", id.as_str().unwrap());
+    let newer = fit(&s.repo, &["history", &range]);
+    assert_eq!(newer["commits"].as_array().unwrap().len(), 1);
+    fit_err(
+        &s.repo,
+        &["history", "--", "--output=x"],
+        "unknown_revision",
+    );
+
+    let shown = fit(&s.repo, &["show", id.as_str().unwrap()]);
+    let files = json!([{ "path": "n.txt", "status": "added" }]);
+    assert_eq!(shown["commit"]["files"], files);
+    assert_eq!(shown["commit"]["landing"]["workspace"], "one");
+    let file = fit(&s.repo, &["show", "main~2:a.txt"]);
+    assert!(file["content"].as_str().unwrap().starts_with("1\n2\n"));
+    assert_eq!(
+        fit(&s.repo, &["show", "main~2:"])["entries"],
+        json!([".gitignore", "a.txt", "b.txt"])
+    );
+    fit_err(&s.repo, &["show", "main~2:n.txt"], "unknown_file");
+    // The first commit has nothing before it.
+    assert_eq!(
+        fit(&s.repo, &["show", "main~2"])["commit"]["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn any_two_states_can_be_compared() {
+    let s = Sandbox::new();
+    commit(&s.repo, "b.txt", "B\n");
+    commit(&s.repo, "c.txt", "c\n");
+    let out = fit(&s.repo, &["diff", "main~2", "main"]);
+    assert_eq!(out["files"], json!(["b.txt", "c.txt"]));
+    let out = fit(&s.repo, &["diff", "main~2", "main", "--path", "c.txt"]);
+    assert_eq!(out["files"], json!(["c.txt"]));
+    assert!(!out["patch"].as_str().unwrap().contains("b.txt"));
+    let ws = s.spawn("one");
+    write(&ws, "n.txt", "n\n");
+    assert_eq!(fit(&ws, &["diff"])["files"], json!(["n.txt"]));
+    assert_eq!(
+        fit(&ws, &["diff", "main~1"])["files"],
+        json!(["c.txt", "n.txt"])
+    );
+    assert!(
+        fit(&ws, &["diff", "--stat"])["stat"]
+            .as_str()
+            .unwrap()
+            .contains("1 file")
+    );
+    write(&s.repo, "main.txt", "m\n");
+    assert_eq!(
+        fit(&s.repo, &["diff", "--main"])["files"],
+        json!(["main.txt"])
+    );
+    fit_err(&s.repo, &["diff"], "no_workspace");
+}
+
+#[test]
+fn commits_can_be_picked_and_reverted() {
+    let s = Sandbox::new();
+    git(&s.repo, &["checkout", "-q", "-b", "side"]);
+    let first = commit(&s.repo, "a.txt", "ONE\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    let second = commit(&s.repo, "n.txt", "n\n");
+    git(&s.repo, &["checkout", "-q", "main"]);
+    let ws = s.spawn("one");
+    write(&ws, "a.txt", "1\n2\n3\n4\n5\n6\n7\n8\nNINE\n");
+    write(&ws, "mine.txt", "m");
+
+    let out = fit(&ws, &["pick", &first, &second]);
+    assert_eq!(out["files"], json!(["a.txt", "n.txt"]));
+    assert_eq!(out["message"], "Change a.txt\n\nChange n.txt");
+    assert_eq!(read(&ws, "a.txt"), "ONE\n2\n3\n4\n5\n6\n7\n8\nNINE\n");
+    assert_eq!(read(&ws, "mine.txt"), "m");
+    assert_eq!(fit(&ws, &["pick", &second])["changed"], false);
+
+    fit(&ws, &["undo"]);
+    assert!(!ws.join("n.txt").exists());
+    assert_eq!(read(&ws, "a.txt"), "1\n2\n3\n4\n5\n6\n7\n8\nNINE\n");
+
+    fit(&ws, &["pick", &first, &second]);
+    let out = fit(&ws, &["revert", &second]);
+    assert!(
+        out["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Revert \"Change n.txt\"\n\nThis")
+    );
+    assert!(!ws.join("n.txt").exists());
+    assert_eq!(read(&ws, "a.txt"), "ONE\n2\n3\n4\n5\n6\n7\n8\nNINE\n");
+}
+
+#[test]
+fn reverting_a_merge_takes_back_all_it_brought() {
+    let s = Sandbox::new();
+    git(&s.repo, &["checkout", "-q", "-b", "side"]);
+    commit(&s.repo, "x.txt", "x\n");
+    commit(&s.repo, "y.txt", "y\n");
+    git(&s.repo, &["checkout", "-q", "main"]);
+    commit(&s.repo, "z.txt", "z\n");
+    assert_eq!(fit(&s.repo, &["merge", "side"])["result"], "merged");
+    let ws = s.spawn("one");
+    assert_eq!(
+        fit(&ws, &["revert", "main"])["files"],
+        json!(["x.txt", "y.txt"])
+    );
+    fit(&ws, &["land", "-m", "Take side back"]);
+    assert!(!s.repo.join("x.txt").exists());
+    assert_eq!(read(&s.repo, "z.txt"), "z\n");
+}
+
+#[test]
+fn a_conflicting_pick_can_be_settled() {
+    let s = Sandbox::new();
+    git(&s.repo, &["checkout", "-q", "-b", "side"]);
+    write(&s.repo, "n.txt", "n\n");
+    let id = commit(&s.repo, "b.txt", "theirs\n");
+    git(&s.repo, &["checkout", "-q", "main"]);
+    let ws = s.spawn("one");
+    write(&ws, "b.txt", "mine\n");
+
+    let (code, json) = raw(&ws, &["pick", &id]);
+    assert_eq!((code, &json["error"]["code"]), (3, &"pick_conflict".into()));
+    let version = &json["error"]["details"]["versions"][0];
+    assert_eq!(
+        (&version["workspace"], &version["incoming"]),
+        (&"mine\n".into(), &"theirs\n".into())
+    );
+    let merged = version["merged"].as_str().unwrap();
+    assert!(
+        merged.contains("<<<<<<< workspace") && merged.contains(">>>>>>> incoming"),
+        "{merged}"
+    );
+    assert_eq!(read(&ws, "b.txt"), "mine\n");
+    assert!(!ws.join("n.txt").exists());
+
+    write(&ws, "b.txt", merged);
+    fit_err(
+        &ws,
+        &["pick", &id, "--resolved", "b.txt"],
+        "unresolved_markers",
+    );
+    // Also if what was written does not conflict any more.
+    for settled in ["both\n", "theirs\n", "b\n"] {
+        write(&ws, "b.txt", settled);
+        fit(&ws, &["pick", &id, "--resolved", "b.txt"]);
+        assert_eq!(read(&ws, "b.txt"), settled);
+        assert_eq!(read(&ws, "n.txt"), "n\n");
+        fs::remove_file(ws.join("n.txt")).unwrap();
+    }
+}
+
+#[test]
+fn files_can_be_brought_back() {
+    let s = Sandbox::new();
+    fs::create_dir(s.repo.join("dir")).unwrap();
+    write(&s.repo, "dir/x.txt", "x\n");
+    commit(&s.repo, "dir/y.txt", "y\n");
+    let ws = s.spawn("one");
+    write(&ws, "dir/x.txt", "changed\n");
+    fs::remove_file(ws.join("dir/y.txt")).unwrap();
+    write(&ws, "dir/new.txt", "new\n");
+    write(&ws, "a.txt", "keep\n");
+    let out = fit(&ws, &["restore", "dir/"]);
+    assert_eq!(
+        out["files"],
+        json!(["dir/new.txt", "dir/x.txt", "dir/y.txt"])
+    );
+    assert_eq!(
+        (read(&ws, "dir/x.txt"), read(&ws, "dir/y.txt")),
+        ("x\n".into(), "y\n".into())
+    );
+    assert!(!ws.join("dir/new.txt").exists());
+    assert_eq!(read(&ws, "a.txt"), "keep\n");
+    // What was there is not lost.
+    fit(
+        &ws,
+        &[
+            "restore",
+            "dir/new.txt",
+            "--from",
+            out["previous"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(read(&ws, "dir/new.txt"), "new\n");
+    fit_err(&ws, &["restore", "nope"], "unknown_file");
+}
+
+#[test]
+fn branches_that_conflict_can_be_merged_from_a_workspace() {
+    let s = Sandbox::new();
+    git(&s.repo, &["checkout", "-q", "-b", "side"]);
+    write(&s.repo, "n.txt", "n\n");
+    let theirs = commit(&s.repo, "b.txt", "theirs\n");
+    git(&s.repo, &["checkout", "-q", "main"]);
+    let ours = commit(&s.repo, "b.txt", "ours\n");
+    let ws = s.spawn("one");
+    write(&ws, "own.txt", "not landed\n");
+
+    let (code, json) = raw(&ws, &["merge", "side"]);
+    assert_eq!(
+        (code, &json["error"]["code"]),
+        (3, &"merge_conflict".into())
+    );
+    assert_eq!(git(&s.repo, &["rev-parse", "main"]), ours);
+
+    let shown = fit(&ws, &["conflicts", "--with", "side"]);
+    let file = &shown["files"][0];
+    assert_eq!(
+        (&file["target"], &file["incoming"]),
+        (&"ours\n".into(), &"theirs\n".into())
+    );
+    let at = shown["target_commit"].as_str().unwrap();
+    write(&ws, "b.txt", "both\n");
+    // Naming a file that does not conflict would silently drop their change to it.
+    fit_err(
+        &ws,
+        &["merge", "side", "--at", at, "--resolved", "b.txt", "n.txt"],
+        "not_in_conflict",
+    );
+    let out = fit(&ws, &["merge", "side", "--at", at, "--resolved", "b.txt"]);
+    assert_eq!(out["result"], "merged");
+    assert_eq!(
+        git(&s.repo, &["log", "-1", "--format=%P|%s", "main"]),
+        format!("{ours} {theirs}|Merge branch 'side' into main")
+    );
+    assert_eq!(
+        (read(&s.repo, "b.txt"), read(&s.repo, "n.txt")),
+        ("both\n".into(), "n\n".into())
+    );
+    assert!(!s.repo.join("own.txt").exists());
+    assert_eq!(git(&s.repo, &["status", "--porcelain"]), "");
+    fit(&ws, &["sync"]);
+    assert_eq!(fit(&ws, &["diff"])["files"], json!(["own.txt"]));
+    assert_eq!(fit(&ws, &["merge", "side"])["result"], "up_to_date");
+}
+
+#[test]
+fn a_merge_by_hand_never_undoes_what_landed_since() {
+    let s = Sandbox::new();
+    git(&s.repo, &["checkout", "-q", "-b", "side"]);
+    commit(&s.repo, "b.txt", "theirs\n");
+    git(&s.repo, &["checkout", "-q", "main"]);
+    let at = commit(&s.repo, "b.txt", "ours\n");
+    let ws = s.spawn("one");
+    write(&ws, "b.txt", "both\n");
+    let newer = commit(&s.repo, "b.txt", "newer\n");
+    fit_err(
+        &ws,
+        &["merge", "side", "--at", &at, "--resolved", "b.txt"],
+        "target_moved",
+    );
+    assert_eq!(git(&s.repo, &["rev-parse", "main"]), newer);
+}
+
+#[test]
+fn a_conflicting_pull_can_be_settled_with_fit_alone() {
+    let s = Sandbox::new();
+    let hub = s.hub();
+    let other = s.repo.with_file_name("other");
+    git(
+        &s.repo,
+        &[
+            "clone",
+            "-q",
+            hub.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    git(&other, &["config", "user.name", "C"]);
+    git(&other, &["config", "user.email", "c@example.com"]);
+    git(&other, &["config", "commit.gpgsign", "false"]);
+    commit(&other, "b.txt", "theirs\n");
+    git(&other, &["push", "-q"]);
+    commit(&s.repo, "b.txt", "ours\n");
+    let ws = s.spawn("one");
+    let json = fit_err(&ws, &["pull"], "pull_conflict");
+    let theirs = json["error"]["details"]["remote_commit"].as_str().unwrap();
+    let shown = fit(&ws, &["conflicts", "--with", theirs]);
+    write(&ws, "b.txt", "both\n");
+    let at = shown["target_commit"].as_str().unwrap();
+    fit(&ws, &["merge", theirs, "--at", at, "--resolved", "b.txt"]);
+    assert_eq!(fit(&ws, &["push"])["pushed"], true);
+    assert_eq!(git(&hub, &["show", "main:b.txt"]), "both");
+}
+
+#[test]
+fn tags_stay_where_they_are() {
+    let s = Sandbox::new();
+    let hub = s.hub();
+    let first = git(&s.repo, &["rev-parse", "main"]);
+    let out = fit(&s.repo, &["tag", "v1", "-m", "First", "--push"]);
+    assert_eq!(
+        (&out["commit"], &out["created"]),
+        (&first.clone().into(), &true.into())
+    );
+    assert_eq!(git(&hub, &["rev-parse", "v1^{commit}"]), first);
+    // Repeating the push is harmless.
+    assert_eq!(fit(&s.repo, &["tag", "v1", "--push"])["created"], false);
+    commit(&s.repo, "c.txt", "c\n");
+    fit_err(&s.repo, &["tag", "v1"], "tag_exists");
+    fit_err(
+        &s.repo,
+        &["tag", "v1", "--at", "main", "--push"],
+        "tag_exists",
+    );
+    fit_err(&s.repo, &["tag", "bad..name"], "invalid_name");
+    fit(&s.repo, &["tag", "light", "--at", "main~1"]);
+    let tags = fit(&s.repo, &["tag"]);
+    assert_eq!(
+        tags["tags"],
+        json!([
+            { "name": "v1", "commit": first, "annotated": true, "message": "First" },
+            { "name": "light", "commit": first, "annotated": false, "message": null },
+        ])
+    );
+    fit(&s.repo, &["tag", "v1", "--delete", "--push"]);
+    assert_eq!(git(&hub, &["tag"]), "");
+    fit_err(&s.repo, &["tag", "v1", "--delete"], "unknown_tag");
+}
+
+#[test]
+fn branches_can_be_renamed_and_deleted_everywhere() {
+    let s = Sandbox::new();
+    let hub = s.hub();
+    fit(&s.repo, &["branch", "side"]);
+    fit(&s.repo, &["spawn", "one", "--onto", "side"]);
+    fit_err(
+        &s.repo,
+        &["branch", "side", "--rename", "x"],
+        "branch_in_use",
+    );
+    fit(&s.repo, &["drop", "-w", "one"]);
+    fit_err(
+        &s.repo,
+        &["branch", "side", "--rename", "main"],
+        "branch_exists",
+    );
+    fit(&s.repo, &["branch", "side", "--rename", "topic"]);
+    fit(&s.repo, &["switch", "topic"]);
+    let tip = commit(&s.repo, "t.txt", "t\n");
+    fit(&s.repo, &["switch", "main"]);
+    fit(&s.repo, &["push", "topic"]);
+
+    // The two copies do not count as each other's backup.
+    let args = ["branch", "topic", "--delete", "--push"];
+    fit_err(&s.repo, &args, "branch_not_merged");
+    assert_eq!(git(&hub, &["rev-parse", "topic"]), tip);
+    assert_eq!(git(&s.repo, &["rev-parse", "topic"]), tip);
+    fit(&s.repo, &["merge", "topic"]);
+    let out = fit(&s.repo, &args);
+    assert_eq!(
+        (&out["commit"], &out["remote_commit"]),
+        (&tip.clone().into(), &tip.into())
+    );
+    assert_eq!(git(&hub, &["branch", "--list", "topic"]), "");
+
+    fit(&s.repo, &["branch", "lost"]);
+    fit(&s.repo, &["switch", "lost"]);
+    let tip = commit(&s.repo, "l.txt", "l\n");
+    fit(&s.repo, &["switch", "main"]);
+    fit_err(
+        &s.repo,
+        &["branch", "lost", "--delete"],
+        "branch_not_merged",
+    );
+    assert_eq!(
+        fit(&s.repo, &["branch", "lost", "--delete", "--force"])["commit"],
+        tip
+    );
+}
+
+#[test]
+fn switching_keeps_edits_safe() {
+    let s = Sandbox::new();
+    fit(&s.repo, &["branch", "side"]);
+    commit(&s.repo, "b.txt", "B\n");
+    write(&s.repo, "b.txt", "edited\n");
+    fit_err(&s.repo, &["switch", "side"], "target_busy");
+    assert_eq!(read(&s.repo, "b.txt"), "edited\n");
+    git(&s.repo, &["checkout", "-q", "b.txt"]);
+    fit(&s.repo, &["switch", "side"]);
+    assert_eq!(git(&s.repo, &["branch", "--show-current"]), "side");
+    fit_err(&s.repo, &["switch", "nope"], "unknown_branch");
+    let ws = s.spawn("one");
+    fit_err(&ws, &["switch", "main"], "in_workspace");
+}
+
+#[test]
+fn remotes_and_settings_can_be_changed() {
+    let s = Sandbox::new();
+    fit(
+        &s.repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://me:secret@example.com/o/n",
+        ],
+    );
+    fit_err(&s.repo, &["remote", "add", "origin", "x"], "remote_exists");
+    let list = fit(&s.repo, &["remote"]);
+    assert_eq!(list["remotes"][0]["url"], "https://***@example.com/o/n");
+    fit(&s.repo, &["remote", "rename", "origin", "up"]);
+    fit(&s.repo, &["remote", "set-url", "up", "/x"]);
+    assert_eq!(
+        fit(&s.repo, &["remote"])["remotes"],
+        json!([{ "name": "up", "url": "/x", "push_url": "/x" }])
+    );
+    fit(&s.repo, &["remote", "remove", "up"]);
+    fit_err(&s.repo, &["remote", "remove", "up"], "unknown_remote");
+
+    assert_eq!(fit(&s.repo, &["config", "user.name"])["value"], "Tester");
+    fit(&s.repo, &["config", "fit.test", "a b"]);
+    assert_eq!(git(&s.repo, &["config", "fit.test"]), "a b");
+    fit(&s.repo, &["config", "fit.test", "--unset"]);
+    assert_eq!(fit(&s.repo, &["config", "fit.test"])["value"], Value::Null);
+}
+
+#[test]
+fn any_git_command_can_be_undone() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "a.txt", "precious\n");
+    write(&ws, "new.txt", "new\n");
+    let run = |dir: &Path, args: &[&str]| {
+        let out = command(dir, &["--json", "git"])
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        )
+    };
+    assert_eq!(run(&ws, &["reset", "--hard"]).0, Some(0));
+    assert_eq!(run(&ws, &["clean", "-fd"]).0, Some(0));
+    assert!(!ws.join("new.txt").exists());
+    fit(&ws, &["undo", "--steps", "2"]);
+    assert_eq!(
+        (read(&ws, "a.txt"), read(&ws, "new.txt")),
+        ("precious\n".into(), "new\n".into())
+    );
+
+    write(&s.repo, "a.txt", "precious\n");
+    run(&s.repo, &["checkout", "--", "a.txt"]);
+    fit(&s.repo, &["undo", "--main"]);
+    assert_eq!(read(&s.repo, "a.txt"), "precious\n");
+
+    let (_, json) = run(&s.repo, &["log", "--format=%s"]);
+    assert_eq!(
+        (&json["stdout"], &json["saved"]),
+        (&"Change a.txt\n".into(), &Value::Null)
+    );
+    let (code, json) = run(&s.repo, &["grep", "nowhere-to-be-found"]);
+    assert_eq!(
+        (code, &json["error"]["details"]["exit_code"]),
+        (Some(1), &1.into())
+    );
+
+    // No editor opens, and output that is not text comes through unchanged.
+    git(&s.repo, &["checkout", "-q", "a.txt"]);
+    git(&s.repo, &["config", "core.editor", "false"]);
+    assert_eq!(
+        run(&s.repo, &["commit", "--amend", "--allow-empty"]).0,
+        Some(0)
+    );
+    fs::write(s.repo.join("bin"), [0, 255, 10, 13]).unwrap();
+    git(&s.repo, &["add", "bin"]);
+    let out = command(&s.repo, &["git", "cat-file", "blob", ":bin"])
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, [0, 255, 10, 13]);
+}
+
+#[test]
+fn bisect_finds_the_commit_to_blame() {
+    let s = Sandbox::new();
+    let good = git(&s.repo, &["rev-parse", "main"]);
+    let mut bad = String::new();
+    for i in 0..6 {
+        let id = commit(&s.repo, "n.txt", &format!("{i}\n"));
+        if i == 3 {
+            bad = id;
+        }
+    }
+    write(&s.repo, "a.txt", "edited meanwhile\n");
+    let test = "test ! -e n.txt || test $(cat n.txt) -lt 3";
+    let out = fit(&s.repo, &["bisect", "--good", &good, "--run", test]);
+    assert_eq!(
+        (&out["first_bad"], &out["message"]),
+        (&bad.into(), &"Change n.txt".into())
+    );
+    assert_eq!(read(&s.repo, "a.txt"), "edited meanwhile\n");
+    // A command that says nothing about the commits blames nobody.
+    fit_err(
+        &s.repo,
+        &["bisect", "--good", &good, "--run", "false"],
+        "bad_arguments",
+    );
+    fit_err(
+        &s.repo,
+        &["bisect", "--good", &good, "--run", "true"],
+        "bad_arguments",
+    );
+    fit_err(
+        &s.repo,
+        &["bisect", "--good", "main", "--bad", &good, "--run", "true"],
+        "bad_arguments",
+    );
+    assert_eq!(git(&s.repo, &["worktree", "list"]).lines().count(), 1);
+    assert_eq!(git(&s.repo, &["for-each-ref", "refs/bisect"]), "");
+}

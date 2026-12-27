@@ -1,0 +1,49 @@
+#!/bin/sh
+# Stands in for curl in tests/github.rs. It is a file of its own, and not written
+# by the tests, because a file that was just written can be too busy to run.
+#
+# Answers come from "$FAKE/<method> <path>", or for GraphQL "$FAKE/<operation>":
+# the status on the first line, then the body. If "<name>.2" exists, it is the
+# answer from the second time on. Every request is added to "$FAKE/log".
+set -eu
+out=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --output) out=$2; shift ;;
+        *[Tt]oken*) echo "the token is among the arguments" >&2; exit 2 ;;
+    esac
+    shift
+done
+config=$(cat)
+field() { printf '%s\n' "$config" | sed -n "s/^$1 = \"\(.*\)\"\$/\1/p"; }
+url=$(field url)
+method=$(field request)
+body=$(field data-raw | sed 's/\\"/"/g; s/\\\\/\\/g')
+file=$(field upload-file)
+[ -z "$file" ] || body="file:$(cat "$file")"
+case "$url" in
+    https://api.github.com/*) path=${url#https://api.github.com/} ;;
+    https://uploads.github.com/*) path=${url#https://uploads.github.com/} ;;
+    *) echo "unexpected address $url" >&2; exit 6 ;;
+esac
+printf '%s\n' "$config" | grep -q '^header = "Authorization: Bearer test-token"$' ||
+    { printf '{"message":"Requires authentication"}\n401'; exit; }
+name=$(printf '%s %s' "$method" "$path" | tr '/' '_')
+if [ "$path" = graphql ]; then
+    name=$(printf '%s' "$body" | sed -n 's/.*"query":"[a-z]* \([A-Za-z]*\).*/\1/p')
+fi
+printf '%s\t%s\n' "$name" "$body" >> "$FAKE/log"
+answer="$FAKE/$name"
+if [ -e "$answer.2" ]; then
+    if [ -e "$answer.seen" ]; then answer="$answer.2"; else : > "$answer.seen"; fi
+fi
+if [ ! -e "$answer" ]; then
+    printf '{"message":"Not Found"}\n404'
+    exit
+fi
+if [ -n "$out" ]; then
+    sed 1d "$answer" > "$out"
+else
+    sed 1d "$answer"
+fi
+printf '\n%s' "$(head -n 1 "$answer")"

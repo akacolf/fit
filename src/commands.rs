@@ -129,9 +129,7 @@ pub fn spawn(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
         fs::create_dir_all(parent)?;
     }
     let path_arg = path.to_string_lossy().into_owned();
-    repo.git.run(&[
-        "worktree", "add", "--quiet", "--detach", "--", &path_arg, &base,
-    ])?;
+    repo.git.add_worktree(&path_arg, &base)?;
 
     let ws = Workspace {
         name: args.name,

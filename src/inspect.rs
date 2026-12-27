@@ -297,6 +297,11 @@ pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
     let patch = here.run(&["diff-tree", "-r", "-p", "-M", "--no-ext-diff", &before, &id])?;
     commit["files"] = as_rows(&here.changes(&before, &id)?).into();
     let (kept, omitted) = short_patch(&here, &patch, all, &[&before, &id], &[])?;
+    let shown = if limit::limits_text() {
+        limit::marked(&kept, &omitted)
+    } else {
+        patch
+    };
     commit["patch"] = kept.into();
     let landing = repo.checkpoint(&Repo::landed_ref(&id)).ok();
     commit["landing"] = json!(landing);
@@ -317,14 +322,14 @@ pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
         text.push('\n');
     }
     text += &format!(
-        "\n{}\n\n{patch}",
+        "\n{}\n\n{shown}",
         commit["message"].as_str().unwrap_or_default()
     );
     let mut facts = json!({ "commit": commit });
     limit::note(
         &mut facts,
         omitted,
-        "the patch leaves out the files in `omitted`: run fit show <commit>:<path> for the \
+        "the patch leaves out long files: run fit show <commit>:<path> for the \
          full contents of one, or add --all for the whole patch",
     );
     report(facts, text)
@@ -424,7 +429,7 @@ pub fn diff(
     if !out.status.success() {
         return Err(Error::new("git_failed", crate::git::text(&out.stderr)));
     }
-    let shown = crate::git::text(&out.stdout);
+    let mut shown = crate::git::text(&out.stdout);
     let mut facts = json!({ "base": base, "files": files });
     if args.stat {
         facts["stat"] = shown.clone().into();
@@ -438,11 +443,14 @@ pub fn diff(
             .map(|p| p.trim_start_matches("./").to_string());
         let named: Vec<String> = named.collect();
         let (kept, omitted) = short_patch(&repo.git, &shown, args.all, &options, &named)?;
+        if limit::limits_text() {
+            shown = limit::marked(&kept, &omitted);
+        }
         facts["patch"] = kept.into();
         limit::note(
             &mut facts,
             omitted,
-            "the patch leaves out the files in `omitted`: add --path <file> for all of one, \
+            "the patch leaves out long files: add --path <file> for all of one, \
              or --all for everything",
         );
     }

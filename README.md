@@ -123,6 +123,12 @@ the same time, so they should not need the same port or database.
   move the branch untested.
 - You can go on working in the workspace during the tests. Later edits are kept but
   not landed. If you sync or undo meanwhile, run `fit sync` afterwards.
+- Tests that sometimes fail for no reason would refuse good changes. With
+  `--reruns 2`, a change that is about to be refused is tested up to two more times
+  first. If it then passes it lands, and `failed_before` in the output and in `why`
+  says how often it did not. Runs that take too long are not repeated.
+- When the command fails, fit returns the last 4000 characters it printed and the path of a file
+  with all of it, in `.git/fit/logs`. The 50 newest are kept.
 - A command that runs for over 30 minutes is stopped and counts as failed. Change
   that with `--verify-timeout`.
 
@@ -188,6 +194,8 @@ in `.claude/settings.json`:
 - `--json` prints exactly one JSON object on stdout (`watch`: one per save), with `"ok": true` or
   `"ok": false` and an `error.code` to branch on.
 - fit never asks questions or opens an editor.
+- With `--json`, long test output does not fill the agent's context: `checkpoint --verify`
+  and `land --verify` return the end of it as `output`, and the path of the rest as `log`.
 - Repeating `checkpoint`, `sync` or `land` when nothing changed is a no-op.
 - `sync` and `land` either complete or, on conflict, leave your files alone and
   list the conflicting ones.

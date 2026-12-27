@@ -39,6 +39,9 @@ pub struct Request {
     pub message: String,
     pub command: String,
     pub timeout_secs: u64,
+    /// How often to run a failing command again before believing it.
+    #[serde(default)]
+    pub reruns: u32,
     pub author: String,
     pub committer: String,
 }
@@ -48,6 +51,7 @@ impl Request {
         self.ws.target == other.ws.target
             && self.command == other.command
             && self.timeout_secs == other.timeout_secs
+            && self.reruns == other.reruns
             && self.ws.warm == other.ws.warm
     }
 }
@@ -60,6 +64,9 @@ pub enum Answer {
         tree: String,
         /// How many changes were tested together.
         batch: usize,
+        /// How often the tests failed on these files before they passed.
+        #[serde(default)]
+        failed_before: u32,
     },
     Nothing,
     Refused {
@@ -237,7 +244,15 @@ struct Round<'a> {
     /// Target, command and so on, which the whole batch has in common.
     request: Request,
     /// Results by tree, so that splitting never repeats a run.
-    known: HashMap<String, std::result::Result<(), Error>>,
+    known: HashMap<String, Tested>,
+}
+
+/// What came of testing one tree.
+#[derive(Clone)]
+struct Tested {
+    verdict: std::result::Result<(), Error>,
+    /// How many runs failed.
+    failures: u32,
 }
 
 impl Round<'_> {
@@ -256,8 +271,16 @@ impl Round<'_> {
             };
 
             let tree = last.tree.clone();
-            let verdict = match self.test(&tip, &tree)? {
-                Ok(()) => match self.advance(&tip, &chosen)? {
+            // Reruns are for the change that would be blamed. A larger batch is
+            // split instead, which tests everything in it again anyway.
+            let reruns = match chosen.len() {
+                1 => self.request.reruns,
+                _ => 0,
+            };
+            let tested = self.test(&tip, &tree, reruns)?;
+            let failed_before = tested.failures;
+            let verdict = match tested.verdict {
+                Ok(()) => match self.advance(&tip, &chosen, failed_before)? {
                     Advance::Done(commits) => {
                         let batch = chosen.len();
                         for (c, commit) in chosen.into_iter().zip(commits) {
@@ -265,6 +288,7 @@ impl Round<'_> {
                                 commit,
                                 tree: c.tree,
                                 batch,
+                                failed_before,
                             })?;
                         }
                         list = later;
@@ -336,11 +360,32 @@ impl Round<'_> {
         Ok((chosen, later))
     }
 
-    /// Whether these files pass, as they would be on the target.
-    fn test(&mut self, tip: &str, tree: &str) -> Result<std::result::Result<(), Error>> {
-        if let Some(verdict) = self.known.get(tree) {
-            return Ok(verdict.clone());
+    /// Whether these files pass, as they would be on the target. Failing is only
+    /// believed after `reruns` more runs, also if it was seen in an earlier batch.
+    fn test(&mut self, tip: &str, tree: &str, reruns: u32) -> Result<Tested> {
+        loop {
+            let failures = match self.known.get(tree) {
+                None => 0,
+                Some(t) => match &t.verdict {
+                    // Running out of time again would take as long again.
+                    Err(e)
+                        if t.failures <= reruns
+                            && e.code == "verify_failed"
+                            && e.details["timed_out"] != true =>
+                    {
+                        t.failures
+                    }
+                    _ => return Ok(t.clone()),
+                },
+            };
+            let verdict = self.run(tip, tree)?;
+            let failures = failures + u32::from(verdict.is_err());
+            let tested = Tested { verdict, failures };
+            self.known.insert(tree.to_string(), tested);
         }
+    }
+
+    fn run(&mut self, tip: &str, tree: &str) -> Result<std::result::Result<(), Error>> {
         let commit = self.repo.as_change(tree, tip)?;
         self.site.check_out(&commit, &self.request.ws.warm)?;
         step("checked-out");
@@ -350,17 +395,15 @@ impl Round<'_> {
             &self.site.path,
             command,
             Duration::from_secs(self.request.timeout_secs),
-            &self.site.log(),
+            &self.repo.state.join("logs"),
         )?;
         self.site.quiet = quiet && outcome.quiet;
         let changed = self.site.changed_files(&commit)?;
-        let verdict = judge(command, &outcome, changed, tip);
-        self.known.insert(tree.to_string(), verdict.clone());
-        Ok(verdict)
+        Ok(judge(command, &outcome, changed, tip))
     }
 
     /// Commit the tested candidates and move the target to the last of them.
-    fn advance(&self, tip: &str, chosen: &[Candidate]) -> Result<Advance> {
+    fn advance(&self, tip: &str, chosen: &[Candidate], failed_before: u32) -> Result<Advance> {
         let repo = self.repo;
         let target = &self.request.ws.target;
         step("tested");
@@ -380,6 +423,7 @@ impl Round<'_> {
             let verify = Verify {
                 command: r.command.clone(),
                 exit_code: 0,
+                failed_before,
             };
             repo.record_landing(&r.ws, &r.head, commit, &c.tree, &r.message, Some(verify))?;
         }
@@ -405,6 +449,7 @@ fn judge(
         "exit_code": outcome.exit_code,
         "timed_out": outcome.timed_out,
         "output": outcome.output,
+        "log": outcome.log,
         "target_commit": tip,
         "files": changed,
     });
@@ -536,12 +581,6 @@ impl<'a> TestSite<'a> {
         })
     }
 
-    /// Where the output of the tests goes.
-    fn log(&self) -> PathBuf {
-        let name = self.path.file_name().unwrap_or_default();
-        self.repo.state.join(name).with_extension("log")
-    }
-
     /// Hold exactly the files of `commit` plus fresh copies of warm paths.
     fn check_out(&mut self, commit: &str, warm: &[PathBuf]) -> Result<()> {
         if self.used && self.reset(commit).is_err() {
@@ -641,9 +680,8 @@ fn remove(repo: &Repo, path: &Path) {
         let _ = fs::remove_dir_all(path);
         let _ = repo.git.run(&["worktree", "prune"]);
     }
-    // The path is never used again, so neither are its lock and log.
+    // The path is never used again, so neither is its lock.
     if let Some(name) = path.file_name() {
         let _ = fs::remove_file(repo.state.join("locks").join(name));
-        let _ = fs::remove_file(repo.state.join(name).with_extension("log"));
     }
 }

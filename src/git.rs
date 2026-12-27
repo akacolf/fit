@@ -261,7 +261,7 @@ impl Git {
         };
         let mut all = match self.with(|r| read(r.config()?.snapshot()?)) {
             // Those for all repositories count everywhere.
-            Err(e) if e.code == "not_a_repo" => read(git2::Config::open_default()?.snapshot()?)?,
+            Err(e) if e.code == "not_a_repo" => read(settings_for_all()?.snapshot()?)?,
             other => other?,
         };
         all.extend(config_from_env());
@@ -1357,6 +1357,36 @@ pub fn set_config(config: &mut git2::Config, key: &str, value: Option<&str>) -> 
         config.set_str(key, value)?;
     }
     Ok(())
+}
+
+/// The settings for all repositories, from the files where git looks for them. libgit2
+/// only heeds the variables that name other files when it opens a repository.
+pub fn settings_for_all() -> Result<git2::Config> {
+    use git2::{Config, ConfigLevel};
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    let no_system = std::env::var("GIT_CONFIG_NOSYSTEM")
+        .is_ok_and(|v| !matches!(v.to_lowercase().as_str(), "" | "0" | "false" | "no" | "off"));
+    let system = if no_system {
+        None
+    } else {
+        var("GIT_CONFIG_SYSTEM").or_else(|| Config::find_system().ok())
+    };
+    // One file takes the place of both usual ones.
+    let (xdg, global) = match var("GIT_CONFIG_GLOBAL") {
+        Some(file) => (None, Some(file)),
+        None => (Config::find_xdg().ok(), Config::find_global().ok()),
+    };
+    let mut config = Config::new()?;
+    for (file, level) in [
+        (system, ConfigLevel::System),
+        (xdg, ConfigLevel::XDG),
+        (global, ConfigLevel::Global),
+    ] {
+        if let Some(file) = file.filter(|file| file.exists()) {
+            config.add_file(&file, level, false)?;
+        }
+    }
+    Ok(config)
 }
 
 /// Settings given in the environment, as `GIT_CONFIG_COUNT` announces them.

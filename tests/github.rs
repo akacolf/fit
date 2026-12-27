@@ -790,6 +790,24 @@ fn how_to_merge_can_be_a_setting() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(email(), "e@f");
+    // As with git, the system's settings come second, and can be turned off.
+    let asked = |no_system: &str, key: &str| {
+        let out = s
+            .command(&["config", key])
+            .current_dir(&s.fake)
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .env("GIT_CONFIG_SYSTEM", s.fake.join("system"))
+            .env("GIT_CONFIG_NOSYSTEM", no_system)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["value"].clone()
+    };
+    let system = "[fit]\n\tauthorEmail = g@h\n\tother = yes\n";
+    fs::write(s.fake.join("system"), system).unwrap();
+    assert_eq!(asked("0", "fit.authorEmail"), "e@f");
+    assert_eq!(asked("0", "fit.other"), "yes");
+    assert_eq!(asked("1", "fit.other"), Value::Null);
 
     // Nothing is merged if it is not clear what to do then.
     let before = s.sent().len();

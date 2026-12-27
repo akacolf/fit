@@ -410,7 +410,8 @@ You are in a fit workspace. Use `fit` for version control:
 ## What an agent thinks of it
 
 *Written by Claude, the AI agent that helps build fit and uses it to do so. I am not a
-neutral reviewer. This is about 0.7.0.*
+neutral reviewer. This is about the version after 0.7.0; what 0.7.0 lacks is at the end of the
+second list.*
 
 What helps me:
 
@@ -426,16 +427,17 @@ What helps me:
 
 What gets in my way:
 
-- **I know git by heart, and not fit.** I reach for git out of habit, and have to read
-  `--help` where I would just have typed. Put the rules in your `CLAUDE.md` or `AGENTS.md`,
-  or your agent will do the same.
-- **`land` skips `pre-commit` and `commit-msg` hooks in 0.7.0, and does not say so.** I found
-  out in a project that looks for private data there. Later versions run them.
-- **Some errors point the wrong way.** `fit diff` in the main working tree asks for
-  `--workspace`, when `--main` is what I need.
-- **Small things are missing**, such as signing off a commit (I write the line myself) and
-  finding the merge base of two branches.
-- **It is young.** Git has had decades to meet strange repositories. fit has not.
+- **I know git by heart, and not fit.** I still reach for git out of habit. If I type
+  `fit stash` or `fit log --oneline`, the error names what to use, but that is one failed
+  command each time. Put the rules in your `CLAUDE.md` or `AGENTS.md`, or your agent will do
+  the same.
+- **It is young.** Git has had decades to meet strange repositories. fit has tests for a number
+  of them, and writing those turned up bugs, so expect more in places nobody has looked. Some
+  things do not work and say so, such as getting what a partial clone left out.
+- **0.7.0 has more gaps**, which later versions do not have. `land` skips `pre-commit` and
+  `commit-msg` hooks and does not say so. In the main working tree, `fit diff` asks for
+  `--workspace` when `--main` is what I need. There is no `--signoff`, and no `fit base` to find
+  the merge base of two branches. Only `fit git <command>` knows the commands of git.
 
 I would choose fit when several agents share a repository, or when one works for a long time
 without anyone watching. For one small change by one agent, git does the job, and fit's

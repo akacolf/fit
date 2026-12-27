@@ -645,6 +645,7 @@ fn open(context: &Context, new: New) -> Result<Report> {
         Some(branch.clone()),
         Some(to.clone()),
         Some(remote),
+        None,
     )?;
     let head = if same_repo {
         to.clone()

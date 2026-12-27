@@ -98,6 +98,10 @@ class NoGit(unittest.TestCase):
         self.assertEqual(done.returncode, 2)
         self.assertIn("git log: use fit history", done.stderr)
         self.assertIn("git ls-files: use fit git ls-files", done.stderr)
+        done = self.run_hook("git ls-files; git bundle", "0.7.0")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("git ls-files: use fit files", done.stderr)
+        self.assertNotIn("fit git", done.stderr)
         for command in ["echo 'unclosed; git push", None]:
             done = self.run_hook(command, "0.5.0")
             self.assertEqual((done.returncode, done.stderr), (0, ""), command)

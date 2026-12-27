@@ -65,8 +65,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
     steps:
+      # Without git, as fit has to work there too.
       - if: matrix.container
-        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates git
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:

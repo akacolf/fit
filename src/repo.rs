@@ -142,15 +142,15 @@ pub struct Repo {
 /// Whoever creates `index.lock` may change the index, which git, editors and libgit2 all
 /// respect. We need it before the first file changes, but libgit2 only takes it when it
 /// writes. So we take it, and have libgit2 write a copy that then replaces the index.
-struct SharedIndex {
-    repo: git2::Repository,
+pub struct SharedIndex {
+    pub repo: git2::Repository,
     index: PathBuf,
     copy: PathBuf,
     lock: PathBuf,
 }
 
 impl SharedIndex {
-    fn take(dir: &Path) -> Result<Self> {
+    pub fn take(dir: &Path) -> Result<Self> {
         let repo = Git::at(dir).open()?;
         let file = |name: &str| repo.path().join(name);
         let (index, lock) = (file("index"), file("index.lock"));
@@ -197,7 +197,7 @@ impl SharedIndex {
     }
 
     /// Make what was written the index.
-    fn finish(self) -> Result<()> {
+    pub fn finish(self) -> Result<()> {
         Ok(fs::rename(&self.copy, &self.index)?)
     }
 }
@@ -547,7 +547,7 @@ impl Repo {
     }
 
     /// Make the private index agree with the workspace's own about which files are
-    /// absent on purpose. That changes when someone uses `git sparse-checkout`, and
+    /// absent on purpose. That changes when someone uses `fit only` or `git sparse-checkout`, and
     /// git does not look at files that are marked as absent: edits to them would
     /// be missed.
     fn follow_sparse(&self, ws: &Workspace, private: &Git) -> Result<()> {

@@ -475,7 +475,9 @@ pub fn pull(
         if repo.checkout_of(&branch)?.is_some() {
             return Err(Error::new(
                 "unknown_branch",
-                format!("'{branch}' is checked out but has no commits yet; use fit git pull"),
+                format!(
+                    "'{branch}' is checked out but has no commits yet; get it with fit clone, in a new directory"
+                ),
             ));
         }
         repo.git.create_branch(&branch, &theirs)?;
@@ -596,8 +598,10 @@ pub fn push(
     branch: Option<String>,
     to: Option<String>,
     remote: Option<String>,
+    replacing: Option<String>,
 ) -> Result<Report> {
     let branch = branch_or_default(repo, cwd, branch)?;
+    let replacing = replacing.map(|rev| repo.git.commit_id(&rev)).transpose()?;
     let tip = repo
         .branch_tip(&branch)
         .map_err(|_| unknown_branch(&branch))?;
@@ -614,7 +618,7 @@ pub fn push(
     let change = net::Change {
         new: Some(&tip),
         name: &theirs,
-        lease: None,
+        lease: replacing.as_deref(),
     };
     let pushed = net::push(&repo.git, &remote, &change).map_err(|e| {
         let details = json!({
@@ -662,6 +666,7 @@ pub fn push(
             "to": to,
             "remote": remote,
             "commit": tip,
+            "replaced": replacing.filter(|_| pushed),
             "unlanded_files": unlanded,
         }),
         text,

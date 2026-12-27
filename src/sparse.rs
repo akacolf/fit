@@ -130,6 +130,13 @@ impl Sparse {
     }
 }
 
+/// Have all directories again, without touching the files yet.
+pub fn everything(repo: &Repository) -> Result<()> {
+    let mut own = git2::Config::open(&repo.path().join("config.worktree"))?;
+    own.set_bool("core.sparseCheckout", false)?;
+    Ok(())
+}
+
 /// Choose the directories of a working tree, without touching its files yet.
 pub fn choose(repo: &Repository, dirs: &[String]) -> Result<()> {
     // This setting must not reach the other working trees, so they need files of their

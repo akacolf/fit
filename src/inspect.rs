@@ -91,7 +91,7 @@ pub fn status(repo: &Repo) -> Result<Report> {
         remote = found.json();
     }
     if let Some(what) = busy {
-        text += &format!("a {what} is in progress: finish it, or run: fit git {what} --abort\n");
+        text += &format!("a {what} is in progress: finish it with git, or give it up: fit abort\n");
     }
     text += &list_changes(&rows);
     if rows.is_empty() {
@@ -146,7 +146,7 @@ fn uncommitted(r: &git2::Repository) -> Result<Vec<(String, String)>> {
 }
 
 /// What git was told to do here and has not finished.
-fn in_progress(git: &Git) -> Result<Option<&'static str>> {
+pub fn in_progress(git: &Git) -> Result<Option<&'static str>> {
     git.with(|r| {
         Ok([
             ("MERGE_HEAD", "merge"),
@@ -253,6 +253,40 @@ fn patches(
 }
 
 /// A commit with its changes or, as `<commit>:<path>`, a file or directory in it.
+/// Write a file as it was in a commit to `output`, whatever it contains.
+pub fn write_file(repo: &Repo, cwd: &Path, what: &str, output: &Path) -> Result<Report> {
+    let bad = |why: &str| Error::new("bad_arguments", why);
+    let (rev, path) = what
+        .split_once(':')
+        .filter(|(rev, path)| !rev.is_empty() && !path.is_empty())
+        .ok_or_else(|| bad("--output is for one file: fit show <commit>:<path> --output <file>"))?;
+    not_an_option(rev)?;
+    let git = Git::at(&repo.cwd_top);
+    let commit = git.commit_id(rev)?;
+    let id = match git.entry(&commit, path)? {
+        Some((mode, id)) if mode.starts_with("10") || mode == "120000" => id,
+        Some(_) => return Err(bad(&format!("{path} is not a file"))),
+        None => {
+            return Err(Error::new(
+                "unknown_file",
+                format!("{path} is not in {rev} (give its path from the top)"),
+            ));
+        }
+    };
+    let content = git.blob(&id)?;
+    let to = cwd.join(output);
+    let file = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(&to);
+    file.and_then(|mut file| std::io::Write::write_all(&mut file, &content))
+        .map_err(|e| Error::new("not_written", format!("{}: {e}", to.display())))?;
+    report(
+        json!({ "commit": commit, "path": path, "output": to, "bytes": content.len() }),
+        format!("wrote {} bytes to {}", content.len(), to.display()),
+    )
+}
+
 pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
     let here = Git::at(&repo.cwd_top);
     not_an_option(what)?;
@@ -342,7 +376,7 @@ fn show_file(git: &Git, rev: &str, path: &str) -> Result<Report> {
         .ok()
         .filter(|text| !text.contains('\0'));
     let text = content.clone().unwrap_or_else(|| {
-        format!("(binary; to write it to a file: fit git cat-file blob {id} > <file>)")
+        format!("(binary; to write it to a file: fit show {rev}:{path} --output <file>)")
     });
     report(
         json!({

@@ -2,8 +2,8 @@
 
 Use fit for version control in this repository, with the released version from
 `install.sh` or `fit update`, not a development build. Do not run git here: a hook in
-`.claude/hooks` stops it and names the fit command. What has no command of its own goes
-through `fit git <command>`. Git itself is only for trying things out in throwaway
+`.claude/hooks` stops it and names the fit command. Up to fit 0.6, `fit git <command>` runs
+what has no command of its own; later versions do without git. Git itself is only for trying things out in throwaway
 repositories in a temporary directory. For GitHub, use `fit pr`, `fit issue`, `fit run`,
 `fit release` and `fit api` instead of `gh`.
 

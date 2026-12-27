@@ -706,6 +706,42 @@ pub fn bring(repo: &Repository, paths: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Write the files of directories that were chosen since, and take away those of others,
+/// unless they have changes.
+pub fn follow_choice(repo: &Repository) -> Result<()> {
+    let top = top_of(repo)?;
+    let mut index = repo.index()?;
+    let stamp = stamp_of(&index);
+    let sparse = Sparse::of(repo)?;
+    let (mut missing, mut extra) = (Vec::new(), Vec::new());
+    for entry in index.iter() {
+        let wanted = sparse.as_ref().is_none_or(|s| s.includes(&entry.path));
+        let there = fs::symlink_metadata(top.join(as_path(&entry.path))).is_ok();
+        if wanted && is_absent(&entry) {
+            let entry = new_entry(entry.path, entry.id, entry.mode);
+            if there {
+                extra.push((entry, false));
+            } else {
+                missing.push(entry);
+            }
+        } else if !wanted && !is_absent(&entry) && there && unchanged(repo, &top, &entry, stamp)? {
+            extra.push((entry, true));
+        }
+    }
+    for entry in write_all(repo, &top, missing)? {
+        index.add(&entry)?;
+    }
+    for (mut entry, leave) in extra {
+        if leave {
+            remove_file(&top, as_path(&entry.path))?;
+            entry.flags_extended |= SKIP_WORKTREE;
+        }
+        index.add(&entry)?;
+    }
+    index.write()?;
+    Ok(())
+}
+
 /// Make the index agree with `tree`, leaving the files alone. What `other` knows about
 /// files that are the same there is taken over, which saves reading them.
 pub fn read_tree(repo: &Repository, tree: &Tree, other: Option<&Index>) -> Result<()> {
@@ -716,15 +752,18 @@ pub fn read_tree(repo: &Repository, tree: &Tree, other: Option<&Index>) -> Resul
     let sparse = Sparse::of(repo)?;
     let mut better: BTreeMap<Vec<u8>, IndexEntry> = BTreeMap::new();
     for mut entry in index.iter() {
-        if entry.flags_extended & SKIP_WORKTREE != 0 || entry.mtime.seconds() != 0 {
-            continue; // nothing to add
+        if is_absent(&entry) {
+            continue;
         }
         if sparse.as_ref().is_some_and(|s| !s.includes(&entry.path))
             && fs::symlink_metadata(top.join(as_path(&entry.path))).is_err()
         {
             let path = entry.path.clone();
+            // Reading a tree forgets this mark, also of a file that was here once.
             entry.flags_extended |= SKIP_WORKTREE;
             better.insert(path, entry);
+        } else if entry.mtime.seconds() != 0 {
+            // Nothing to add.
         } else if let Some(theirs) = other.and_then(|o| o.get_path(as_path(&entry.path), 0))
             && (theirs.id, theirs.mode) == (entry.id, entry.mode)
             && theirs.flags_extended & SKIP_WORKTREE == 0

@@ -18,38 +18,8 @@ use std::fs::{File, Metadata};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::SystemTime;
-
-/// The git to run. On macOS, `/usr/bin/git` is a launcher that looks up the real
-/// binary on every call and can double the cost, so do that lookup just once.
-fn program() -> &'static Path {
-    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
-    PROGRAM.get_or_init(|| real_apple_git().unwrap_or_else(|| "git".into()))
-}
-
-fn real_apple_git() -> Option<PathBuf> {
-    // DEVELOPER_DIR changes what the launcher picks; leave that case to it.
-    if !cfg!(target_os = "macos") || std::env::var_os("DEVELOPER_DIR").is_some() {
-        return None;
-    }
-    let path = std::env::var_os("PATH")?;
-    let first = std::env::split_paths(&path)
-        .map(|dir| dir.join("git"))
-        .find(|git| git.is_file())?;
-    if first != Path::new("/usr/bin/git") {
-        return None;
-    }
-    let selected = Path::new("/var/db/xcode_select_link");
-    let developer_dir = if selected.exists() {
-        selected
-    } else {
-        Path::new("/Library/Developer/CommandLineTools")
-    };
-    let git = developer_dir.join("usr/bin/git");
-    git.is_file().then_some(git)
-}
 
 pub struct Git {
     dir: PathBuf,
@@ -654,7 +624,7 @@ impl Git {
                 return Err(Error::new(
                     "shallow_clone",
                     format!(
-                        "the commit before {commit} is not in this shallow clone; run: fit git fetch --unshallow"
+                        "the commit before {commit} is not in this shallow clone; run: fit fetch --unshallow"
                     ),
                 ));
             }
@@ -877,54 +847,6 @@ impl Git {
                 commit = Some(before);
             }
         })
-    }
-
-    // --- the network, for which git is still needed
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(program());
-        cmd.arg("-C").arg(&self.dir).args(args);
-        for var in REDIRECTING_VARS {
-            cmd.env_remove(var);
-        }
-        // Nobody is there to answer a question or to close an editor.
-        cmd.env("LC_ALL", "C")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_EDITOR", "true");
-        cmd
-    }
-
-    /// Run any git command for the user, who may be piping something into it.
-    pub fn pass_through(&self, args: &[&str]) -> Result<Output> {
-        self.networked(args, Stdio::inherit())
-    }
-
-    /// The same, with the output going where that of fit goes.
-    pub fn pass_through_shown(&self, args: &[&str]) -> Result<ExitStatus> {
-        self.network_command(args)?
-            .status()
-            .map_err(|e| Error::new("git_missing", format!("could not run git: {e}")))
-    }
-
-    fn networked(&self, args: &[&str], stdin: Stdio) -> Result<Output> {
-        self.network_command(args)?
-            .stdin(stdin)
-            .output()
-            .map_err(|e| Error::new("git_missing", format!("could not run git: {e}")))
-    }
-
-    fn network_command(&self, args: &[&str]) -> Result<Command> {
-        let mut cmd = self.command(args);
-        // Like GIT_TERMINAL_PROMPT, but for ssh: fail instead of asking for a
-        // passphrase or about an unknown host. Leave any ssh of the user's own.
-        let chosen = ["GIT_SSH_COMMAND", "GIT_SSH"]
-            .iter()
-            .any(|var| std::env::var_os(var).is_some())
-            || self.config("core.sshCommand")?.is_some();
-        if !chosen {
-            cmd.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
-        }
-        Ok(cmd)
     }
 }
 

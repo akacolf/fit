@@ -50,6 +50,21 @@ SINCE_0_5 = SINCE_0_4 | {
     "switch": "fit switch",
     "tag": "fit tag",
 }
+SINCE_0_7 = SINCE_0_5 | {
+    "cat-file": "fit show <commit>:<path> --output <file>",
+    "commit": "fit land, or fit commit in the main working tree",
+    "gc": "fit gc",
+    "grep": "fit grep",
+    "ls-files": "fit files",
+    "ls-tree": "fit files --at <commit>",
+    "merge": "fit merge or fit abort",
+    "push": "fit push, with --replacing <commit> to force",
+    "rebase": "fit sync or fit abort",
+    "reflog": "fit moves",
+    "reset": "fit reset for a branch, or fit undo for files",
+    "rev-parse": "fit show <commit>",
+    "sparse-checkout": "fit only",
+}
 # Commands that run the command after them, with their options that take a value.
 WRAPPERS = {
     "builtin": (), "caffeinate": ("-t", "-w"), "command": (), "exec": ("-a",),
@@ -398,6 +413,8 @@ def beyond_0_4(args):
 
 def advice(args, version):
     """The fit command to use for these git arguments, or None to let them through."""
+    if version >= (0, 7):  # where `fit git` runs nothing
+        return SINCE_0_7.get(args[0], "one of the commands in fit --help")
     if version >= (0, 5):
         return SINCE_0_5.get(args[0], "fit git " + args[0])
     if version >= (0, 4) and not beyond_0_4(args):

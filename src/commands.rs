@@ -234,7 +234,7 @@ fn populate(
 }
 
 /// The name git has for a directory that is given to `--only`.
-fn check_only(repo: &Repo, commit: &str, dir: &str) -> Result<String> {
+pub fn check_only(repo: &Repo, commit: &str, dir: &str) -> Result<String> {
     let bad = |why: &str| Error::new("invalid_only_path", format!("--only {dir}: {why}"));
     let mut parts = Vec::new();
     for part in Path::new(dir).components() {
@@ -765,13 +765,15 @@ pub fn land(repo: &Repo, ws: &Workspace, args: Land) -> Result<Report> {
         return Err(Error::new("empty_message", "the commit message is empty"));
     }
     let message = format!("{}\n", args.message.trim_end());
-    match args.verify {
+    let landed = match args.verify {
         Some(command) => {
             let limits = (args.timeout_secs, args.reruns);
             land_tested(repo, ws, message, command, limits)
         }
         None => land_now(repo, ws, &message, args.verified),
-    }
+    }?;
+    crate::gc::if_needed(repo);
+    Ok(landed)
 }
 
 fn land_tested(

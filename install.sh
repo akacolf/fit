@@ -68,21 +68,6 @@ check_sum() {
         fail "the checksum of the download does not match; nothing was installed"
 }
 
-check_git() {
-    version=$(git --version 2>/dev/null | cut -d ' ' -f 3) || true
-    major=${version%%.*}
-    rest=${version#*.}
-    minor=${rest%%.*}
-    case "$major:$minor" in
-        *[!0-9:]* | :* | *:) echo "fit needs git 2.38 or newer, and git was not found." ;;
-        *)
-            if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 38 ]; }; then
-                echo "fit needs git 2.38 or newer, and you have $version."
-            fi
-            ;;
-    esac
-}
-
 check_path() {
     found=$(command -v fit || true)
     if [ -z "$found" ]; then
@@ -129,7 +114,6 @@ main() {
     staged=
 
     echo "Installed $("$dir/fit" --version) to $dir/fit"
-    check_git
     check_path
 }
 

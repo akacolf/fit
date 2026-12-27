@@ -704,15 +704,15 @@ fn land_verify_stops_commands_that_hang() {
     let s = Sandbox::new();
     let ws = s.spawn("one");
     write(&ws, "n.txt", "n");
-    // Not the same as in another run of these tests on this machine.
+    // A name of its own: the same test may be running elsewhere on this machine.
     let sleep = format!("sleep 98765.{}", std::process::id());
-    let command = format!("{sleep} & wait");
+    let hang = format!("{sleep} & wait");
     let args = [
         "land",
         "-m",
         "n",
         "--verify",
-        &command,
+        &hang,
         "--verify-timeout",
         "1",
     ];

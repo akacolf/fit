@@ -1,0 +1,189 @@
+//! Answers for people who type what they know from git.
+//!
+//! What git calls something else, or does with an option that fit does not have, is never
+//! run as something similar. It fails as before, but says what to use.
+
+use crate::error::Error;
+use crate::tree::{Known, instead_of};
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use serde_json::json;
+
+/// Any argument that is not an option, where a command takes no more of them.
+const MORE: &str = "<more>";
+/// A count such as `-5`.
+const COUNT: &str = "-<number>";
+
+/// What to do about options and arguments of git, with the command they belong to.
+fn advice() -> impl Iterator<Item = (&'static str, Vec<&'static str>, &'static str)> {
+    let mut lines = include_str!("habits.txt")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    std::iter::from_fn(move || {
+        let mut words = lines.next()?.split(' ');
+        Some((words.next()?, words.collect(), lines.next()?.trim()))
+    })
+}
+
+/// What there is to say about one argument of a git command.
+fn about(command: &str, arg: &str) -> Option<&'static str> {
+    // `--format=x` is about --format, and `-n5` about -n.
+    let name = arg.split('=').next().unwrap_or(arg);
+    let count = name.len() > 1 && name[1..].bytes().all(|b| b.is_ascii_digit());
+    let names = match name {
+        _ if name.starts_with("--") => vec![name],
+        _ if name.starts_with('-') && count => vec![COUNT],
+        _ if name.starts_with('-') => vec![name, name.get(..2).unwrap_or(name)],
+        _ => vec![name, MORE],
+    };
+    names.into_iter().find_map(|name| {
+        advice()
+            .find(|(of, options, _)| *of == command && options.contains(&name))
+            .map(|(.., advice)| advice)
+    })
+}
+
+/// What there is to say about the options of a command that fit does not have at all.
+pub fn about_any(command: &str, args: &[String]) -> Option<&'static str> {
+    args.iter()
+        .take_while(|arg| *arg != "--")
+        .filter(|arg| arg.starts_with('-') || matches!(command, "stash" | "worktree"))
+        .find_map(|arg| about(command, arg))
+}
+
+/// Explain a command line that fit could not read, if it is one that git could.
+pub fn explain(args: &[String], error: &clap::Error) -> Option<Error> {
+    let at = args.iter().position(|arg| !arg.starts_with('-'))?;
+    let (command, rest) = (args[at].as_str(), &args[at + 1..]);
+    let culprit = |kind| match error.get(kind) {
+        Some(ContextValue::String(text)) => Some(text.as_str()),
+        _ => None,
+    };
+    let unknown = match error.kind() {
+        ErrorKind::InvalidSubcommand => culprit(ContextKind::InvalidSubcommand)?,
+        ErrorKind::UnknownArgument => culprit(ContextKind::InvalidArg)?,
+        ErrorKind::MissingRequiredArgument if command == "show" => {
+            let why = "say which commit: fit show HEAD, or fit show <commit>:<path> for a file";
+            return Some(usage(why.into()).with(json!({ "use": "fit show HEAD" })));
+        }
+        _ => return None,
+    };
+    if unknown != command || error.kind() != ErrorKind::InvalidSubcommand {
+        let advice = about(command, unknown)?;
+        let why = format!("fit {command} does not take '{unknown}': {advice}");
+        return Some(Error::new("unknown_option", why).with(json!({ "use": advice })));
+    }
+    let (why, use_) = match instead_of(command) {
+        Known::Use(use_) => (
+            format!("fit has no command '{command}'; use {use_}"),
+            Some(use_),
+        ),
+        Known::Nothing => (
+            format!(
+                "fit has no command '{command}', nor another one that does what it does in git"
+            ),
+            None,
+        ),
+        // Perhaps a slip, for which there are other suggestions.
+        Known::NotGit => return None,
+    };
+    let more = about_any(command, rest).map_or(String::new(), |advice| format!("; {advice}"));
+    Some(Error::new("unknown_command", why + &more).with(json!({ "use": use_ })))
+}
+
+/// A command line that makes no sense to fit.
+pub fn usage(why: String) -> Error {
+    Error::new("bad_usage", why)
+}
+
+/// What to add to the message if what was given is not a commit but could be meant otherwise.
+pub fn not_a_commit(mut error: Error, given: &str, is_path: bool) -> Error {
+    if error.code == "unknown_revision" {
+        if let Some((from, to)) = given.split_once("...").or(given.split_once("..")) {
+            let or_head = |rev: &str| if rev.is_empty() { "HEAD" } else { rev }.to_string();
+            let (from, to) = (or_head(from), or_head(to));
+            error.message += &format!("; to compare two: fit diff {from} {to}");
+        } else if is_path {
+            error.message += &format!("; for a file or directory: --path {given}");
+        }
+    }
+    error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{Command, CommandFactory};
+
+    /// The commands of fit in a text, each with the words after it.
+    fn commands(text: &str) -> Vec<Vec<&str>> {
+        let words = |part| str::split(part, [' ', ',', ';', ':', '`']).collect();
+        text.split("fit ").skip(1).map(words).collect()
+    }
+
+    fn has_option(command: &Command, option: &str) -> bool {
+        command.get_arguments().any(|arg| {
+            arg.get_long()
+                .is_some_and(|long| option == format!("--{long}"))
+                || arg
+                    .get_short()
+                    .is_some_and(|short| option == format!("-{short}"))
+        })
+    }
+
+    #[test]
+    fn advice_is_about_commands_and_options_that_exist() {
+        let mut fit = crate::Cli::command();
+        fit.build();
+        let mut seen = 0;
+        let mut check = |text: &str, own: Option<&str>| {
+            for words in commands(text) {
+                // As in "fit has no staging area".
+                let Some(command) = fit.find_subcommand(words[0]) else {
+                    let says = [
+                        "has",
+                        "does",
+                        "only",
+                        "makes",
+                        "runs",
+                        "never",
+                        "takes",
+                        "--help",
+                        "--version",
+                    ];
+                    assert!(says.contains(&words[0]), "{text}");
+                    continue;
+                };
+                seen += 1;
+                for option in words.iter().filter(|w| w.starts_with('-')) {
+                    assert!(has_option(command, option), "{option} in: {text}");
+                }
+            }
+            // An option on its own is one of the command that was typed.
+            if let Some(own) = own.and_then(|name| fit.find_subcommand(name)) {
+                let first = text.split("fit ").next().unwrap_or_default();
+                for option in first.split([' ', ',']).filter(|w| w.starts_with('-')) {
+                    assert!(has_option(own, option), "{option} in: {text}");
+                }
+            }
+        };
+        for (command, options, advice) in advice() {
+            check(advice, Some(command));
+            // It would never be shown if fit had the option.
+            if let Some(command) = crate::Cli::command().find_subcommand(command) {
+                for option in options.iter().filter(|o| o.starts_with('-')) {
+                    assert!(
+                        !has_option(command, option),
+                        "{} has {option}",
+                        command.get_name()
+                    );
+                }
+            }
+        }
+        for name in crate::tree::GIT_COMMANDS {
+            if let Known::Use(advice) = instead_of(name) {
+                check(advice, None);
+            }
+        }
+        assert!(seen > 100, "{seen}");
+    }
+}

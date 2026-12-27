@@ -862,6 +862,151 @@ fn bisect_copes_with_commands_that_misbehave() {
     assert_eq!(git(&s.repo, &["worktree", "list"]).lines().count(), 1);
 }
 
+/// What a command line that is not one of fit is answered with.
+fn answer(dir: &Path, args: &[&str], code: &str) -> String {
+    let (status, out) = raw(dir, args);
+    assert_eq!(status, 2, "fit {args:?}: {out}");
+    assert_eq!(out["error"]["code"], code, "fit {args:?}: {out}");
+    // People see the same without --json.
+    let plain = command(dir, args).output().unwrap();
+    let message = out["error"]["message"].as_str().unwrap();
+    assert_eq!(plain.status.code(), Some(2));
+    if code != "bad_usage" {
+        assert_eq!(
+            String::from_utf8(plain.stderr).unwrap(),
+            format!("error[{code}]: {message}\n")
+        );
+    }
+    message.to_string()
+}
+
+#[test]
+fn what_people_know_from_git_is_answered_and_not_run() {
+    let s = Sandbox::new();
+    commit(&s.repo, "b.txt", "B\n");
+    write(&s.repo, "a.txt", "precious\n");
+    let before = git(&s.repo, &["for-each-ref"]);
+    for (typed, code, way) in [
+        ("stash", "unknown_command", "use fit checkpoint"),
+        ("stash pop", "unknown_command", "fit undo"),
+        ("add .", "unknown_command", "use fit checkpoint"),
+        ("cherry-pick HEAD", "unknown_command", "use fit pick"),
+        ("checkout main", "unknown_command", "use fit switch"),
+        ("checkout -b x", "unknown_command", "fit start <name>"),
+        ("rebase main", "unknown_command", "use fit sync"),
+        ("rebase --abort", "unknown_command", "fit abort"),
+        ("blame a.txt", "unknown_command", "fit why <file>:<line>"),
+        ("worktree add ../x", "unknown_command", "fit spawn <name>"),
+        ("rm a.txt", "unknown_command", "the programs rm and mv"),
+        ("submodule update", "unknown_command", "nor another one"),
+        ("log --oneline", "unknown_option", "fit history"),
+        ("log -5", "unknown_option", "-n <number>"),
+        ("log main", "unknown_option", "fit history"),
+        ("commit -am x", "unknown_option", "leave it out"),
+        ("commit --amend", "unknown_option", "fit reset HEAD~1"),
+        ("commit -m x a.txt", "unknown_option", "fit spawn"),
+        ("status -s", "unknown_option", "leave it out"),
+        ("diff --cached", "unknown_option", "no staging area"),
+        ("branch -D main", "unknown_option", "--delete"),
+        ("branch x HEAD", "unknown_option", "--from <commit>"),
+        ("switch -c x", "unknown_option", "fit start <name>"),
+        (
+            "reset --hard HEAD~1",
+            "unknown_option",
+            "fit reset <commit>",
+        ),
+        ("push --force", "unknown_option", "--replacing"),
+        ("push origin main", "unknown_option", "--remote <remote>"),
+        ("push -u origin x", "unknown_option", "leave it out"),
+        ("pull --rebase", "unknown_option", "never rebases"),
+        ("fetch origin", "unknown_option", "--remote <remote>"),
+        ("merge --abort", "unknown_option", "fit abort"),
+        ("history --format=%H", "unknown_option", "--json"),
+        ("remote -v", "unknown_option", "fit remote"),
+        (
+            "remote rm origin",
+            "unknown_option",
+            "fit remote remove <name>",
+        ),
+        ("show", "bad_usage", "fit show HEAD"),
+    ] {
+        let args: Vec<&str> = typed.split(' ').collect();
+        let (status, out) = raw(&s.repo, &args);
+        assert_eq!(status, 2, "fit {typed}: {out}");
+        let said = if typed == "show" {
+            out["error"]["message"].as_str().unwrap().to_string()
+        } else {
+            answer(&s.repo, &args, code)
+        };
+        assert!(said.contains(way), "fit {typed}: {said}");
+        assert!(out["error"]["details"]["use"] != Value::Null || way == "nor another one");
+    }
+    assert_eq!(git(&s.repo, &["for-each-ref"]), before);
+    assert_eq!(read(&s.repo, "a.txt"), "precious\n");
+
+    // `fit git` says the same about options.
+    let out = fit_err(&s.repo, &["git", "checkout", "-b", "x"], "no_git");
+    let said = out["error"]["message"].as_str().unwrap();
+    assert!(said.contains("fit start <name>"), "{said}");
+}
+
+#[test]
+fn other_mistakes_are_not_taken_for_git() {
+    let s = Sandbox::new();
+    for args in [
+        &["stauts"][..],
+        &["status", "--frob"],
+        &["pr", "--frob"],
+        &["land"],
+    ] {
+        let said = answer(&s.repo, args, "bad_usage");
+        assert!(!said.contains("git"), "{said}");
+    }
+    let out = command(&s.repo, &["stauts"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("'status'"));
+    // Help is no mistake.
+    let out = command(&s.repo, &["--json", "land", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Usage: fit land"));
+}
+
+#[test]
+fn what_is_no_commit_is_explained() {
+    let s = Sandbox::new();
+    commit(&s.repo, "b.txt", "B\n");
+    for (args, way) in [
+        (&["diff", "main~1..main"][..], "fit diff main~1 main"),
+        (&["diff", "main~1..", "--main"], "fit diff main~1 HEAD"),
+        (&["diff", "--main", "a.txt"], "--path a.txt"),
+        (&["diff", "main", "a.txt"], "--path a.txt"),
+        (&["history", "a.txt"], "--path a.txt"),
+    ] {
+        let out = fit_err(&s.repo, args, "unknown_revision");
+        let said = out["error"]["message"].as_str().unwrap();
+        assert!(said.ends_with(way), "{args:?}: {said}");
+    }
+    let out = fit_err(&s.repo, &["diff", "x", "y"], "unknown_revision");
+    assert_eq!(out["error"]["message"], "no such commit: x");
+}
+
+#[test]
+fn the_advice_on_replacing_a_commit_works() {
+    let s = Sandbox::new();
+    let first = git(&s.repo, &["rev-parse", "main"]);
+    write(&s.repo, "a.txt", "one\n");
+    fit(&s.repo, &["commit", "-m", "Wrong"]);
+    write(&s.repo, "b.txt", "two\n");
+    fit(&s.repo, &["reset", "HEAD~1"]);
+    fit(&s.repo, &["undo", "--main"]);
+    fit(&s.repo, &["commit", "-m", "Right"]);
+    assert_eq!(git(&s.repo, &["rev-parse", "main~1"]), first);
+    assert_eq!(git(&s.repo, &["log", "-1", "--format=%s"]), "Right");
+    assert_eq!(git(&s.repo, &["show", "main:a.txt"]), "one");
+    assert_eq!(git(&s.repo, &["show", "main:b.txt"]), "two");
+}
+
 #[test]
 fn git_is_answered_with_the_command_of_fit() {
     let s = Sandbox::new();

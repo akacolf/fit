@@ -2,7 +2,9 @@
 
 use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
-use crate::git::{Git, split_nul};
+use crate::files;
+use crate::git::{Git, letters, patch};
+use crate::history;
 use crate::limit;
 use crate::remote::{branch_or_default, distance};
 use crate::repo::Repo;
@@ -75,35 +77,7 @@ pub fn status(repo: &Repo) -> Result<Report> {
     let here = Git::at(&repo.cwd_top);
     let branch = here.current_branch();
     let head = here.commit_id("HEAD").ok();
-    let out = here.output(&[
-        "status",
-        "--porcelain",
-        "-z",
-        "--untracked-files=all",
-        "--no-renames",
-    ])?;
-    if !out.status.success() {
-        return Err(Error::new(
-            "git_failed",
-            crate::git::text(&out.stderr).to_string(),
-        ));
-    }
-    let changes: Vec<(String, String)> = split_nul(&out.stdout)
-        .iter()
-        .filter_map(|line| {
-            let (code, path) = (line.get(..2)?, line.get(3..)?);
-            let status = match code {
-                "DD" | "AA" => "U",
-                _ if code.contains('U') => "U",
-                "??" => "A",
-                _ if code.contains('D') => "D",
-                _ if code.contains('A') => "A",
-                _ if code.contains('T') => "T",
-                _ => "M",
-            };
-            Some((status.to_string(), path.to_string()))
-        })
-        .collect();
+    let changes = here.with(uncommitted)?;
     let rows = as_rows(&changes);
     let busy = in_progress(&here)?;
     let mut text = match &branch {
@@ -132,21 +106,59 @@ pub fn status(repo: &Repo) -> Result<Report> {
     )
 }
 
+/// The files that differ from the newest commit, each with a letter for how.
+fn uncommitted(r: &git2::Repository) -> Result<Vec<(String, String)>> {
+    let mut options = git2::StatusOptions::new();
+    options
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .update_index(true);
+    let index = files::index_of(r)?;
+    let found = r.statuses(Some(&mut options))?;
+    let mut all: Vec<_> = found
+        .iter()
+        .filter_map(|entry| {
+            use git2::Status as S;
+            let s = entry.status();
+            let any = |of: S| s.intersects(of);
+            if s == S::WT_DELETED && files::left_out(&index, entry.path_bytes()) {
+                return None;
+            }
+            let letter = if any(S::CONFLICTED) {
+                "U"
+            } else if any(S::WT_DELETED | S::INDEX_DELETED) && !any(S::WT_NEW) {
+                "D"
+            } else if any(S::INDEX_NEW) || s == S::WT_NEW {
+                "A"
+            } else if any(S::WT_TYPECHANGE | S::INDEX_TYPECHANGE) {
+                "T"
+            } else if s.is_empty() || any(S::IGNORED) {
+                return None;
+            } else {
+                "M"
+            };
+            let path = String::from_utf8_lossy(entry.path_bytes()).into_owned();
+            Some((letter.to_string(), path))
+        })
+        .collect();
+    all.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(all)
+}
+
 /// What git was told to do here and has not finished.
 fn in_progress(git: &Git) -> Result<Option<&'static str>> {
-    for (name, what) in [
-        ("MERGE_HEAD", "merge"),
-        ("CHERRY_PICK_HEAD", "cherry-pick"),
-        ("REVERT_HEAD", "revert"),
-        ("rebase-merge", "rebase"),
-        ("rebase-apply", "rebase"),
-    ] {
-        let path = git.run(&["rev-parse", "--path-format=absolute", "--git-path", name])?;
-        if Path::new(&path).exists() {
-            return Ok(Some(what));
-        }
-    }
-    Ok(None)
+    git.with(|r| {
+        Ok([
+            ("MERGE_HEAD", "merge"),
+            ("CHERRY_PICK_HEAD", "cherry-pick"),
+            ("REVERT_HEAD", "revert"),
+            ("rebase-merge", "rebase"),
+            ("rebase-apply", "rebase"),
+        ]
+        .into_iter()
+        .find(|(name, _)| r.path().join(name).exists())
+        .map(|(_, what)| what))
+    })
 }
 
 pub struct History {
@@ -157,33 +169,6 @@ pub struct History {
     pub grep: Option<String>,
     pub since: Option<String>,
     pub until: Option<String>,
-}
-
-/// Read commits with `git log`, given its arguments.
-fn read_commits(git: &Git, args: &[&str]) -> Result<Vec<Value>> {
-    let format = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%at%x1f%ct%x1f%B";
-    let mut all = vec!["log", "-z", "--no-show-signature", format];
-    all.extend(args);
-    let out = git.run(&all)?;
-    Ok(out
-        .split('\0')
-        .filter_map(|record| {
-            let f: Vec<&str> = record.splitn(9, '\u{1f}').collect();
-            let [id, parents, an, ae, cn, ce, at, ct, message] = f[..] else {
-                return None;
-            };
-            let parents: Vec<&str> = parents.split_whitespace().collect();
-            Some(json!({
-                "id": id,
-                "parents": parents,
-                "author": { "name": an, "email": ae },
-                "committer": { "name": cn, "email": ce },
-                "authored_unix": at.parse::<i64>().ok(),
-                "committed_unix": ct.parse::<i64>().ok(),
-                "message": message.trim_end(),
-            }))
-        })
-        .collect())
 }
 
 fn subject(commit: &Value) -> &str {
@@ -211,19 +196,24 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
         },
     };
     not_an_option(&range)?;
-    let mut options = vec![format!("--max-count={}", args.limit)];
-    for (name, value) in [
-        ("author", args.author),
-        ("grep", args.grep),
-        ("since", args.since),
-        ("until", args.until),
-    ] {
-        options.extend(value.map(|v| format!("--{name}={v}")));
-    }
-    let mut all: Vec<&str> = options.iter().map(String::as_str).collect();
-    all.extend([range.as_str(), "--"]);
-    all.extend(args.paths.iter().map(String::as_str));
-    let commits = read_commits(&here, &all)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let read = |text: Option<String>| text.map(|t| history::date(&t, now)).transpose();
+    let wanted = history::Wanted {
+        limit: args.limit,
+        paths: args.paths,
+        author: args.author,
+        grep: args.grep,
+        since: read(args.since)?,
+        until: read(args.until)?,
+    };
+    let commits = here.with(|r| {
+        history::find(r, &range, &wanted)?
+            .iter()
+            .map(|id| history::describe(r, &id.to_string()))
+            .collect::<Result<Vec<_>>>()
+    })?;
     let text: String = commits
         .iter()
         .map(|c| {
@@ -243,35 +233,23 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
     report(json!({ "range": range, "commits": commits }), text)
 }
 
-/// The part of a patch to show, without files that would make it too long unless `all`
-/// of it was asked for, and what was left out. `options` are those that
-/// `git diff-tree` made it with.
-fn short_patch(
+/// A patch between two trees or commits, and the part of it to show: without files that
+/// would make it too long, unless `all` of it was asked for. Also says what was left out.
+fn patches(
     git: &Git,
-    patch: &str,
+    (from, to): (&str, &str),
     all: bool,
-    options: &[&str],
+    paths: &[String],
     named: &[String],
-) -> Result<(String, Vec<Value>)> {
-    if all || !limit::is_long(patch) {
-        return Ok((patch.to_string(), Vec::new()));
-    }
-    let mut args = vec!["diff-tree", "-r", "-M", "--name-status", "-z"];
-    args.extend(options);
-    let out = git.output(&args)?;
-    if !out.status.success() {
-        return Err(Error::new("git_failed", crate::git::text(&out.stderr)));
-    }
-    let mut fields = split_nul(&out.stdout).into_iter();
-    let mut changes = Vec::new();
-    while let (Some(status), Some(mut path)) = (fields.next(), fields.next()) {
-        // Renamed: the old name comes first.
-        if status.starts_with(['R', 'C']) {
-            path = fields.next().unwrap_or(path);
+) -> Result<(String, String, Vec<Value>)> {
+    git.compare(from, to, paths, true, |diff| {
+        let whole = patch(diff)?;
+        if all || !limit::is_long(&whole) {
+            return Ok((whole.clone(), whole, Vec::new()));
         }
-        changes.push((status, path));
-    }
-    Ok(limit::patch(patch, &changes, named))
+        let (kept, omitted) = limit::patch(&whole, &letters(diff)?, named);
+        Ok((whole, kept, omitted))
+    })
 }
 
 /// A commit with its changes or, as `<commit>:<path>`, a file or directory in it.
@@ -289,14 +267,11 @@ pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
         return show_file(&here, rev, path.trim_end_matches('/'));
     }
     let id = here.commit_id(what)?;
-    let mut commit = read_commits(&here, &["-1", &id, "--"])?
-        .pop()
-        .ok_or_else(|| Error::new("git_failed", "git log gave no answer"))?;
+    let mut commit = here.with(|r| history::describe(r, &id))?;
     // A merge is shown as what it brought to the branch.
     let before = here.tree_before(&id)?;
-    let patch = here.run(&["diff-tree", "-r", "-p", "-M", "--no-ext-diff", &before, &id])?;
+    let (patch, kept, omitted) = patches(&here, (&before, &id), all, &[], &[])?;
     commit["files"] = as_rows(&here.changes(&before, &id)?).into();
-    let (kept, omitted) = short_patch(&here, &patch, all, &[&before, &id], &[])?;
     let shown = if limit::limits_text() {
         limit::marked(&kept, &omitted)
     } else {
@@ -350,8 +325,7 @@ fn show_file(git: &Git, rev: &str, path: &str) -> Result<Report> {
     };
     let (mode, id) = entry.ok_or_else(missing)?;
     if mode == "040000" {
-        let out = git.output(&["ls-tree", "--name-only", "-z", &id])?;
-        let names = split_nul(&out.stdout);
+        let names = git.names_in(&id)?;
         let text = names.join("\n");
         return report(
             json!({ "commit": commit, "path": path, "mode": mode, "entries": names }),
@@ -412,40 +386,31 @@ pub fn diff(
             (base, repo.snapshot(&ws)?)
         }
     };
-    let limited = |options: &[&'static str]| {
-        let mut all = vec!["diff-tree", "-r"];
-        all.extend(options);
-        all.extend([base.as_str(), new.as_str(), "--"]);
-        all.extend(args.paths.iter().map(String::as_str));
-        repo.git.output(&all)
-    };
-    let files = if args.paths.is_empty() {
-        repo.git.changed_files(&base, &new)?
-    } else {
-        split_nul(&limited(&["--name-only", "--no-renames", "-z"])?.stdout)
-    };
-    let form = if args.stat { "--stat" } else { "-p" };
-    let out = limited(&[form, "-M", "--no-ext-diff"])?;
-    if !out.status.success() {
-        return Err(Error::new("git_failed", crate::git::text(&out.stderr)));
-    }
-    let mut shown = crate::git::text(&out.stdout);
+    let ends = (base.as_str(), new.as_str());
+    let files = repo
+        .git
+        .compare(ends.0, ends.1, &args.paths, false, letters)?;
+    let files: Vec<String> = files.into_iter().map(|(_, path)| path).collect();
     let mut facts = json!({ "base": base, "files": files });
+    let shown;
     if args.stat {
+        shown = repo
+            .git
+            .compare(ends.0, ends.1, &args.paths, true, crate::git::stat)?;
         facts["stat"] = shown.clone().into();
     } else {
-        let mut options = vec![base.as_str(), new.as_str(), "--"];
-        options.extend(args.paths.iter().map(String::as_str));
         // A directory does not name the files in it.
         let named = args
             .paths
             .iter()
             .map(|p| p.trim_start_matches("./").to_string());
         let named: Vec<String> = named.collect();
-        let (kept, omitted) = short_patch(&repo.git, &shown, args.all, &options, &named)?;
-        if limit::limits_text() {
-            shown = limit::marked(&kept, &omitted);
-        }
+        let (whole, kept, omitted) = patches(&repo.git, ends, args.all, &args.paths, &named)?;
+        shown = if limit::limits_text() {
+            limit::marked(&kept, &omitted)
+        } else {
+            whole
+        };
         facts["patch"] = kept.into();
         limit::note(
             &mut facts,

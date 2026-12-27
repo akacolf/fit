@@ -1,15 +1,19 @@
-//! Access to git, by the cheapest route that gives git's own answer.
+//! Access to a repository in git's format, in-process through libgit2.
 //!
-//! Starting a git process costs far more than most of the questions we ask it,
-//! so small jobs run in-process through libgit2. Whatever libgit2 cannot do, or
-//! might do differently, goes to the git command, which stays the authority:
-//! every in-process call falls back to it on any error.
+//! No `git` has to be installed. What libgit2 leaves to its users is in modules of its
+//! own: writing and saving files in `files`, sparse checkouts in `sparse`, filters
+//! that are programs in `filter`, and signing in `sign`.
 
-use crate::clone;
+use crate::crash::note;
 use crate::error::{Error, Result};
-use git2::{DiffOptions, IndexEntry, IndexTime, ObjectType, Oid, Repository, Signature};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::OsStr;
+use crate::{files, filter, hooks, sign};
+use git2::{
+    Binding, BranchType, Commit, Diff, DiffFindOptions, DiffFormat, DiffOptions, DiffStatsFormat,
+    Index, IndexEntry, IndexTime, MergeFileInput, MergeFileOptions, MergeOptions, ObjectFormat,
+    ObjectType, Oid, Repository, RepositoryOpenFlags, Signature, Tree,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CStr, OsStr, c_char};
 use std::fs::{File, Metadata};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -17,7 +21,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 /// The git to run. On macOS, `/usr/bin/git` is a launcher that looks up the real
 /// binary on every call and can double the cost, so do that lookup just once.
@@ -51,12 +55,11 @@ fn real_apple_git() -> Option<PathBuf> {
 pub struct Git {
     dir: PathBuf,
     index: Option<PathBuf>,
-    /// Lock on the private index. Git processes inherit it, see `with_index`.
+    /// Lock on the private index.
     guard: Option<File>,
-    /// Opened on first use; `None` if this repository needs the git command.
-    lib: OnceLock<Option<Mutex<Repository>>>,
-    /// Read on first use, see `config`.
-    config: OnceLock<HashMap<String, String>>,
+    /// Open repositories that nobody uses right now. A libgit2 repository is for one
+    /// thread at a time, and commands look at many workspaces at once.
+    pool: Mutex<Vec<Repository>>,
 }
 
 /// What a ref must hold for an update to go ahead.
@@ -72,7 +75,7 @@ pub enum Expect<'a> {
 pub enum By<'a> {
     /// fit itself, for its own bookkeeping.
     Fit,
-    /// Whoever git says is running this command.
+    /// Whoever is running this command, going by git's settings.
     User,
     /// `Name <email>` of the author and of the committer.
     Someone(&'a str, &'a str),
@@ -80,19 +83,12 @@ pub enum By<'a> {
 
 /// One version of a conflicting file. Stage 1 is the common base, 2 is ours and
 /// 3 is theirs.
+#[derive(Clone)]
 pub struct Stage {
     pub stage: u8,
     pub mode: String,
     pub blob: String,
     pub path: String,
-}
-
-/// A file as an index has it.
-pub struct IndexFile {
-    /// On purpose, because its directory is left out.
-    pub absent: bool,
-    /// `<mode> <id> <stage>`, as `update-index --index-info` wants it.
-    pub id: Vec<u8>,
 }
 
 /// Where a line came from.
@@ -104,7 +100,7 @@ pub struct Blame {
 }
 
 /// Variables that are set when fit runs inside a git hook, and would redirect
-/// any git started from here.
+/// any git started from here, such as by a test command.
 pub const REDIRECTING_VARS: [&str; 6] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -126,23 +122,55 @@ pub struct Merge {
     pub conflicts: Vec<String>,
 }
 
+/// A merge with every version of what conflicts.
+struct Merged {
+    tree: Oid,
+    stages: Vec<Stage>,
+}
+
+pub const SKIP_WORKTREE: u16 = 1 << 14;
+
+pub fn raw_repo(repo: &Repository) -> *mut libgit2_sys::git_repository {
+    repo.raw()
+}
+
+pub fn oid(id: &str) -> Result<Oid> {
+    let format = if id.len() == 64 {
+        ObjectFormat::Sha256
+    } else {
+        ObjectFormat::Sha1
+    };
+    Ok(Oid::from_str_ext(id, format)?)
+}
+
+/// A mode the way git writes it.
+pub fn mode(mode: u32) -> String {
+    format!("{mode:06o}")
+}
+
+/// The files that `r` has at `tree`, which may also be a commit.
+pub fn tree_at<'r>(r: &'r Repository, tree: &str) -> Result<Tree<'r>> {
+    Ok(r.find_object(oid(tree)?, None)?.peel_to_tree()?)
+}
+
+fn lossy(path: &[u8]) -> String {
+    String::from_utf8_lossy(path).into_owned()
+}
+
 impl Git {
     pub fn at(dir: impl AsRef<Path>) -> Self {
         Self {
             dir: dir.as_ref().to_path_buf(),
             index: None,
             guard: None,
-            lib: OnceLock::new(),
-            config: OnceLock::new(),
+            pool: Mutex::new(Vec::new()),
         }
     }
 
     /// Use a private index, so the agent's own staging area is never touched.
     ///
-    /// If fit is killed, a git it started can live on and still be writing the
-    /// index. Each git therefore holds `guard` open as its standard input, and
-    /// the lock lasts until the last of them is gone. So once we have the lock,
-    /// a leftover `.lock` file belongs to nobody and would only block us.
+    /// The lock on `guard` lasts for as long as this value, so once we have it, a
+    /// leftover `.lock` file belongs to nobody and would only block us.
     pub fn with_index(mut self, index: PathBuf, guard: File) -> Result<Self> {
         guard.lock()?;
         let mut stale = index.clone().into_os_string();
@@ -156,16 +184,699 @@ impl Git {
         Ok(self)
     }
 
-    /// Run `f` in-process. `None` means: ask the git command instead.
+    /// A repository of one's own, to change its index.
+    pub fn open(&self) -> Result<Repository> {
+        filter::register();
+        let none: [&str; 0] = [];
+        // Settings in the environment count, such as GIT_CONFIG_GLOBAL.
+        let repo =
+            Repository::open_ext(&self.dir, RepositoryOpenFlags::FROM_ENV, none).map_err(|e| {
+                match e.code() {
+                    git2::ErrorCode::NotFound => {
+                        Error::new("not_a_repo", "not inside a git working tree")
+                    }
+                    git2::ErrorCode::Owner => Error::new(
+                        "unsafe_repo",
+                        format!(
+                            "{}; if you trust it: fit config --global safe.directory <path>",
+                            e.message()
+                        ),
+                    ),
+                    _ => Error::new(
+                        "unreadable_repo",
+                        format!("cannot open {}: {}", self.dir.display(), e.message()),
+                    ),
+                }
+            })?;
+        if let Some(path) = &self.index {
+            let mut index = Index::open_ext(path, repo.object_format())?;
+            repo.set_index(&mut index)?;
+        }
+        Ok(repo)
+    }
+
+    /// Look something up. For changes to an index, use `open`.
+    pub fn with<T>(&self, f: impl FnOnce(&Repository) -> Result<T>) -> Result<T> {
+        let free = || self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = free().pop();
+        let repo = match idle {
+            Some(repo) => repo,
+            None => self.open()?,
+        };
+        let result = f(&repo);
+        free().push(repo);
+        result
+    }
+
+    /// Like `with`, if the reason why it failed does not matter.
     pub fn fast<T>(
         &self,
         f: impl FnOnce(&Repository) -> std::result::Result<T, git2::Error>,
     ) -> Option<T> {
-        let lib = self
-            .lib
-            .get_or_init(|| open_in_process(&self.dir).map(Mutex::new));
-        f(&*lib.as_ref()?.lock().ok()?).ok()
+        self.with(|r| Ok(f(r)?)).ok()
     }
+
+    // --- settings
+
+    /// A setting, if it has a value. The last one counts.
+    pub fn config(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .all_config()?
+            .remove(&config_key(key))
+            .filter(|value| !value.is_empty()))
+    }
+
+    /// Every setting as text, to notice when any of them changes.
+    pub fn settings(&self) -> Result<String> {
+        Ok(format!("{:?}", self.all_config()?))
+    }
+
+    fn all_config(&self) -> Result<BTreeMap<String, String>> {
+        let read = |config: git2::Config| {
+            let mut all = BTreeMap::new();
+            config.entries(None)?.for_each(|entry| {
+                all.insert(lossy(entry.name_bytes()), lossy(entry.value_bytes()));
+            })?;
+            Ok(all)
+        };
+        let mut all = match self.with(|r| read(r.config()?.snapshot()?)) {
+            // Those for all repositories count everywhere.
+            Err(e) if e.code == "not_a_repo" => read(settings_for_all()?.snapshot()?)?,
+            other => other?,
+        };
+        all.extend(config_from_env());
+        Ok(all)
+    }
+
+    // --- refs and commits
+
+    /// The branch that is checked out here. `None` if HEAD is detached.
+    pub fn current_branch(&self) -> Option<String> {
+        self.fast(|r| {
+            let head = r.find_reference("HEAD")?;
+            Ok(head
+                .symbolic_target()?
+                .and_then(|name| name.strip_prefix("refs/heads/"))
+                .map(String::from))
+        })?
+    }
+
+    /// Resolve a revision to a full commit id.
+    pub fn commit_id(&self, rev: &str) -> Result<String> {
+        // In `:/text`, all that follows is searched for, and only commits are found.
+        let spec = if rev.starts_with(":/") {
+            rev.to_string()
+        } else {
+            format!("{rev}^{{commit}}")
+        };
+        self.fast(|r| Ok(r.revparse_single(&spec)?.id().to_string()))
+            .ok_or_else(|| Error::new("unknown_revision", format!("no such commit: {rev}")))
+    }
+
+    pub fn tree_of(&self, commit: &str) -> Result<String> {
+        self.with(|r| {
+            Ok(r.revparse_single(&format!("{commit}^{{tree}}"))?
+                .id()
+                .to_string())
+        })
+    }
+
+    /// Up to `limit` commits from `rev` back along first parents.
+    pub fn first_parents(&self, rev: &str, limit: usize) -> Result<Vec<RawCommit>> {
+        self.with(|r| {
+            let mut next = Some(r.revparse_single(rev)?.peel_to_commit()?);
+            let mut all = Vec::new();
+            while let Some(commit) = next.take().filter(|_| all.len() < limit) {
+                let message = String::from_utf8_lossy(commit.message_bytes()).into_owned();
+                // Checkpoints sit on top of ordinary history, which can be huge.
+                let ours = message.starts_with(CHECKPOINT_PREFIX);
+                all.push(RawCommit {
+                    id: commit.id().to_string(),
+                    tree: commit.tree_id().to_string(),
+                    message,
+                });
+                if ours && commit.parent_count() > 0 {
+                    next = Some(commit.parent(0)?);
+                }
+            }
+            Ok(all)
+        })
+    }
+
+    /// The commits that `tip` has and `base` does not, oldest first, taking each
+    /// merge as a whole.
+    pub fn landed_since(&self, base: &str, tip: &str) -> Result<Vec<String>> {
+        self.with(|r| {
+            let mut walk = r.revwalk()?;
+            walk.simplify_first_parent()?;
+            walk.push(oid(tip)?)?;
+            walk.hide(oid(base)?)?;
+            let mut all = Vec::new();
+            for id in walk {
+                all.push(id?.to_string());
+            }
+            all.reverse();
+            Ok(all)
+        })
+    }
+
+    pub fn is_ancestor(&self, ancestor: &str, of: &str) -> Result<bool> {
+        if ancestor == of {
+            return Ok(true);
+        }
+        self.with(|r| Ok(r.graph_descendant_of(oid(of)?, oid(ancestor)?)?))
+    }
+
+    /// How many commits `tip` has that `base` does not.
+    pub fn count_ahead(&self, base: &str, tip: &str) -> Result<u64> {
+        if base == tip {
+            return Ok(0);
+        }
+        self.with(|r| Ok(r.graph_ahead_behind(oid(tip)?, oid(base)?)?.0 as u64))
+    }
+
+    /// Update a ref, if it still holds what we expect.
+    pub fn update_ref(&self, name: &str, id: &str, expect: Expect) -> Result<()> {
+        self.with(|r| {
+            let new = oid(id)?;
+            let none = "0".repeat(id.len());
+            let old = match expect {
+                Expect::Id(old) => old.to_string(),
+                _ => r.refname_to_id(name).map_or(none, |id| id.to_string()),
+            };
+            hooks::around_refs(r, &[(name, old, id.to_string())], || {
+                with_fsync(|| match expect {
+                    Expect::Anything => r.reference(name, new, true, "fit").map(drop),
+                    Expect::Missing => r.reference(name, new, false, "fit").map(drop),
+                    Expect::Id(old) => r
+                        .reference_matching(
+                            name,
+                            new,
+                            true,
+                            Oid::from_str_ext(old, r.object_format())?,
+                            "fit",
+                        )
+                        .map(drop),
+                })
+                .map_err(Error::from)
+            })
+        })
+    }
+
+    /// Delete a ref, if it is there and still holds what we expect.
+    pub fn delete_ref(&self, name: &str, expect: Option<&str>) -> Result<()> {
+        self.with(|r| {
+            let mut found = match r.find_reference(name) {
+                Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(()),
+                other => other?,
+            };
+            let old = found.target().map_or(String::new(), |id| id.to_string());
+            if expect.is_some_and(|id| id != old) {
+                return Err(Error::new("git_failed", format!("{name} has moved")));
+            }
+            let none = "0".repeat(old.len());
+            hooks::around_refs(r, &[(name, old, none)], || {
+                Ok(with_fsync(|| found.delete())?)
+            })
+        })
+    }
+
+    /// Create a commit object.
+    pub fn commit_tree(
+        &self,
+        tree: &str,
+        parents: &[&str],
+        message: &str,
+        by: By,
+    ) -> Result<String> {
+        self.with(|r| {
+            let (author, committer) = match by {
+                By::Fit => {
+                    let fit = Signature::now("fit", "fit@localhost")?;
+                    (fit.clone(), fit)
+                }
+                By::User => (person(r, "AUTHOR")?, person(r, "COMMITTER")?),
+                By::Someone(author, committer) => (named(author)?, named(committer)?),
+            };
+            let tree = r.find_tree(oid(tree)?)?;
+            let parents = parents
+                .iter()
+                .map(|p| Ok(r.find_commit(oid(p)?)?))
+                .collect::<Result<Vec<_>>>()?;
+            let parents: Vec<_> = parents.iter().collect();
+            let mut message = message.to_string();
+            if !message.is_empty() && !message.ends_with('\n') {
+                message.push('\n');
+            }
+            if matches!(by, By::Fit) || !sign::wanted(r, "commit.gpgsign") {
+                let id = r.commit(None, &author, &committer, &message, &tree, &parents)?;
+                return Ok(id.to_string());
+            }
+            let content = r.commit_create_buffer(&author, &committer, &message, &tree, &parents)?;
+            let content = content
+                .as_str()
+                .map_err(|_| Error::new("signing_failed", "the commit is not UTF-8"))?
+                .to_string();
+            let signature = sign::sign(r, content.as_bytes(), &shown(&committer))?;
+            let field = match r.object_format() {
+                ObjectFormat::Sha256 => "gpgsig-sha256",
+                _ => "gpgsig",
+            };
+            let signature = signature.trim_end();
+            Ok(r.commit_signed(&content, signature, Some(field))?
+                .to_string())
+        })
+    }
+
+    /// `Name <email>` for a role: `AUTHOR` or `COMMITTER`.
+    pub fn identity(&self, role: &str) -> Result<String> {
+        self.with(|r| Ok(shown(&person(r, role)?)))
+    }
+
+    /// The message of a commit, without the final newlines.
+    pub fn message(&self, commit: &str) -> Result<String> {
+        self.with(|r| Ok(text(r.find_commit(oid(commit)?)?.message_bytes())))
+    }
+
+    /// `Name <email>` of the author of a commit.
+    pub fn author(&self, commit: &str) -> Result<String> {
+        self.with(|r| Ok(shown(&r.find_commit(oid(commit)?)?.author())))
+    }
+
+    // --- branches
+
+    /// Names of the local branches with their commits.
+    pub fn branches(&self) -> Result<Vec<(String, String)>> {
+        self.refs("refs/heads/")
+    }
+
+    /// The refs below `prefix`, by the rest of their names, that lead to a commit.
+    pub fn refs(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        self.with(|r| {
+            let mut all = Vec::new();
+            for found in r.references_glob(&format!("{prefix}*"))? {
+                let found = found?;
+                let name = lossy(found.name_bytes());
+                // Left behind by a clone, a ref can lead nowhere.
+                if let (Some(name), Ok(commit)) =
+                    (name.strip_prefix(prefix), found.peel_to_commit())
+                {
+                    all.push((name.to_string(), commit.id().to_string()));
+                }
+            }
+            all.sort();
+            Ok(all)
+        })
+    }
+
+    pub fn create_branch(&self, name: &str, commit: &str) -> Result<()> {
+        self.update_ref(&format!("refs/heads/{name}"), commit, Expect::Missing)
+    }
+
+    /// Delete a branch with its settings.
+    pub fn delete_branch(&self, name: &str) -> Result<()> {
+        self.with(|r| {
+            let mut branch = r.find_branch(name, BranchType::Local)?;
+            let old = branch
+                .get()
+                .target()
+                .map_or(String::new(), |id| id.to_string());
+            let none = "0".repeat(old.len());
+            let full = format!("refs/heads/{name}");
+            hooks::around_refs(r, &[(&full, old, none)], || Ok(branch.delete()?))
+        })
+    }
+
+    /// Rename a branch, along with its settings and wherever it is checked out.
+    pub fn rename_branch(&self, name: &str, new: &str) -> Result<()> {
+        self.with(|r| {
+            let mut branch = r.find_branch(name, BranchType::Local)?;
+            let id = branch
+                .get()
+                .target()
+                .map_or(String::new(), |id| id.to_string());
+            let none = "0".repeat(id.len());
+            let (from, to) = (format!("refs/heads/{name}"), format!("refs/heads/{new}"));
+            let changes = [(&*from, id.clone(), none.clone()), (&*to, none, id)];
+            hooks::around_refs(r, &changes, || Ok(branch.rename(new, false).map(drop)?))
+        })
+    }
+
+    /// The ref that a branch follows, which may be gone, if it is set to follow one.
+    pub fn upstream(&self, branch: &str) -> Option<String> {
+        self.fast(|r| {
+            let name = r.branch_upstream_name(&format!("refs/heads/{branch}"))?;
+            name.as_str()
+                .map(String::from)
+                .map_err(|e| git2::Error::from_str(&e.to_string()))
+        })
+    }
+
+    // --- files in commits
+
+    /// The contents of a file as stored.
+    pub fn blob(&self, id: &str) -> Result<Vec<u8>> {
+        self.with(|r| Ok(r.find_blob(oid(id)?)?.content().to_vec()))
+    }
+
+    /// `mode` and object id of a path in a tree, if it is there.
+    pub fn entry(&self, tree: &str, path: &str) -> Result<Option<(String, String)>> {
+        self.with(|r| {
+            let found = tree_at(r, tree)?.get_path(Path::new(path.trim_end_matches('/')));
+            match found {
+                Ok(e) => Ok(Some((mode(e.filemode_raw() as u32), e.id().to_string()))),
+                Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
+    /// The names in a directory, given as a tree.
+    pub fn names_in(&self, tree: &str) -> Result<Vec<String>> {
+        self.with(|r| {
+            Ok(tree_at(r, tree)?
+                .iter()
+                .map(|e| lossy(e.name_bytes()))
+                .collect())
+        })
+    }
+
+    /// Every file at or below a path in a tree, or in all of it, as mode, object id and path.
+    pub fn files_under(&self, tree: &str, path: &str) -> Result<Vec<(String, String, String)>> {
+        fn walk(
+            r: &Repository,
+            tree: &Tree,
+            prefix: &str,
+            all: &mut Vec<(String, String, String)>,
+        ) -> Result<()> {
+            for e in tree {
+                let path = format!("{prefix}{}", lossy(e.name_bytes()));
+                if e.kind() == Some(ObjectType::Tree) {
+                    walk(r, &r.find_tree(e.id())?, &format!("{path}/"), all)?;
+                } else {
+                    all.push((mode(e.filemode_raw() as u32), e.id().to_string(), path));
+                }
+            }
+            Ok(())
+        }
+        let path = path.trim_end_matches('/');
+        let mut all = Vec::new();
+        self.with(|r| {
+            let top = tree_at(r, tree)?;
+            if path.is_empty() {
+                return walk(r, &top, "", &mut all);
+            }
+            match top.get_path(Path::new(path)) {
+                Ok(e) if e.kind() == Some(ObjectType::Tree) => {
+                    walk(r, &r.find_tree(e.id())?, &format!("{path}/"), &mut all)
+                }
+                Ok(e) => {
+                    let mode = mode(e.filemode_raw() as u32);
+                    all.push((mode, e.id().to_string(), path.to_string()));
+                    Ok(())
+                }
+                Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
+            }
+        })?;
+        Ok(all)
+    }
+
+    /// The files that differ, each with git's letter for how: `A`, `M`, `D` or `T`.
+    pub fn changes(&self, from: &str, to: &str) -> Result<Vec<(String, String)>> {
+        self.compare(from, to, &[], false, letters)
+    }
+
+    pub fn changed_files(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        let all = self.changes(from, to)?;
+        Ok(all.into_iter().map(|(_, path)| path).collect())
+    }
+
+    /// Compare two trees or commits, looking only at `paths` unless there are none.
+    pub fn compare<T>(
+        &self,
+        from: &str,
+        to: &str,
+        paths: &[String],
+        renames: bool,
+        read: impl FnOnce(&Diff) -> Result<T>,
+    ) -> Result<T> {
+        self.with(|r| {
+            let mut options = DiffOptions::new();
+            options.include_typechange(true).indent_heuristic(true);
+            for path in pathspecs(paths) {
+                options.pathspec(path)?;
+            }
+            let (from, to) = (tree_at(r, from)?, tree_at(r, to)?);
+            let mut diff = r.diff_tree_to_tree(Some(&from), Some(&to), Some(&mut options))?;
+            if renames {
+                diff.find_similar(Some(
+                    DiffFindOptions::new().renames(true).rename_limit(1000),
+                ))?;
+            }
+            read(&diff)
+        })
+    }
+
+    /// The tree of the commit before this one, or an empty one for the very first.
+    pub fn tree_before(&self, commit: &str) -> Result<String> {
+        self.with(|r| {
+            let found = r.find_commit(oid(commit)?)?;
+            if found.parent_count() > 0 && let Ok(parent) = found.parent(0) {
+                return Ok(parent.tree_id().to_string());
+            }
+            // In a shallow clone, a commit can only seem to be the first.
+            let cut = std::fs::read_to_string(r.commondir().join("shallow")).unwrap_or_default();
+            if found.parent_count() > 0 || cut.lines().any(|id| id == commit) {
+                return Err(Error::new(
+                    "shallow_clone",
+                    format!(
+                        "the commit before {commit} is not in this shallow clone; run: fit git fetch --unshallow"
+                    ),
+                ));
+            }
+            Ok(r.treebuilder(None)?.write()?.to_string())
+        })
+    }
+
+    // --- merging
+
+    /// Three-way merge of two commits, without touching any working tree.
+    pub fn merge(&self, ours: &str, theirs: &str) -> Result<Merge> {
+        self.with(|r| {
+            let (one, two) = (r.find_commit(oid(ours)?)?, r.find_commit(oid(theirs)?)?);
+            Ok(simple(merge_commits(r, &one, &two)?))
+        })
+    }
+
+    /// Every stored version of the files that conflict when merging.
+    pub fn conflict_stages(&self, ours: &str, theirs: &str) -> Result<Vec<Stage>> {
+        self.with(|r| {
+            let (one, two) = (r.find_commit(oid(ours)?)?, r.find_commit(oid(theirs)?)?);
+            Ok(merge_commits(r, &one, &two)?.stages)
+        })
+    }
+
+    /// Three-way merge of trees, or the trees of commits, whatever their history.
+    pub fn merge_trees(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
+        self.with(|r| {
+            let (b, o, t) = (tree_at(r, base)?, tree_at(r, ours)?, tree_at(r, theirs)?);
+            let index = r.merge_trees(&b, &o, &t, Some(&merge_options()))?;
+            Ok(simple(settle_index(r, index, ours, theirs)?))
+        })
+    }
+
+    /// A copy of `tree` with changes, each a mode, an id and a path. A mode of `0` removes
+    /// the file; later changes to a path win.
+    pub fn edit_tree(&self, tree: &str, changes: &[u8]) -> Result<String> {
+        let bad = || Error::new("git_failed", "a change to a tree is malformed");
+        self.with(|r| {
+            let mut index = Index::new_ext(r.object_format())?;
+            index.read_tree(&tree_at(r, tree)?)?;
+            for line in changes.split(|b| *b == 0).filter(|l| !l.is_empty()) {
+                let tab = line.iter().position(|b| *b == b'\t').ok_or_else(bad)?;
+                let (info, path) = (lossy(&line[..tab]), &line[tab + 1..]);
+                let (mode, id) = info.split_once(' ').ok_or_else(bad)?;
+                let mode = u32::from_str_radix(mode, 8).map_err(|_| bad())?;
+                if mode == 0 {
+                    let path = Path::new(OsStr::from_bytes(path));
+                    if index.get_path(path, 0).is_some() {
+                        index.remove(path, 0)?;
+                    }
+                } else {
+                    index.add(&files::new_entry(path.to_vec(), oid(id)?, mode))?;
+                }
+            }
+            Ok(index.write_tree_to(r)?.to_string())
+        })
+    }
+
+    // --- files on disk
+
+    /// Whether git leaves a path out. Not for what is tracked all the same.
+    pub fn is_ignored(&self, path: &Path) -> Result<bool> {
+        self.with(|r| {
+            let index = r.index()?;
+            let below = [path.as_os_str().as_bytes(), b"/"].concat();
+            Ok(index.get_path(path, 0).is_none()
+                && index.find_prefix(below).is_err()
+                && r.is_path_ignored(path)?)
+        })
+    }
+
+    /// Tracked files whose contents differ from those in `commit`.
+    pub fn edited(&self, commit: &str) -> Result<Vec<String>> {
+        self.with(|r| {
+            let mut options = DiffOptions::new();
+            options.include_typechange(true);
+            let tree = tree_at(r, commit)?;
+            let index = files::index_of(r)?;
+            let diff = r.diff_tree_to_workdir_with_index(Some(&tree), Some(&mut options))?;
+            Ok(letters(&diff)?
+                .into_iter()
+                .filter(|(how, path)| how != "D" || !files::left_out(&index, path.as_bytes()))
+                .map(|(_, path)| path)
+                .collect())
+        })
+    }
+
+    /// Set the time of all files in the index, and note the new times there for those
+    /// that did not change since. Some files may have the new time if this fails.
+    pub fn renew_files(&self, now: SystemTime) -> Result<()> {
+        let r = self.open()?;
+        let mut index = r.index()?;
+        let top = r
+            .workdir()
+            .ok_or_else(|| Error::new("no_working_tree", "no working tree"))?;
+        // A file as new as the index may have changed right after we looked, without
+        // getting another time. Such a file has to be read.
+        let recent = files::doubtful(&r, &index)?;
+        let entries: Vec<_> = index
+            .iter()
+            .filter(|e| matches!(e.mode, 0o100644 | 0o100755))
+            .collect();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let renewed = std::thread::scope(|scope| {
+            let workers: Vec<_> = entries
+                .chunks(entries.len().div_ceil(threads).max(1))
+                .map(|part| scope.spawn(|| renew_entries(top, part, now)))
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                .collect::<std::io::Result<Vec<_>>>()
+        })?;
+        for entry in renewed.iter().flatten() {
+            if !recent.contains(&entry.path) {
+                index.add(entry)?;
+            }
+        }
+        Ok(index.write()?)
+    }
+
+    // --- remotes
+
+    pub fn remotes(&self) -> Result<Vec<String>> {
+        self.with(|r| {
+            let names = r.remotes()?;
+            Ok(names.iter_bytes().map(lossy).collect())
+        })
+    }
+
+    /// Where a remote is, for fetching or for pushing. `None` if there is no such remote.
+    pub fn remote_url(&self, name: &str, push: bool) -> Result<Option<String>> {
+        self.with(|r| match r.find_remote(name) {
+            Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+            Ok(remote) => {
+                let other = remote.pushurl_bytes().filter(|_| push);
+                Ok(Some(lossy(other.unwrap_or(remote.url_bytes()))))
+            }
+        })
+    }
+
+    /// Change a setting of this repository. Without a value, remove it.
+    pub fn set_config(&self, key: &str, value: Option<&str>) -> Result<()> {
+        self.with(|r| {
+            let mut config = r.config()?.open_level(git2::ConfigLevel::Local)?;
+            set_config(&mut config, key, value)
+        })
+    }
+
+    // --- where lines come from
+
+    /// Which commit last changed a line, following only first parents. Without `rev`,
+    /// start from the file on disk; its commit is all zeros if it is not in one yet.
+    ///
+    /// Only one line is wanted, so there is no need to blame the whole file: most
+    /// commits leave the file alone, which its id tells without reading it.
+    pub fn blame(&self, rev: Option<&str>, path: &str, line: usize) -> Result<Blame> {
+        self.with(|r| {
+            let (mut commit, mut blob) = match rev {
+                Some(rev) => {
+                    let commit = r.find_commit(oid(rev)?)?;
+                    let blob = file_in(&commit, path)?;
+                    (Some(commit), blob)
+                }
+                None => {
+                    let top = r
+                        .workdir()
+                        .ok_or_else(|| Error::new("git_failed", "bare"))?;
+                    (None, Some(r.blob_path(&top.join(path))?))
+                }
+            };
+            let id = blob.ok_or_else(|| Error::new("git_failed", format!("no file {path}")))?;
+            let content = r.find_blob(id)?;
+            let mut lines = content.content().split_inclusive(|b| *b == b'\n');
+            let text_of = lines.nth(line - 1).ok_or_else(|| {
+                let has = content.content().split_inclusive(|b| *b == b'\n').count();
+                Error::new("git_failed", format!("the file has only {has} lines"))
+            })?;
+            let mut found = Blame {
+                commit: String::new(),
+                path: path.to_string(),
+                line,
+                text: text(text_of),
+            };
+            loop {
+                let before = match &commit {
+                    // At the end of a shallow clone, the parent is not there.
+                    Some(c) if c.parent_count() > 0 => c.parent(0).ok(),
+                    Some(_) => None,
+                    None => Some(r.head()?.peel_to_commit()?),
+                };
+                let here = commit
+                    .as_ref()
+                    .map_or("0".repeat(40), |c| c.id().to_string());
+                let Some(before) = before else {
+                    found.commit = here;
+                    return Ok(found);
+                };
+                let mut old = file_in(&before, &found.path)?;
+                if old.is_none()
+                    && let Some(c) = &commit
+                    && let Some(name) = old_name(r, &before, c, &found.path)?
+                {
+                    old = file_in(&before, &name)?;
+                    found.path = name;
+                }
+                let moved = match (old, blob) {
+                    (Some(old), Some(new)) if old == new => Some(found.line),
+                    (Some(old), Some(new)) => line_before(r, old, new, found.line)?,
+                    _ => None,
+                };
+                let Some(line) = moved else {
+                    found.commit = here;
+                    return Ok(found);
+                };
+                found.line = line;
+                blob = old;
+                commit = Some(before);
+            }
+        })
+    }
+
+    // --- the network, for which git is still needed
 
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(program());
@@ -177,224 +888,10 @@ impl Git {
         cmd.env("LC_ALL", "C")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_EDITOR", "true");
-        if let Some(index) = &self.index {
-            cmd.env("GIT_INDEX_FILE", index);
-        }
         cmd
     }
 
-    /// Run git and return the output whatever the exit status.
-    pub fn output(&self, args: &[&str]) -> Result<Output> {
-        let stdin = match &self.guard {
-            Some(guard) => Stdio::from(guard.try_clone()?),
-            None => Stdio::null(),
-        };
-        self.command(args)
-            .stdin(stdin)
-            .output()
-            .map_err(|e| Error::new("git_missing", format!("could not run git: {e}")))
-    }
-
-    /// Run git, require success and return stdout without the final newline.
-    pub fn run(&self, args: &[&str]) -> Result<String> {
-        let out = self.output(args)?;
-        check(args, &out)?;
-        Ok(text(&out.stdout))
-    }
-
-    /// Like `run`, with `input` on standard input.
-    pub fn run_with(&self, args: &[&str], input: &[u8]) -> Result<String> {
-        feed(self.command(args), args, input)
-    }
-
-    /// A setting, if it has a value. All of them are read at once, the first time,
-    /// and by git: libgit2 does not know every way to configure it.
-    pub fn config(&self, key: &str) -> Result<Option<String>> {
-        Ok(self
-            .all_config()?
-            .get(&config_key(key))
-            .filter(|value| !value.is_empty())
-            .cloned())
-    }
-
-    /// Every setting as text, to notice when any of them changes.
-    pub fn settings(&self) -> Result<String> {
-        let all: BTreeMap<_, _> = self.all_config()?.iter().collect();
-        Ok(format!("{all:?}"))
-    }
-
-    fn all_config(&self) -> Result<&HashMap<String, String>> {
-        Ok(match self.config.get() {
-            Some(all) => all,
-            None => {
-                let args = ["config", "--list", "-z"];
-                let out = self.output(&args)?;
-                check(&args, &out)?;
-                // "<key>\n<value>", where the last one of a key counts.
-                let read = split_nul(&out.stdout)
-                    .iter()
-                    .filter_map(|entry| entry.split_once('\n'))
-                    .map(|(key, value)| (key.to_string(), value.to_string()))
-                    .collect();
-                self.config.get_or_init(|| read)
-            }
-        })
-    }
-
-    /// Set the time of all files in the index, and note the new times there for those
-    /// that did not change since git last looked. `false` if that is not possible
-    /// in-process; some files may have the new time then.
-    pub fn renew_files(&self, now: SystemTime) -> Result<bool> {
-        // A file as new as the index may have changed right after git looked, without
-        // getting another time. Git reads those again, and notes what it finds.
-        if self.fast(|r| Ok(!recent(r, &r.index()?)?.is_empty())) == Some(true) {
-            // Clocks of file systems can be this coarse.
-            std::thread::sleep(Duration::from_millis(10));
-            // It fails if a file did change, which is not a problem here.
-            self.output(&["update-index", "-q", "--refresh"])?;
-        }
-        let done = self.fast(|r| {
-            let mut index = r.index()?;
-            let recent = recent(r, &index)?;
-            let top = r
-                .workdir()
-                .ok_or_else(|| git2::Error::from_str("no working tree"))?;
-            let files: Vec<_> = index
-                .iter()
-                .filter(|e| matches!(e.mode, 0o100644 | 0o100755))
-                .collect();
-            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let renewed = std::thread::scope(|scope| {
-                let workers: Vec<_> = files
-                    .chunks(files.len().div_ceil(threads).max(1))
-                    .map(|part| scope.spawn(|| renew_entries(top, part, now)))
-                    .collect();
-                workers
-                    .into_iter()
-                    .map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
-                    .collect::<std::io::Result<Vec<_>>>()
-            })
-            .map_err(|e| git2::Error::from_str(&e.to_string()))?;
-            for entry in renewed.iter().flatten() {
-                if !recent.contains(&entry.path) {
-                    index.add(entry)?;
-                }
-            }
-            index.write()
-        });
-        Ok(done.is_some())
-    }
-
-    /// Create a working tree with the files of `commit`. `from` is one that may have
-    /// many of them already. Says whether files were cloned from there: if so, they have
-    /// the times they have there, and not new ones.
-    pub fn add_worktree(&self, path: &str, commit: &str, from: &Path) -> Result<bool> {
-        if let Some(plan) = clone::Plan::new(from, commit) {
-            let empty = ["worktree", "add", "--quiet", "--detach", "--no-checkout"];
-            self.run(&[&empty[..], &["--", path, commit]].concat())?;
-            if plan.fill(&self.dir.join(path), commit).is_ok() {
-                return Ok(true);
-            }
-            self.run(&["worktree", "remove", "--force", "--", path])?;
-        }
-        let whole = ["worktree", "add", "--quiet", "--detach", "--"];
-        self.run_parallel(&[&whole[..], &[path, commit]].concat())?;
-        Ok(false)
-    }
-
-    /// Run a git command that writes many files.
-    pub fn run_parallel(&self, args: &[&str]) -> Result<()> {
-        // By default git writes one file at a time. Zero means one worker per
-        // core; git still uses a single one if there are few files.
-        let key = "checkout.workers";
-        let chosen = match self.fast(|r| Ok(r.config()?.get_string(key).is_ok())) {
-            Some(chosen) => chosen,
-            None => self.config(key)?.is_some(),
-        };
-        let workers: &[&str] = if chosen {
-            &[]
-        } else {
-            &["-c", "checkout.workers=0"]
-        };
-        self.run(&[workers, args].concat()).map(drop)
-    }
-
-    /// Run the hook that `git worktree add` runs when it has written the files.
-    pub fn after_checkout(&self, commit: &str) -> Result<()> {
-        let name = "post-checkout";
-        if self.fast(|r| Ok(has_hook(r, &r.config()?, name))) == Some(false) {
-            return Ok(());
-        }
-        let nothing = "0".repeat(commit.len());
-        // Like there, a hook that fails does not undo the checkout.
-        self.output(&[
-            "hook",
-            "run",
-            "--ignore-missing",
-            name,
-            "--",
-            &nothing,
-            commit,
-            "1",
-        ])
-        .map(drop)
-    }
-
-    /// Create a working tree with only some directories of `commit`, and the files
-    /// next to and above them.
-    pub fn add_sparse_worktree(&self, path: &str, commit: &str, only: &[String]) -> Result<()> {
-        let empty = ["worktree", "add", "--quiet", "--detach", "--no-checkout"];
-        self.run(&[&empty[..], &["--", path, commit]].concat())?;
-        let new = Git::at(self.dir.join(path));
-        let dirs: Vec<&str> = only.iter().map(String::as_str).collect();
-        let set = ["sparse-checkout", "set", "--cone", "--end-of-options"];
-        new.run(&[&set[..], &dirs].concat())
-            .and_then(|_| new.run(&["read-tree", "-m", "-u", commit]))
-            .map(drop)
-            .inspect_err(|_| {
-                let _ = self.run(&["worktree", "remove", "--force", "--", path]);
-            })
-    }
-
-    /// Every file in the index by path.
-    pub fn index_entries(&self) -> Result<HashMap<Vec<u8>, IndexFile>> {
-        let args = ["ls-files", "-t", "--stage", "-z"];
-        let out = self.output(&args)?;
-        check(&args, &out)?;
-        // "<letter> <mode> <id> <stage>\t<path>", where S stands for skip-worktree.
-        Ok(out
-            .stdout
-            .split(|b| *b == 0)
-            .filter_map(|line| {
-                let tab = line.iter().position(|b| *b == b'\t')?;
-                let file = IndexFile {
-                    absent: line[0] == b'S',
-                    id: line.get(2..tab)?.to_vec(),
-                };
-                Some((line[tab + 1..].to_vec(), file))
-            })
-            .collect())
-    }
-
-    /// The branch that is checked out here. `None` if HEAD is detached.
-    pub fn current_branch(&self) -> Option<String> {
-        let found = self.fast(|r| {
-            let head = r.find_reference("HEAD")?;
-            // Let git deal with names that are unusual in any way.
-            head.symbolic_target()
-                .ok()
-                .flatten()
-                .and_then(|name| name.strip_prefix("refs/heads/"))
-                .map(String::from)
-                .ok_or_else(|| git2::Error::from_str("not on a branch"))
-        });
-        found.or_else(|| {
-            self.run(&["symbolic-ref", "--short", "--quiet", "HEAD"])
-                .ok()
-        })
-    }
-
-    /// Like `output`, for commands that talk to a remote.
+    /// Run git, for commands that talk to a remote, whatever the exit status.
     pub fn remote_output(&self, args: &[&str]) -> Result<Output> {
         self.networked(args, Stdio::null())
     }
@@ -448,482 +945,329 @@ impl Git {
             .env_remove("SSH_ASKPASS");
         feed(cmd, &args, asked)
     }
+}
 
-    pub fn succeeds(&self, args: &[&str]) -> Result<bool> {
-        Ok(self.output(args)?.status.success())
+/// Paths the way libgit2 wants them. None at all means everything, as `.` does.
+pub fn pathspecs(paths: &[String]) -> Vec<&str> {
+    if paths.iter().any(|p| matches!(&**p, "." | "./" | "")) {
+        return Vec::new();
     }
-
-    /// Resolve a revision to a full commit id.
-    pub fn commit_id(&self, rev: &str) -> Result<String> {
-        // In `:/text`, all that follows is searched for, and only commits are found.
-        let spec = if rev.starts_with(":/") {
-            rev.to_string()
-        } else {
-            format!("{rev}^{{commit}}")
-        };
-        if let Some(id) = self.fast(|r| Ok(r.revparse_single(&spec)?.id().to_string())) {
-            return Ok(id);
-        }
-        self.run(&[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "--end-of-options",
-            &spec,
-        ])
-        .map_err(|_| Error::new("unknown_revision", format!("no such commit: {rev}")))
-    }
-
-    pub fn tree_of(&self, commit: &str) -> Result<String> {
-        let spec = format!("{commit}^{{tree}}");
-        if let Some(id) = self.fast(|r| Ok(r.revparse_single(&spec)?.id().to_string())) {
-            return Ok(id);
-        }
-        self.run(&["rev-parse", "--verify", &spec])
-    }
-
-    /// Up to `limit` commits from `rev` back along first parents.
-    pub fn first_parents(&self, rev: &str, limit: usize) -> Result<Vec<RawCommit>> {
-        let found = self.fast(|r| {
-            let mut next = Some(
-                r.revparse_single(rev)?
-                    .peel(ObjectType::Commit)?
-                    .into_commit()
-                    .map_err(|_| git2::Error::from_str("not a commit"))?,
-            );
-            let mut all = Vec::new();
-            while let Some(commit) = next.take().filter(|_| all.len() < limit) {
-                let message = String::from_utf8_lossy(commit.message_bytes()).into_owned();
-                // Checkpoints sit on top of ordinary history, which can be huge.
-                let ours = message.starts_with(CHECKPOINT_PREFIX);
-                all.push(RawCommit {
-                    id: commit.id().to_string(),
-                    tree: commit.tree_id().to_string(),
-                    message,
-                });
-                if ours && commit.parent_count() > 0 {
-                    next = Some(commit.parent(0)?);
-                }
-            }
-            Ok(all)
-        });
-        if let Some(all) = found {
-            return Ok(all);
-        }
-        let out = self.run(&[
-            "rev-list",
-            "--first-parent",
-            "--no-commit-header",
-            "--format=%x01%H%x02%T%x02%B",
-            &format!("--max-count={limit}"),
-            "--end-of-options",
-            rev,
-        ])?;
-        // JSON escapes control characters, so \x01 and \x02 cannot appear in
-        // a checkpoint.
-        Ok(out
-            .split('\u{1}')
-            .skip(1)
-            .map_while(|record| {
-                let mut parts = record.splitn(3, '\u{2}');
-                Some(RawCommit {
-                    id: parts.next()?.to_string(),
-                    tree: parts.next()?.to_string(),
-                    message: parts.next()?.to_string(),
-                })
-            })
-            .collect())
-    }
-
-    /// The commits that `tip` has and `base` does not, oldest first, taking each
-    /// merge as a whole.
-    pub fn landed_since(&self, base: &str, tip: &str) -> Result<Vec<String>> {
-        let range = format!("{base}..{tip}");
-        let list = self.run(&["rev-list", "--first-parent", "--reverse", &range])?;
-        Ok(list.lines().map(String::from).collect())
-    }
-
-    pub fn is_ancestor(&self, ancestor: &str, of: &str) -> Result<bool> {
-        if ancestor == of {
-            return Ok(true);
-        }
-        let found =
-            self.fast(|r| r.graph_descendant_of(Oid::from_str(of)?, Oid::from_str(ancestor)?));
-        match found {
-            Some(yes) => Ok(yes),
-            None => self.succeeds(&["merge-base", "--is-ancestor", ancestor, of]),
-        }
-    }
-
-    /// How many commits `tip` has that `base` does not.
-    pub fn count_ahead(&self, base: &str, tip: &str) -> Result<u64> {
-        if base == tip {
-            return Ok(0);
-        }
-        let found = self.fast(|r| r.graph_ahead_behind(Oid::from_str(tip)?, Oid::from_str(base)?));
-        if let Some((ahead, _)) = found {
-            return Ok(ahead as u64);
-        }
-        self.run(&["rev-list", "--count", &format!("{base}..{tip}")])?
-            .parse()
-            .map_err(|_| Error::new("git_failed", "git rev-list did not return a number"))
-    }
-
-    /// Update one of fit's own refs, if it still holds what we expect.
-    pub fn update_ref(&self, name: &str, id: &str, expect: Expect) -> Result<()> {
-        let done = self.fast(|r| {
-            let oid = Oid::from_str(id)?;
-            with_fsync(|| match expect {
-                Expect::Anything => r.reference(name, oid, true, "fit").map(drop),
-                Expect::Missing => r.reference(name, oid, false, "fit").map(drop),
-                Expect::Id(old) => r
-                    .reference_matching(name, oid, true, Oid::from_str(old)?, "fit")
-                    .map(drop),
-            })
-        });
-        if done.is_some() {
-            return Ok(());
-        }
-        let mut args = vec!["update-ref", name, id];
-        match expect {
-            Expect::Anything => {}
-            // An empty old value means "must not exist yet".
-            Expect::Missing => args.push(""),
-            Expect::Id(old) => args.push(old),
-        }
-        self.run(&args).map(drop)
-    }
-
-    /// The tree for an index file, writing any tree objects that are missing.
-    pub fn write_tree(&self) -> Result<String> {
-        if let Some(index) = &self.index {
-            let tree = self.fast(|r| git2::Index::open(index)?.write_tree_to(r));
-            if let Some(tree) = tree {
-                return Ok(tree.to_string());
-            }
-        }
-        self.run(&["write-tree"])
-    }
-
-    /// Create a commit object.
-    pub fn commit_tree(
-        &self,
-        tree: &str,
-        parents: &[&str],
-        message: &str,
-        by: By,
-    ) -> Result<String> {
-        if let By::Fit = by {
-            let id = self.fast(|r| {
-                let fit = Signature::now("fit", "fit@localhost")?;
-                let tree = r.find_tree(Oid::from_str(tree)?)?;
-                let parents = parents
-                    .iter()
-                    .map(|p| r.find_commit(Oid::from_str(p)?))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let parents: Vec<_> = parents.iter().collect();
-                r.commit(None, &fit, &fit, message, &tree, &parents)
-            });
-            if let Some(id) = id {
-                return Ok(id.to_string());
-            }
-        }
-        let mut args = vec!["commit-tree"];
-        if !matches!(by, By::Fit)
-            && self
-                .output(&["config", "--type=bool", "--get", "commit.gpgsign"])?
-                .stdout
-                == b"true\n"
-        {
-            args.push("-S");
-        }
-        for parent in parents {
-            args.extend(["-p", parent]);
-        }
-        args.extend(["-F", "-", tree]);
-
-        let mut cmd = self.command(&args);
-        let people = match by {
-            By::User => None,
-            By::Fit => Some(("fit <fit@localhost>", "fit <fit@localhost>")),
-            By::Someone(author, committer) => Some((author, committer)),
-        };
-        if let Some((author, committer)) = people {
-            for (role, person) in [("AUTHOR", author), ("COMMITTER", committer)] {
-                let (name, email) = person
-                    .trim_end_matches('>')
-                    .rsplit_once(" <")
-                    .unwrap_or((person, ""));
-                cmd.env(format!("GIT_{role}_NAME"), name)
-                    .env(format!("GIT_{role}_EMAIL"), email);
-            }
-        }
-        feed(cmd, &args, message.as_bytes())
-    }
-
-    /// `Name <email>` that git would use for a role: `AUTHOR` or `COMMITTER`.
-    pub fn identity(&self, role: &str) -> Result<String> {
-        let ident = self.run(&["var", &format!("GIT_{role}_IDENT")])?;
-        // It ends in a time and a time zone.
-        let end = ident.rfind('>').map_or(ident.len(), |i| i + 1);
-        Ok(ident[..end].to_string())
-    }
-
-    /// The contents of a file as stored.
-    pub fn blob(&self, id: &str) -> Result<Vec<u8>> {
-        if let Some(bytes) = self.fast(|r| Ok(r.find_blob(Oid::from_str(id)?)?.content().to_vec()))
-        {
-            return Ok(bytes);
-        }
-        let args = ["cat-file", "blob", id];
-        let out = self.output(&args)?;
-        check(&args, &out)?;
-        Ok(out.stdout)
-    }
-
-    /// `mode` and object id of a path in a tree, if it is there.
-    pub fn entry(&self, tree: &str, path: &str) -> Result<Option<(String, String)>> {
-        let args = ["--literal-pathspecs", "ls-tree", "-z", tree, "--", path];
-        let out = self.output(&args)?;
-        check(&args, &out)?;
-        Ok(split_nul(&out.stdout).first().and_then(|line| {
-            let mut words = line.split('\t').next()?.split(' ');
-            let mode = words.next()?.to_string();
-            Some((mode, words.nth(1)?.to_string()))
-        }))
-    }
-
-    /// Which commit last changed a line, following only first parents. Without
-    /// `rev`, start from the file on disk.
-    pub fn blame(&self, rev: Option<&str>, path: &str, line: usize) -> Result<Blame> {
-        let range = format!("{line},{line}");
-        let mut args = vec!["blame", "--porcelain", "--first-parent", "-L", &range];
-        args.extend(rev);
-        args.extend(["--", path]);
-        let out = self.run(&args)?;
-        let bad = || Error::new("git_failed", "git blame gave no answer");
-        let mut lines = out.lines();
-        let mut head = lines.next().ok_or_else(bad)?.split(' ');
-        let commit = head.next().ok_or_else(bad)?.to_string();
-        let line = head.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
-        let mut found = Blame {
-            commit,
-            line,
-            path: path.to_string(),
-            text: String::new(),
-        };
-        for l in lines {
-            if let Some(name) = l.strip_prefix("filename ") {
-                found.path = unquote(name);
-            } else if let Some(text) = l.strip_prefix('\t') {
-                found.text = text.to_string();
-            }
-        }
-        Ok(found)
-    }
-
-    /// Three-way merge of two commits, without touching any working tree.
-    pub fn merge(&self, ours: &str, theirs: &str) -> Result<Merge> {
-        let args = [
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "--no-messages",
-            "-z",
-            ours,
-            theirs,
-        ];
-        let out = self.output(&args)?;
-        // Exit status 1 means "merged with conflicts"; above that is an error.
-        if !matches!(out.status.code(), Some(0 | 1)) {
-            check(&args, &out)?;
-        }
-        let mut fields = split_nul(&out.stdout).into_iter();
-        let tree = fields
-            .next()
-            .ok_or_else(|| Error::new("git_failed", "git merge-tree returned nothing"))?;
-        Ok(Merge {
-            tree,
-            conflicts: fields
-                .map(|path| real_name(&path, ours, theirs))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect(),
-        })
-    }
-
-    /// Every stored version of the files that conflict when merging.
-    pub fn conflict_stages(&self, ours: &str, theirs: &str) -> Result<Vec<Stage>> {
-        let args = [
-            "merge-tree",
-            "--write-tree",
-            "--no-messages",
-            "-z",
-            ours,
-            theirs,
-        ];
-        let out = self.output(&args)?;
-        if !matches!(out.status.code(), Some(0 | 1)) {
-            check(&args, &out)?;
-        }
-        // After the tree: "<mode> <blob> <stage>\t<path>".
-        Ok(split_nul(&out.stdout)
-            .iter()
-            .skip(1)
-            .filter_map(|record| {
-                let (info, path) = record.split_once('\t')?;
-                let mut words = info.split(' ');
-                Some(Stage {
-                    mode: words.next()?.to_string(),
-                    blob: words.next()?.to_string(),
-                    stage: words.next()?.parse().ok()?,
-                    path: real_name(path, ours, theirs),
-                })
-            })
-            .collect())
-    }
-
-    /// Every file at or below a path in a tree, or in all of it, as mode, object id and path.
-    pub fn files_under(&self, tree: &str, path: &str) -> Result<Vec<(String, String, String)>> {
-        let mut args = vec![
-            "--literal-pathspecs",
-            "ls-tree",
-            "-r",
-            "-z",
-            "--full-tree",
-            tree,
-            "--",
-        ];
-        // An empty one, for everything, is not a path to git.
-        args.extend(Some(path).filter(|p| !p.is_empty()));
-        let out = self.output(&args)?;
-        check(&args, &out)?;
-        Ok(split_nul(&out.stdout)
-            .iter()
-            .filter_map(|line| {
-                let (info, path) = line.split_once('\t')?;
-                let mut words = info.split(' ');
-                let mode = words.next()?.to_string();
-                Some((mode, words.nth(1)?.to_string(), path.to_string()))
-            })
-            .collect())
-    }
-
-    /// The files that differ, each with git's letter for how: `A`, `M`, `D` or `T`.
-    pub fn changes(&self, from: &str, to: &str) -> Result<Vec<(String, String)>> {
-        let args = [
-            "diff-tree",
-            "-r",
-            "--name-status",
-            "--no-renames",
-            "-z",
-            from,
-            to,
-        ];
-        let out = self.output(&args)?;
-        check(&args, &out)?;
-        Ok(split_nul(&out.stdout)
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|[status, path]| (status.clone(), path.clone()))
-            .collect())
-    }
-
-    /// The files of the commit before this one, or none for the very first.
-    pub fn tree_before(&self, commit: &str) -> Result<String> {
-        if let Ok(parent) = self.commit_id(&format!("{commit}^1")) {
-            return self.tree_of(&parent);
-        }
-        // In a shallow clone, a commit can only seem to be the first.
-        if self.run(&["rev-parse", "--is-shallow-repository"])? == "true" {
-            return Err(Error::new(
-                "shallow_clone",
-                format!(
-                    "the commit before {commit} is not in this shallow clone; run: fit git fetch --unshallow"
-                ),
-            ));
-        }
-        self.run_with(&["mktree"], b"")
-    }
-
-    pub fn changed_files(&self, from: &str, to: &str) -> Result<Vec<String>> {
-        let found = self.fast(|r| {
-            let tree = |rev: &str| r.find_object(Oid::from_str(rev)?, None)?.peel_to_tree();
-            let mut options = DiffOptions::new();
-            options.include_typechange(true);
-            let diff =
-                r.diff_tree_to_tree(Some(&tree(from)?), Some(&tree(to)?), Some(&mut options))?;
-            Ok(diff
-                .deltas()
-                .filter_map(|d| {
-                    let path = d.new_file().path_bytes().or(d.old_file().path_bytes())?;
-                    Some(String::from_utf8_lossy(path).into_owned())
-                })
-                .collect())
-        });
-        if let Some(files) = found {
-            return Ok(files);
-        }
-        let args = [
-            "diff-tree",
-            "-r",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            from,
-            to,
-        ];
-        let out = self.output(&args)?;
-        check(&args, &out)?;
-        Ok(split_nul(&out.stdout))
-    }
+    paths
+        .iter()
+        .map(|p| p.trim_start_matches("./").trim_end_matches('/'))
+        .collect()
 }
 
 /// How the message of every checkpoint begins.
 pub const CHECKPOINT_PREFIX: &str = "fit: ";
 
-/// Open a repository in-process, unless it uses something that git honours and
-/// libgit2 ignores. Formats libgit2 does not know fail to open by themselves.
-fn open_in_process(dir: &Path) -> Option<Repository> {
-    // FIT_GIT_ONLY is a way out, and lets the tests cover the fallback.
-    for var in [
-        "FIT_GIT_ONLY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CEILING_DIRECTORIES",
-    ] {
-        if std::env::var_os(var).is_some() {
-            return None;
+/// The patch of a comparison as git prints it.
+pub fn patch(diff: &Diff) -> Result<String> {
+    let mut out = Vec::new();
+    diff.print(DiffFormat::Patch, |_, _, line| {
+        if matches!(line.origin(), '+' | '-' | ' ') {
+            out.push(line.origin() as u8);
         }
+        out.extend(line.content());
+        true
+    })?;
+    Ok(text(&out))
+}
+
+/// How many lines changed in each file, as a text.
+pub fn stat(diff: &Diff) -> Result<String> {
+    Ok(text(&diff.stats()?.to_buf(DiffStatsFormat::FULL, 80)?))
+}
+
+/// Git's letter for how each file changed, and its new name.
+pub fn letters(diff: &Diff) -> Result<Vec<(String, String)>> {
+    Ok(diff
+        .deltas()
+        .filter_map(|d| {
+            let letter = match d.status() {
+                git2::Delta::Added => "A",
+                git2::Delta::Deleted => "D",
+                git2::Delta::Typechange => "T",
+                git2::Delta::Renamed => "R",
+                _ => "M",
+            };
+            let path = d.new_file().path_bytes().or(d.old_file().path_bytes())?;
+            Some((letter.to_string(), lossy(path)))
+        })
+        .collect())
+}
+
+/// Who git would say plays a role, from the environment and the settings.
+fn person(r: &Repository, role: &str) -> Result<Signature<'static>> {
+    let found = match role {
+        "AUTHOR" => r.author_from_env(),
+        _ => r.committer_from_env(),
+    };
+    found.map_err(|e| {
+        Error::new(
+            "unknown_identity",
+            format!(
+                "nobody knows who is committing ({}); say so with: fit config --global user.name \
+                 <name>, and the same for user.email",
+                e.message()
+            ),
+        )
+    })
+}
+
+fn named(person: &str) -> Result<Signature<'static>> {
+    let (name, email) = person
+        .trim_end_matches('>')
+        .rsplit_once(" <")
+        .unwrap_or((person, ""));
+    Ok(Signature::now(name, email)?)
+}
+
+pub fn shown(who: &Signature) -> String {
+    format!("{} <{}>", lossy(who.name_bytes()), lossy(who.email_bytes()))
+}
+
+fn file_in(commit: &Commit, path: &str) -> Result<Option<Oid>> {
+    match commit.tree()?.get_path(Path::new(path)) {
+        Ok(e) if e.kind() == Some(ObjectType::Blob) => Ok(Some(e.id())),
+        Ok(_) => Ok(None),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
     }
-    let none: [&str; 0] = [];
-    let repo = Repository::open_ext(dir, git2::RepositoryOpenFlags::empty(), none).ok()?;
-    let config = repo.config().ok()?.snapshot().ok()?;
-    // Group-writable repositories, a chosen level of durability, and refs that
-    // are not plain files: there, the HEAD file is only a placeholder.
-    for key in [
-        "core.sharedrepository",
-        "core.fsync",
-        "core.fsyncmethod",
-        "extensions.refstorage",
-    ] {
-        if config.get_entry(key).is_ok() {
-            return None;
-        }
+}
+
+/// What a file that is new in `after` was called in `before`, if it was renamed.
+fn old_name(r: &Repository, before: &Commit, after: &Commit, path: &str) -> Result<Option<String>> {
+    let mut diff = r.diff_tree_to_tree(Some(&before.tree()?), Some(&after.tree()?), None)?;
+    diff.find_similar(Some(
+        DiffFindOptions::new().renames(true).rename_limit(1000),
+    ))?;
+    Ok(diff
+        .deltas()
+        .filter(|d| d.status() == git2::Delta::Renamed)
+        .find(|d| d.new_file().path_bytes() == Some(path.as_bytes()))
+        .and_then(|d| Some(lossy(d.old_file().path_bytes()?))))
+}
+
+/// Where a line of `new` was in `old`, or `None` if it was not there.
+fn line_before(r: &Repository, old: Oid, new: Oid, line: usize) -> Result<Option<usize>> {
+    let (old, new) = (r.find_blob(old)?, r.find_blob(new)?);
+    let mut options = DiffOptions::new();
+    options
+        .context_lines(0)
+        .indent_heuristic(true)
+        .force_text(true);
+    let mut shift = 0i64;
+    let mut changed = false;
+    r.diff_blobs(
+        Some(&old),
+        None,
+        Some(&new),
+        None,
+        Some(&mut options),
+        None,
+        None,
+        Some(&mut |_, hunk| {
+            let (start, lines) = (hunk.new_start() as usize, hunk.new_lines() as usize);
+            // Where only lines went away, the hunk starts at the line before.
+            let first = if lines == 0 { start + 1 } else { start };
+            if line >= first + lines {
+                shift += i64::from(hunk.old_lines()) - i64::from(hunk.new_lines());
+            } else if line >= first {
+                changed = true;
+            }
+            true
+        }),
+        None,
+    )?;
+    Ok((!changed).then(|| (line as i64 + shift) as usize))
+}
+
+fn merge_options() -> MergeOptions {
+    let mut options = MergeOptions::new();
+    options.find_renames(true).target_limit(1000);
+    options
+}
+
+fn simple(merged: Merged) -> Merge {
+    let paths: BTreeSet<String> = merged.stages.into_iter().map(|s| s.path).collect();
+    Merge {
+        tree: merged.tree.to_string(),
+        conflicts: paths.into_iter().collect(),
     }
-    // libgit2 runs no hooks; this one is told about every ref update.
-    if has_hook(&repo, &config, "reference-transaction") {
-        return None;
+}
+
+fn merge_commits(r: &Repository, ours: &Commit, theirs: &Commit) -> Result<Merged> {
+    if r.merge_base(ours.id(), theirs.id()).is_err() {
+        return Err(Error::new(
+            "unrelated_histories",
+            "these commits have no common history, so there is no way to merge them",
+        ));
     }
-    if repo
-        .references_glob("refs/replace/*")
-        .ok()?
-        .next()
-        .is_some()
+    let index = r.merge_commits(ours, theirs, Some(&merge_options()))?;
+    settle_index(r, index, &ours.id().to_string(), &theirs.id().to_string())
+}
+
+#[repr(C)]
+struct NameEntry {
+    ancestor: *const c_char,
+    ours: *const c_char,
+    theirs: *const c_char,
+}
+
+unsafe extern "C" {
+    fn git_index_name_entrycount(index: *mut libgit2_sys::git_index) -> usize;
+    fn git_index_name_get_byindex(index: *mut libgit2_sys::git_index, n: usize)
+    -> *const NameEntry;
+}
+
+/// The names of files that conflict and were renamed: in the base, ours and theirs.
+fn renamed(index: &Index) -> Vec<[Option<Vec<u8>>; 3]> {
+    // SAFETY: the index outlives the calls, and the names are copied right away.
+    unsafe {
+        let raw = index.raw();
+        let read = |name: *const c_char| {
+            (!name.is_null()).then(|| CStr::from_ptr(name).to_bytes().to_vec())
+        };
+        (0..git_index_name_entrycount(raw))
+            .filter_map(|i| git_index_name_get_byindex(raw, i).as_ref())
+            .map(|e| [read(e.ancestor), read(e.ours), read(e.theirs)])
+            .collect()
+    }
+}
+
+/// Turn a merged index into a tree. Like git, put a file with both sides marked where
+/// both changed the same lines, and the version that is left where one side deleted it.
+fn settle_index(r: &Repository, mut index: Index, ours: &str, theirs: &str) -> Result<Merged> {
+    note("merge");
+    if !index.has_conflicts() {
+        return Ok(Merged {
+            tree: index.write_tree_to(r)?,
+            stages: Vec::new(),
+        });
+    }
+    let mut open: BTreeMap<Vec<u8>, [Option<IndexEntry>; 3]> = BTreeMap::new();
+    let stage = |e: &IndexEntry| usize::from((e.flags >> 12) & 3);
+    for entry in index.iter().filter(|e| stage(e) > 0) {
+        let (slot, path) = (stage(&entry) - 1, entry.path.clone());
+        open.entry(path).or_default()[slot] = Some(entry);
+    }
+    let mut groups = Vec::new();
+    for names in renamed(&index) {
+        let mut take = |i: usize| -> Option<IndexEntry> {
+            open.get_mut(names[i].as_ref()?)
+                .and_then(|versions| versions[i].take())
+        };
+        groups.push([take(0), take(1), take(2)]);
+    }
+    groups.extend(open.into_values());
+    groups.retain(|g| g.iter().any(Option::is_some));
+    for path in index
+        .iter()
+        .filter(|e| stage(e) > 0)
+        .map(|e| e.path)
+        .collect::<BTreeSet<_>>()
     {
-        return None;
+        index.conflict_remove(Path::new(OsStr::from_bytes(&path)))?;
     }
-    Some(repo)
+
+    let mut stages = Vec::new();
+    for versions in groups {
+        let path = |i: usize| versions[i].as_ref().map(|e| e.path.clone());
+        let (base, our, their) = (path(0), path(1), path(2));
+        // If one side renamed the file, all of it is about the new name.
+        let same = match (&base, &our, &their) {
+            (Some(b), Some(o), Some(t)) if o != t && b != o && b != t => None,
+            (Some(b), Some(o), Some(t)) => Some(if o == b { t } else { o }.clone()),
+            (_, Some(p), _) | (_, _, Some(p)) | (Some(p), _, _) => Some(p.clone()),
+            _ => None,
+        };
+        for (i, version) in versions.iter().enumerate() {
+            if let Some(e) = version {
+                stages.push(Stage {
+                    stage: i as u8 + 1,
+                    mode: mode(e.mode),
+                    blob: e.id.to_string(),
+                    path: lossy(same.as_ref().unwrap_or(&e.path)),
+                });
+            }
+        }
+        let [base, our, their] = &versions;
+        let result = match (our, their) {
+            (Some(o), Some(t)) => Some(merge_contents(r, base.as_ref(), o, t, ours, theirs)?),
+            (Some(e), None) | (None, Some(e)) => Some((e.id, e.mode)),
+            (None, None) => None,
+        };
+        let Some((id, mode)) = result else { continue };
+        let places = match same {
+            Some(path) => vec![path],
+            None => [our, their]
+                .into_iter()
+                .flatten()
+                .map(|e| e.path.clone())
+                .collect(),
+        };
+        for path in places {
+            // A file and a directory cannot have the same name: keep the directory.
+            let below = [path.as_slice(), b"/"].concat();
+            if index.find_prefix(below).is_err() {
+                index.add(&files::new_entry(path, id, mode))?;
+            }
+        }
+    }
+    Ok(Merged {
+        tree: index.write_tree_to(r)?,
+        stages,
+    })
+}
+
+fn merge_contents(
+    r: &Repository,
+    base: Option<&IndexEntry>,
+    our: &IndexEntry,
+    their: &IndexEntry,
+    ours: &str,
+    theirs: &str,
+) -> Result<(Oid, u32)> {
+    let regular = |e: &IndexEntry| e.mode & 0o170000 == 0o100000;
+    if !regular(our) || !regular(their) {
+        return Ok((our.id, our.mode));
+    }
+    let base = base.filter(|b| regular(b));
+    let mode = if base.is_some_and(|b| b.mode == our.mode) {
+        their.mode
+    } else {
+        our.mode
+    };
+    let read = |id: Oid| -> Result<Vec<u8>> { Ok(r.find_blob(id)?.content().to_vec()) };
+    let old = base.map_or(Ok(Vec::new()), |b| read(b.id))?;
+    let (one, two) = (read(our.id)?, read(their.id)?);
+    if [&old, &one, &two].iter().any(|c| is_binary(c)) {
+        return Ok((our.id, mode));
+    }
+    let mut options = MergeFileOptions::new();
+    options
+        .our_label(ours)?
+        .their_label(theirs)?
+        .accept_conflicts(false);
+    match r.config()?.get_string("merge.conflictstyle").as_deref() {
+        Ok("diff3") => drop(options.style_diff3(true)),
+        Ok("zdiff3") => drop(options.style_zdiff3(true)),
+        _ => {}
+    }
+    let input = |content| {
+        let mut input = MergeFileInput::new();
+        input.content(content);
+        input
+    };
+    let (old, one, two) = (input(&old), input(&one), input(&two));
+    let merged = git2::merge_file(&old, &one, &two, Some(&mut options))?;
+    Ok((r.blob(merged.content())?, mode))
+}
+
+/// Git's own test for it.
+pub fn is_binary(content: &[u8]) -> bool {
+    content.iter().take(8000).any(|b| *b == 0)
 }
 
 pub fn renew_file(path: &Path, now: SystemTime) -> std::io::Result<Metadata> {
@@ -952,25 +1296,10 @@ pub fn index_entry(entry: &IndexEntry, found: &Metadata) -> IndexEntry {
     }
 }
 
-/// The files in the index that changed at the same time as it, or later.
-fn recent(
-    repo: &Repository,
-    index: &git2::Index,
-) -> std::result::Result<HashSet<Vec<u8>>, git2::Error> {
-    let written = std::fs::metadata(repo.path().join("index"))
-        .map_err(|e| git2::Error::from_str(&e.to_string()))?;
-    let written = (written.mtime() as i32, written.mtime_nsec() as u32);
-    Ok(index
-        .iter()
-        .filter(|e| (e.mtime.seconds(), e.mtime.nanoseconds()) >= written)
-        .map(|e| e.path)
-        .collect())
-}
-
 /// Give files a new time. Returns the index entries, as git would write them, of
 /// those that were as the index says. Git has to read the others, which something
 /// else changed, such as a hook.
-fn renew_entries(
+pub fn renew_entries(
     top: &Path,
     entries: &[IndexEntry],
     now: SystemTime,
@@ -996,14 +1325,6 @@ fn renew_entries(
         .collect()
 }
 
-fn has_hook(repo: &Repository, config: &git2::Config, name: &str) -> bool {
-    let hooks = match config.get_path("core.hookspath") {
-        Ok(path) => repo.workdir().unwrap_or(repo.path()).join(path),
-        Err(_) => repo.commondir().join("hooks"),
-    };
-    hooks.join(name).exists()
-}
-
 /// Flush refs to disk before they take effect, so that a power cut cannot leave
 /// a workspace pointing at nothing. libgit2 does not do this by default.
 fn with_fsync<T>(f: impl FnOnce() -> T) -> T {
@@ -1026,19 +1347,58 @@ fn with_fsync<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
-/// Run a git command with something to read.
-fn feed(mut cmd: Command, args: &[&str], input: &[u8]) -> Result<String> {
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    // Dropping stdin at the end of the statement closes the pipe. A write error
-    // means git exited early, which the status check reports better.
-    let _ = child.stdin.take().expect("stdin is piped").write_all(input);
-    let out = child.wait_with_output()?;
-    check(args, &out)?;
-    Ok(text(&out.stdout))
+/// Replace all values of a setting, or remove it.
+pub fn set_config(config: &mut git2::Config, key: &str, value: Option<&str>) -> Result<()> {
+    match config.remove_multivar(key, ".*") {
+        Err(e) if e.code() == git2::ErrorCode::NotFound => {}
+        other => other?,
+    }
+    if let Some(value) = value {
+        config.set_str(key, value)?;
+    }
+    Ok(())
+}
+
+/// The settings for all repositories, from the files where git looks for them. libgit2
+/// only heeds the variables that name other files when it opens a repository.
+pub fn settings_for_all() -> Result<git2::Config> {
+    use git2::{Config, ConfigLevel};
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    let no_system = std::env::var("GIT_CONFIG_NOSYSTEM")
+        .is_ok_and(|v| !matches!(v.to_lowercase().as_str(), "" | "0" | "false" | "no" | "off"));
+    let system = if no_system {
+        None
+    } else {
+        var("GIT_CONFIG_SYSTEM").or_else(|| Config::find_system().ok())
+    };
+    // One file takes the place of both usual ones.
+    let (xdg, global) = match var("GIT_CONFIG_GLOBAL") {
+        Some(file) => (None, Some(file)),
+        None => (Config::find_xdg().ok(), Config::find_global().ok()),
+    };
+    let mut config = Config::new()?;
+    for (file, level) in [
+        (system, ConfigLevel::System),
+        (xdg, ConfigLevel::XDG),
+        (global, ConfigLevel::Global),
+    ] {
+        if let Some(file) = file.filter(|file| file.exists()) {
+            config.add_file(&file, level, false)?;
+        }
+    }
+    Ok(config)
+}
+
+/// Settings given in the environment, as `GIT_CONFIG_COUNT` announces them.
+fn config_from_env() -> Vec<(String, String)> {
+    let var = |name: String| std::env::var(name).ok();
+    let count = var("GIT_CONFIG_COUNT".into()).and_then(|n| n.parse().ok());
+    (0..count.unwrap_or(0usize))
+        .map_while(|i| {
+            let key = var(format!("GIT_CONFIG_KEY_{i}"))?;
+            Some((config_key(&key), var(format!("GIT_CONFIG_VALUE_{i}"))?))
+        })
+        .collect()
 }
 
 /// How git lists a setting: only the part between the first and the last dot,
@@ -1055,45 +1415,19 @@ fn config_key(key: &str) -> String {
     }
 }
 
-/// Where a file and a directory have the same name, git calls the file
-/// `name~<commit>`. Our commits are temporary, so that would mean nothing.
-fn real_name(path: &str, ours: &str, theirs: &str) -> String {
-    match path.rsplit_once('~') {
-        Some((name, id)) if id == ours || id == theirs => name.to_string(),
-        _ => path.to_string(),
-    }
-}
-
-/// Undo git's quoting of unusual file names, as in `"caf\\303\\251"`.
-fn unquote(name: &str) -> String {
-    let Some(inner) = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) else {
-        return name.to_string();
-    };
-    let mut out = Vec::new();
-    let mut bytes = inner.bytes();
-    while let Some(b) = bytes.next() {
-        if b != b'\\' {
-            out.push(b);
-            continue;
-        }
-        out.push(match bytes.next() {
-            Some(b'a') => 7,
-            Some(b'b') => 8,
-            Some(b't') => b'\t',
-            Some(b'n') => b'\n',
-            Some(b'v') => 11,
-            Some(b'f') => 12,
-            Some(b'r') => b'\r',
-            // Three octal digits.
-            Some(d @ b'0'..=b'3') => {
-                let mut digit = || bytes.next().map_or(0, |d| d.wrapping_sub(b'0') & 7);
-                ((d - b'0') << 6) | (digit() << 3) | digit()
-            }
-            Some(other) => other,
-            None => break,
-        });
-    }
-    String::from_utf8_lossy(&out).into_owned()
+/// Run a git command with something to read.
+fn feed(mut cmd: Command, args: &[&str], input: &[u8]) -> Result<String> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Dropping stdin at the end of the statement closes the pipe. A write error
+    // means git exited early, which the status check reports better.
+    let _ = child.stdin.take().expect("stdin is piped").write_all(input);
+    let out = child.wait_with_output()?;
+    check(args, &out)?;
+    Ok(text(&out.stdout))
 }
 
 fn check(args: &[&str], out: &Output) -> Result<()> {
@@ -1109,12 +1443,4 @@ fn check(args: &[&str], out: &Output) -> Result<()> {
 
 pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim_end().to_string()
-}
-
-pub fn split_nul(bytes: &[u8]) -> Vec<String> {
-    bytes
-        .split(|b| *b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect()
 }

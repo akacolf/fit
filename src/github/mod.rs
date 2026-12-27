@@ -171,7 +171,7 @@ impl Hub {
                         "not inside a git working tree; name a repository with --repo OWNER/NAME",
                     )
                 })?;
-                let has_upstream = repo.git.succeeds(&["remote", "get-url", "upstream"])?;
+                let has_upstream = repo.git.remote_url("upstream", false)?.is_some();
                 let asked = has_upstream.then(|| "upstream".to_string());
                 site_of(repo, &pick_remote(repo, asked, &[])?)?
             }
@@ -519,7 +519,7 @@ pub fn encoded(value: &str) -> String {
 }
 
 pub fn site_of(repo: &Repo, remote: &str) -> Result<Site> {
-    let url = repo.git.run(&["remote", "get-url", "--", remote])?;
+    let url = repo.git.remote_url(remote, false)?.unwrap_or_default();
     Site::from_url(&url).ok_or_else(|| {
         Error::new(
             "not_github",
@@ -532,9 +532,9 @@ pub fn site_of(repo: &Repo, remote: &str) -> Result<Site> {
 
 /// The remote that is this repository, to fetch from it.
 pub fn remote_for(repo: &Repo, site: &Site) -> Result<String> {
-    for remote in repo.git.run(&["remote"])?.lines() {
-        if site_of(repo, remote).is_ok_and(|found| found.same(site)) {
-            return Ok(remote.to_string());
+    for remote in repo.git.remotes()? {
+        if site_of(repo, &remote).is_ok_and(|found| found.same(site)) {
+            return Ok(remote);
         }
     }
     Err(Error::new(

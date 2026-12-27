@@ -16,9 +16,10 @@
 use crate::commands::{check_warm, clone_path, conflict, short};
 use crate::crash::step;
 use crate::error::{Error, Result};
-use crate::git::{By, Git, renew_file};
+use crate::git::{By, Git, oid, renew_file};
 use crate::repo::{Lock, Repo, Verify, Workspace};
 use crate::verify::{Outcome, run_logged};
+use crate::{files, worktree};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -579,8 +580,7 @@ impl<'a> TestSite<'a> {
         let name = format!("{SITE_PREFIX}{}-{now}", std::process::id());
         let in_use = repo.lock(&name)?;
         let path = home.join(name);
-        let shown = path.to_string_lossy();
-        let cloned = match repo.git.add_worktree(&shown, commit, &repo.root) {
+        let cloned = match worktree::add(&repo.git, &path, commit, &repo.root, &[]) {
             Ok(cloned) => cloned,
             Err(e) => {
                 remove(repo, &path);
@@ -619,11 +619,9 @@ impl<'a> TestSite<'a> {
     }
 
     fn reset(&self, commit: &str) -> Result<()> {
-        let git = Git::at(&self.path);
-        git.run(&["checkout", "--quiet", "--force", "--detach", commit])?;
-        git.run(&["clean", "-ffdxq"])?;
-        // Git leaves files alone that stay the same. In a new checkout it has just
-        // written all of them.
+        files::reset(&Git::at(&self.path).open()?, oid(commit)?, true)?;
+        // Files that stay the same were left alone. In a new checkout, all of them have just
+        // been written.
         if self.used || self.cloned {
             renew_all(&self.path)?;
         }
@@ -632,29 +630,19 @@ impl<'a> TestSite<'a> {
 
     /// Tracked files that differ from `commit`.
     pub fn changed_files(&self, commit: &str) -> Result<Vec<String>> {
-        let out = Git::at(&self.path).run(&[
-            // Compare contents, not times, whatever the user's settings.
-            "-c",
-            "diff.autoRefreshIndex=true",
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "--no-ext-diff",
-            "-z",
-            commit,
-        ])?;
-        Ok(out
-            .split('\0')
-            .filter(|f| !f.is_empty())
-            .map(String::from)
-            .collect())
+        Git::at(&self.path).edited(commit)
     }
 }
 
 impl Drop for TestSite<'_> {
     fn drop(&mut self) {
         // Build output can be big, and the next tests may not use it anyway.
-        let tidy = || Git::at(&self.path).run(&["clean", "-ffdxq"]).is_ok();
+        let tidy = || {
+            let git = Git::at(&self.path);
+            git.open()
+                .and_then(|r| files::clean(&r, &r.index()?, true))
+                .is_ok()
+        };
         // One is enough to keep, however many branches were landed on at once.
         if self.quiet
             && idle(self.repo).is_empty()
@@ -677,9 +665,9 @@ impl Drop for TestSite<'_> {
 /// cache, for up to date. Files that are clones have the times of the main working tree.
 pub fn renew_all(path: &Path) -> Result<()> {
     let now = SystemTime::now();
-    // Git would take files with a new time for changed, and read all of them during
-    // the next steps, unless its index knows the new times.
-    if !Git::at(path).renew_files(now)? {
+    // Files with a new time would seem changed, and all of them would be read during the
+    // next steps, unless the index knows the new times.
+    if Git::at(path).renew_files(now).is_err() {
         renew(path, now)?;
     }
     Ok(())
@@ -704,11 +692,9 @@ fn renew(dir: &Path, now: SystemTime) -> Result<()> {
 
 /// Remove a checkout that is only used once, with its lock.
 pub fn remove(repo: &Repo, path: &Path) {
-    let shown = path.to_string_lossy();
-    let args = ["worktree", "remove", "--force", "--force", "--", &shown];
-    if repo.git.run(&args).is_err() {
+    if worktree::remove(&repo.git, path).is_err() {
         let _ = fs::remove_dir_all(path);
-        let _ = repo.git.run(&["worktree", "prune"]);
+        let _ = worktree::prune(&repo.git);
     }
     // The path is never used again, so neither is its lock.
     if let Some(name) = path.file_name() {

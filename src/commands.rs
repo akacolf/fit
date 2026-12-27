@@ -6,6 +6,7 @@ use crate::queue::{self, Answer, Request};
 use crate::remote;
 use crate::repo::{Checkpoint, Kind, Meta, Repo, Verify, Workspace, validate_name};
 use crate::verify::{run_logged, run_shown};
+use crate::worktree;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::IsTerminal;
@@ -115,7 +116,7 @@ pub fn start(repo: &Repo, cwd: &Path, from: Option<String>, mut args: Spawn) -> 
     let mut done = spawn_locked(repo, cwd, args).inspect_err(|_| {
         // Leave nothing half-made here either.
         let branch = format!("refs/heads/{name}");
-        let _ = repo.git.run(&["update-ref", "-d", &branch, &tip]);
+        let _ = repo.git.delete_ref(&branch, Some(&tip));
     })?;
     done.json["branch_created"] = true.into();
     Ok(done)
@@ -172,12 +173,7 @@ fn spawn_locked(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let path_arg = path.to_string_lossy().into_owned();
-    if only.is_empty() {
-        repo.git.add_worktree(&path_arg, &base, &repo.root)?;
-    } else {
-        repo.git.add_sparse_worktree(&path_arg, &base, &only)?;
-    }
+    worktree::add(&repo.git, &path, &base, &repo.root, &only)?;
 
     let ws = Workspace {
         name: args.name,
@@ -192,10 +188,8 @@ fn spawn_locked(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
         Ok(head) => head,
         Err(e) => {
             // Leave nothing half-made, so the same command can be retried.
-            let _ = repo
-                .git
-                .run(&["worktree", "remove", "--force", "--", &path_arg]);
-            let _ = repo.git.run(&["update-ref", "-d", &Repo::ws_ref(&ws.name)]);
+            let _ = worktree::remove(&repo.git, &ws.path);
+            let _ = repo.git.delete_ref(&Repo::ws_ref(&ws.name), None);
             let _ = repo.forget(&ws.name);
             return Err(e);
         }
@@ -279,11 +273,7 @@ pub fn check_warm(repo: &Repo, path: &Path) -> Result<()> {
             format!("--warm {shown}: does not exist in {}", repo.root.display()),
         ));
     }
-    let arg = path.to_string_lossy();
-    if !repo
-        .git
-        .succeeds(&["check-ignore", "--quiet", "--", &arg])?
-    {
+    if !repo.git.is_ignored(path)? {
         return Err(Error::new(
             "invalid_warm_path",
             format!("--warm {shown}: only git-ignored paths can be warmed"),
@@ -998,14 +988,12 @@ pub fn drop_workspace(repo: &Repo, ws: &Workspace) -> Result<Report> {
     let kept = format!("refs/fit/dropped/{}/{}", ws.name, head.id);
     repo.git.update_ref(&kept, &head.id, Expect::Anything)?;
     if exists {
-        let path = ws.path.to_string_lossy();
-        repo.git
-            .run(&["worktree", "remove", "--force", "--", &path])?;
+        worktree::remove(&repo.git, &ws.path)?;
     } else {
-        repo.git.run(&["worktree", "prune"])?;
+        worktree::prune(&repo.git)?;
     }
     repo.git
-        .run(&["update-ref", "-d", &Repo::ws_ref(&ws.name), &head.id])?;
+        .delete_ref(&Repo::ws_ref(&ws.name), Some(&head.id))?;
     repo.forget(&ws.name)?;
     if repo.workspaces()?.is_empty() {
         queue::tidy(repo);

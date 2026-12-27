@@ -2,11 +2,13 @@
 
 use crate::commands::{Report, check_warm, clone_path, report, short};
 use crate::error::{Error, Result};
-use crate::git::{Git, text};
+use crate::git::{Git, oid};
 use crate::queue::{remove, renew_all};
 use crate::repo::{Lock, Repo};
 use crate::verify::{Outcome, run_logged};
+use crate::{files, worktree};
 use serde_json::json;
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -41,10 +43,9 @@ impl<'a> Site<'a> {
             path: home.join(&name),
             _in_use: repo.lock(&name)?,
         };
-        let shown = site.path.to_string_lossy();
-        if repo.git.add_worktree(&shown, commit, &repo.root)? {
-            // Only now: from here on, git gives a new time to the files that differ
-            // between commits, and what was built from the others can be used again.
+        if worktree::add(&repo.git, &site.path, commit, &repo.root, &[])? {
+            // Only now: from here on, just the files that differ between commits get a new
+            // time, and what was built from the others can be used again.
             renew_all(&site.path)?;
         }
         Ok(site)
@@ -55,8 +56,7 @@ impl<'a> Site<'a> {
     fn test(&self, commit: &str, command: &str, limit: Duration) -> Result<Outcome> {
         let git = Git::at(&self.path);
         // By force: the command may have changed files, such as a lock file.
-        git.run(&["checkout", "--quiet", "--force", "--detach", commit])?;
-        git.run(&["clean", "-ffdq"])?;
+        files::reset(&git.open()?, oid(commit)?, false)?;
         let outcome = run_logged(&self.path, command, limit, &self.repo.state.join("logs"))?;
         if outcome.timed_out {
             return Err(Error::new(
@@ -153,35 +153,19 @@ pub fn bisect(repo: &Repo, args: Args) -> Result<Report> {
         }
     }
 
-    // Git chooses what to try next, and leaves the files to us.
-    let git = Git::at(&site.path);
-    let mut out = git.output(&["bisect", "start", "--no-checkout", &bad, &good])?;
+    let mut suspects = Suspects::new(&repo.git, &good, &bad)?;
     let mut steps = Vec::new();
-    let mut tested = vec![good, bad];
-    // What git says at the end differs between versions, so go by what it does: once
-    // it knows, it leaves BISECT_HEAD at a commit that was tested. This also ends for
-    // certain, as no commit is tested twice.
-    loop {
-        if !out.status.success() {
-            return Err(Error::new(
-                "bisect_failed",
-                format!(
-                    "the command could not tell for the commits that are left\n{}{}",
-                    text(&out.stdout),
-                    text(&out.stderr)
-                ),
-            )
-            .with(json!({ "steps": steps })));
-        }
-        let commit = git.commit_id("BISECT_HEAD")?;
-        if tested.contains(&commit) {
-            break;
-        }
+    while let Some(commit) = suspects.next() {
         let outcome = site.test(&commit, command, args.limit)?;
         let word = match verdict(&outcome) {
-            Ok(Some(true)) => "good",
-            Ok(Some(false)) => "bad",
-            Ok(None) => "skip",
+            Ok(Some(passed)) => {
+                suspects.learn(&commit, passed);
+                if passed { "good" } else { "bad" }
+            }
+            Ok(None) => {
+                suspects.skip(&commit);
+                "skip"
+            }
             Err(code) => {
                 return Err(Error::new(
                     "bisect_failed",
@@ -194,20 +178,195 @@ pub fn bisect(repo: &Repo, args: Args) -> Result<Report> {
             }
         };
         steps.push(json!({ "commit": commit, "result": word }));
-        out = git.output(&["bisect", word, &commit])?;
-        tested.push(commit);
     }
-    let first = git.commit_id("refs/bisect/bad")?;
-    let message = git.run(&["log", "-1", "--format=%B", &first])?;
-    let author = git.run(&["log", "-1", "--format=%an <%ae>", &first])?;
+    let left = suspects.left();
+    let [first] = &left[..] else {
+        return Err(Error::new(
+            "bisect_failed",
+            format!(
+                "the command could not tell for the commits that are left; it is one of: {}",
+                left.join(" ")
+            ),
+        )
+        .with(json!({ "steps": steps, "commits": left })));
+    };
+    let message = repo.git.message(first)?;
+    let author = repo.git.author(first)?;
     report(
         json!({ "first_bad": first, "message": message, "author": author, "steps": steps }),
         format!(
             "{} is the first bad commit: {}\n  by {author}\n  to see it: fit show {}; to take it back in a workspace: fit revert {}",
-            short(&first),
+            short(first),
             message.lines().next().unwrap_or_default(),
-            short(&first),
-            short(&first)
+            short(first),
+            short(first)
         ),
     )
+}
+
+/// The commits that may be the first bad one, and what each brings along.
+struct Suspects {
+    /// Parents come before their children. The last one is known to be bad.
+    ids: Vec<String>,
+    /// For each commit, the suspects that it includes, as a set of bits. Itself, too.
+    includes: Vec<Vec<u64>>,
+    /// Which are still suspects.
+    open: Vec<u64>,
+    skipped: Vec<u64>,
+}
+
+fn has(set: &[u64], i: usize) -> bool {
+    set[i / 64] >> (i % 64) & 1 == 1
+}
+
+fn put(set: &mut [u64], i: usize) {
+    set[i / 64] |= 1 << (i % 64);
+}
+
+impl Suspects {
+    fn new(git: &Git, good: &str, bad: &str) -> Result<Self> {
+        let history = git.with(|r| {
+            let mut walk = r.revwalk()?;
+            walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::REVERSE)?;
+            walk.push(oid(bad)?)?;
+            walk.hide(oid(good)?)?;
+            let mut all = Vec::new();
+            for id in walk {
+                let commit = r.find_commit(id?)?;
+                let parents: Vec<_> = commit.parent_ids().collect();
+                all.push((commit.id(), parents));
+            }
+            Ok(all)
+        })?;
+        Ok(Self::from(&history))
+    }
+
+    fn from<T: Eq + std::hash::Hash + ToString>(history: &[(T, Vec<T>)]) -> Self {
+        let words = history.len().div_ceil(64);
+        let place: HashMap<&T, usize> = history
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _))| (id, i))
+            .collect();
+        let mut includes: Vec<Vec<u64>> = Vec::with_capacity(history.len());
+        let mut open = vec![0; words];
+        for (i, (_, parents)) in history.iter().enumerate() {
+            let mut set = vec![0; words];
+            for parent in parents.iter().filter_map(|p| place.get(p)) {
+                for (word, more) in set.iter_mut().zip(&includes[*parent]) {
+                    *word |= more;
+                }
+            }
+            put(&mut set, i);
+            put(&mut open, i);
+            includes.push(set);
+        }
+        Self {
+            ids: history.iter().map(|(id, _)| id.to_string()).collect(),
+            includes,
+            open,
+            skipped: vec![0; words],
+        }
+    }
+
+    fn place(&self, commit: &str) -> usize {
+        let found = self.ids.iter().position(|id| id == commit);
+        found.expect("only suspects are tested")
+    }
+
+    /// The commit whose test rules out the most, whatever comes out.
+    fn next(&self) -> Option<String> {
+        let total: u32 = self.open.iter().map(|w| w.count_ones()).sum();
+        (0..self.ids.len())
+            .filter(|i| has(&self.open, *i) && !has(&self.skipped, *i))
+            .map(|i| {
+                let both = self.includes[i].iter().zip(&self.open);
+                let within: u32 = both.map(|(a, b)| (a & b).count_ones()).sum();
+                (within.min(total - within), i)
+            })
+            // Zero for the one that includes all of them, which is known to be bad.
+            .filter(|(gain, _)| *gain > 0)
+            .max_by_key(|(gain, i)| (*gain, std::cmp::Reverse(*i)))
+            .map(|(_, i)| self.ids[i].clone())
+    }
+
+    fn learn(&mut self, commit: &str, passed: bool) {
+        let includes = &self.includes[self.place(commit)];
+        for (word, inside) in self.open.iter_mut().zip(includes) {
+            *word &= if passed { !inside } else { *inside };
+        }
+    }
+
+    fn skip(&mut self, commit: &str) {
+        let i = self.place(commit);
+        put(&mut self.skipped, i);
+    }
+
+    fn left(&self) -> Vec<String> {
+        (0..self.ids.len())
+            .filter(|i| has(&self.open, *i))
+            .map(|i| self.ids[i].clone())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Suspects;
+
+    /// Search a history in which `broken` is to blame. Returns what is left, and the tests.
+    fn search(history: &[(u32, Vec<u32>)], broken: u32, skip: &[u32]) -> (Vec<String>, usize) {
+        let has_it = |commit: u32| {
+            let mut todo = vec![commit];
+            while let Some(c) = todo.pop() {
+                if c == broken {
+                    return true;
+                }
+                let found = history.iter().find(|(id, _)| *id == c);
+                todo.extend(found.into_iter().flat_map(|(_, parents)| parents));
+            }
+            false
+        };
+        let mut suspects = Suspects::from(history);
+        let mut tests = 0;
+        while let Some(commit) = suspects.next() {
+            tests += 1;
+            let id = commit.parse().unwrap();
+            if skip.contains(&id) {
+                suspects.skip(&commit);
+            } else {
+                suspects.learn(&commit, !has_it(id));
+            }
+        }
+        (suspects.left(), tests)
+    }
+
+    #[test]
+    fn the_first_bad_commit_is_found_in_few_steps() {
+        let line: Vec<(u32, Vec<u32>)> = (1..=1000).map(|i| (i, vec![i - 1])).collect();
+        for broken in [1, 2, 499, 500, 999, 1000] {
+            let (left, tests) = search(&line, broken, &[]);
+            assert_eq!(left, [broken.to_string()]);
+            assert!(tests <= 10, "{tests} tests for {broken}");
+        }
+        // Two branches from the good commit 0, merged by 6.
+        let merged = [
+            (1, vec![0]),
+            (2, vec![1]),
+            (3, vec![0]),
+            (4, vec![3]),
+            (5, vec![4]),
+            (6, vec![2, 5]),
+        ];
+        for broken in 1..=6 {
+            assert_eq!(search(&merged, broken, &[]).0, [broken.to_string()]);
+        }
+    }
+
+    #[test]
+    fn commits_that_cannot_be_tested_are_passed_over() {
+        let line: Vec<(u32, Vec<u32>)> = (1..=8).map(|i| (i, vec![i - 1])).collect();
+        assert_eq!(search(&line, 6, &[4, 3]).0, ["6"]);
+        assert_eq!(search(&line, 5, &[4, 5]).0, ["4", "5", "6"]);
+    }
 }

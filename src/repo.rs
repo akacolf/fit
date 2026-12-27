@@ -6,9 +6,13 @@
 
 use crate::crash::step;
 use crate::error::{Error, Result};
-use crate::git::{By, CHECKPOINT_PREFIX, Expect, Git, Merge};
+use crate::git::{By, CHECKPOINT_PREFIX, Expect, Git, Merge, SKIP_WORKTREE, oid, tree_at};
+use crate::{files, hooks, worktree};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -133,50 +137,103 @@ pub struct Repo {
     pub cwd_top: PathBuf,
 }
 
+/// The index of a working tree that others use too, for us to change.
+///
+/// Whoever creates `index.lock` may change the index, which git, editors and libgit2 all
+/// respect. We need it before the first file changes, but libgit2 only takes it when it
+/// writes. So we take it, and have libgit2 write a copy that then replaces the index.
+struct SharedIndex {
+    repo: git2::Repository,
+    index: PathBuf,
+    copy: PathBuf,
+    lock: PathBuf,
+}
+
+impl SharedIndex {
+    fn take(dir: &Path) -> Result<Self> {
+        let repo = Git::at(dir).open()?;
+        let file = |name: &str| repo.path().join(name);
+        let (index, lock) = (file("index"), file("index.lock"));
+        let mut tries = 0;
+        loop {
+            match File::options().write(true).create_new(true).open(&lock) {
+                Ok(mut file) => {
+                    write!(file, "fit {}", std::process::id())?;
+                    break;
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+                Err(_) if abandoned(&lock) => drop(fs::remove_file(&lock)),
+                // Most programs only take a moment.
+                Err(_) if tries < 200 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => {
+                    return Err(Error::new(
+                        "target_busy",
+                        format!(
+                            "another program is changing {}; if none is running, remove {}",
+                            dir.display(),
+                            lock.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        let shared = Self {
+            copy: file("index.fit"),
+            repo,
+            index,
+            lock,
+        };
+        match copy_index(&shared.index, &shared.copy) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+        let format = shared.repo.object_format();
+        let mut copy = git2::Index::open_ext(&shared.copy, format)?;
+        shared.repo.set_index(&mut copy)?;
+        Ok(shared)
+    }
+
+    /// Make what was written the index.
+    fn finish(self) -> Result<()> {
+        Ok(fs::rename(&self.copy, &self.index)?)
+    }
+}
+
+impl Drop for SharedIndex {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.copy);
+        let _ = fs::remove_file(&self.lock);
+    }
+}
+
+/// Whether a lock was left by a fit that was killed.
+fn abandoned(lock: &Path) -> bool {
+    let owner = fs::read_to_string(lock).unwrap_or_default();
+    owner
+        .strip_prefix("fit ")
+        .and_then(|pid| pid.parse::<i32>().ok())
+        // SAFETY: signal 0 only asks whether the process is there.
+        .is_some_and(|pid| unsafe { libc::kill(pid, 0) } != 0)
+}
+
 /// Held for as long as the value lives; the OS releases it if fit dies.
 pub struct Lock(#[allow(dead_code)] File);
 
 impl Repo {
     pub fn discover(cwd: &Path) -> Result<Self> {
-        let here = Git::at(cwd);
-        let not_a_repo = || Error::new("not_a_repo", "not inside a git working tree");
-        let in_process = here.fast(|r| {
-            let real =
-                |p: &Path| fs::canonicalize(p).map_err(|e| git2::Error::from_str(&e.to_string()));
-            // Inside .git there is no working tree; let git say so.
-            match r.workdir() {
-                Some(top) if !real(cwd)?.starts_with(real(r.path())?) => {
-                    Ok((real(top)?, real(r.commondir())?))
-                }
-                _ => Err(git2::Error::from_str("not in a working tree")),
+        let (top, common, root) = Git::at(cwd).with(|r| {
+            let not_a_repo = || Error::new("not_a_repo", "not inside a git working tree");
+            let top = fs::canonicalize(r.workdir().ok_or_else(not_a_repo)?)?;
+            // Inside .git there is no working tree.
+            if fs::canonicalize(cwd)?.starts_with(fs::canonicalize(r.path())?) {
+                return Err(not_a_repo());
             }
-        });
-        let (top, common) = match in_process {
-            Some(found) => found,
-            None => {
-                let dirs = here
-                    .run(&[
-                        "rev-parse",
-                        "--path-format=absolute",
-                        "--show-toplevel",
-                        "--git-common-dir",
-                    ])
-                    .map_err(|_| not_a_repo())?;
-                let (top, common) = dirs.split_once('\n').ok_or_else(not_a_repo)?;
-                (fs::canonicalize(top)?, PathBuf::from(common))
-            }
-        };
-        let root = match common.parent() {
-            Some(parent) if common.ends_with(".git") => parent.to_path_buf(),
-            // Submodules, bare repositories and --separate-git-dir.
-            _ => here
-                .run(&["worktree", "list", "--porcelain"])?
-                .lines()
-                .next()
-                .and_then(|l| l.strip_prefix("worktree "))
-                .map(PathBuf::from)
-                .ok_or_else(|| Error::new("git_failed", "could not find the main working tree"))?,
-        };
+            let common = fs::canonicalize(r.commondir())?;
+            Ok((top, common, fs::canonicalize(worktree::main_of(r)?)?))
+        })?;
         let state = common.join("fit");
         for dir in ["workspaces", "index", "locks", "guards", "queue"] {
             fs::create_dir_all(state.join(dir))?;
@@ -365,24 +422,54 @@ impl Repo {
     /// the working tree that has it checked out. The caller holds the repo lock.
     pub fn advance_branch(&self, branch: &str, old: &str, new: &str) -> Result<()> {
         match self.checkout_of(branch)? {
-            // Fast-forwarding also updates the files there, and git refuses if
-            // that would overwrite local edits.
-            Some(dir) => Git::at(dir)
-                .run(&["merge", "--ff-only", "--no-autostash", "--quiet", new])
-                .map(drop)
-                .map_err(|e| {
+            // This also updates the files there, and refuses to overwrite local edits.
+            Some(dir) => {
+                let shared = SharedIndex::take(&dir)?;
+                let there = &shared.repo;
+                let (from, to) = (tree_at(there, old)?, tree_at(there, new)?);
+                files::switch(there, &from, &to).map_err(|e| {
                     Error::new(
                         "target_busy",
                         format!("{branch} was not moved: {}", e.message),
                     )
-                }),
+                })?;
+                let name = format!("refs/heads/{branch}");
+                if let Err(e) = Git::at(&dir).update_ref(&name, new, Expect::Id(old)) {
+                    files::switch(there, &to, &from)?;
+                    drop((from, to));
+                    shared.finish()?;
+                    return Err(e);
+                }
+                drop((from, to));
+                shared.finish()?;
+                hooks::run(&Git::at(&dir).open()?, "post-merge", &["0"], "").map(drop)
+            }
             None => {
                 let name = format!("refs/heads/{branch}");
-                self.git
-                    .run(&["update-ref", "-m", "fit", &name, new, old])
-                    .map(drop)
+                self.git.update_ref(&name, new, Expect::Id(old))
             }
         }
+    }
+
+    /// Check out a branch at `dir`, keeping edits to files that are the same on both.
+    pub fn check_out(&self, dir: &Path, branch: &str, commit: &str) -> Result<()> {
+        if let Some(other) = self.checkout_of(branch)?
+            && fs::canonicalize(&other)? != fs::canonicalize(dir)?
+        {
+            return Err(Error::new(
+                "target_busy",
+                format!("{branch} is checked out at {}", other.display()),
+            ));
+        }
+        let old = Git::at(dir).commit_id("HEAD")?;
+        let shared = SharedIndex::take(dir)?;
+        let there = &shared.repo;
+        files::switch(there, &tree_at(there, &old)?, &tree_at(there, commit)?)
+            .map_err(|e| Error::new("target_busy", e.message))?;
+        there.set_head(&format!("refs/heads/{branch}"))?;
+        shared.finish()?;
+        let there = Git::at(dir).open()?;
+        hooks::run(&there, "post-checkout", &[&old, commit, "1"], "").map(drop)
     }
 
     // --- landings
@@ -412,66 +499,12 @@ impl Repo {
     }
 
     pub fn forget_landing(&self, commit: &str) {
-        let _ = self
-            .git
-            .run(&["update-ref", "-d", &Self::landed_ref(commit)]);
+        let _ = self.git.delete_ref(&Self::landed_ref(commit), None);
     }
 
     /// The working tree that has `branch` checked out, if any.
     pub fn checkout_of(&self, branch: &str) -> Result<Option<PathBuf>> {
-        if let Some(found) = self.git.fast(|r| self.find_checkout(r, branch)) {
-            return Ok(found);
-        }
-        let wanted = format!("branch refs/heads/{branch}");
-        let list = self.git.run(&["worktree", "list", "--porcelain"])?;
-        let mut path = None;
-        for line in list.lines() {
-            if let Some(p) = line.strip_prefix("worktree ") {
-                path = Some(PathBuf::from(p));
-            } else if line == wanted {
-                return Ok(path);
-            }
-        }
-        Ok(None)
-    }
-
-    /// What `git worktree list` does, reading only each HEAD.
-    fn find_checkout(
-        &self,
-        repo: &git2::Repository,
-        branch: &str,
-    ) -> std::result::Result<Option<PathBuf>, git2::Error> {
-        let io = |e: std::io::Error| git2::Error::from_str(&e.to_string());
-        if repo.is_bare() {
-            return Err(git2::Error::from_str("no main working tree"));
-        }
-        let wanted = format!("ref: refs/heads/{branch}");
-        let on_branch = |git_dir: &Path| {
-            let head = git_dir.join("HEAD");
-            // Very old repositories can have a symbolic link here.
-            if head.is_symlink() {
-                return Err(git2::Error::from_str("HEAD is a symbolic link"));
-            }
-            fs::read_to_string(head)
-                .map(|head| head.trim_end() == wanted)
-                .map_err(io)
-        };
-        if on_branch(repo.commondir())? {
-            return Ok(Some(self.root.clone()));
-        }
-        let entries = match fs::read_dir(repo.commondir().join("worktrees")) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            other => other.map_err(io)?,
-        };
-        for entry in entries {
-            let entry = entry.map_err(io)?;
-            if on_branch(&entry.path())? {
-                let name = entry.file_name();
-                let worktree = repo.find_worktree(&name.to_string_lossy())?;
-                return Ok(Some(worktree.path().to_path_buf()));
-            }
-        }
-        Ok(None)
+        worktree::with_branch(&self.git, &self.root, branch)
     }
 
     // --- checkpoints
@@ -489,33 +522,21 @@ impl Repo {
             ));
         }
         let git = self.ws_git(ws)?;
-        let before = self.index_stamp(&ws.name);
-        if ws.only.is_empty() {
-            git.run(&["add", "-A"])?;
-        } else {
+        if !ws.only.is_empty() {
             self.follow_sparse(ws, &git)?;
-            // Without --sparse, git refuses new files in the other directories.
-            git.run(&["add", "-A", "--sparse"])?;
         }
-        self.tree_of_index(ws, &git, &before)
-    }
-
-    /// The tree for the private index `git`, which was `before` until git looked at the
-    /// files.
-    ///
-    /// The index can hold the trees of its directories. Writing them in-process is
-    /// faster, but does not store them there, so after an edit in many directories every
-    /// save would write all of them again. So once nothing changes any more, let git do
-    /// it, which does store them.
-    fn tree_of_index(&self, ws: &Workspace, git: &Git, before: &str) -> Result<String> {
+        let repo = git.open()?;
+        let changed = files::add_all(&repo)?;
+        let mut index = repo.index()?;
+        let tree = index.write_tree_to(&repo)?;
+        // The index then holds the trees of its directories, so that the next save need not
+        // make them again. Once it does, it only has to be written if something changes.
         let stored = self.stored_file(&ws.name);
-        let now = self.index_stamp(&ws.name);
-        if before != now || fs::read_to_string(&stored).is_ok_and(|s| s == now) {
-            return git.write_tree();
+        if changed || !fs::read_to_string(&stored).is_ok_and(|s| s == self.index_stamp(&ws.name)) {
+            index.write()?;
+            fs::write(stored, self.index_stamp(&ws.name))?;
         }
-        let tree = git.run(&["write-tree"])?;
-        fs::write(stored, self.index_stamp(&ws.name))?;
-        Ok(tree)
+        Ok(tree.to_string())
     }
 
     /// Tells one state of the private index file from another.
@@ -530,11 +551,8 @@ impl Repo {
     /// git does not look at files that are marked as absent: edits to them would
     /// be missed.
     fn follow_sparse(&self, ws: &Workspace, private: &Git) -> Result<()> {
-        let own = Git::at(&ws.path);
-        let dir = match own.fast(|r| Ok(r.path().to_path_buf())) {
-            Some(dir) => dir,
-            None => own.run(&["rev-parse", "--absolute-git-dir"])?.into(),
-        };
+        let own = Git::at(&ws.path).open()?;
+        let dir = own.path();
         let mut settings = Vec::new();
         for file in ["config.worktree", "info/sparse-checkout"] {
             settings.extend(fs::read(dir.join(file)).unwrap_or_default());
@@ -544,29 +562,25 @@ impl Repo {
         if fs::read(&seen).is_ok_and(|old| old == settings) {
             return Ok(());
         }
-        let (theirs, mine) = (own.index_entries()?, private.index_entries()?);
-        let (mut here, mut gone, mut gone_as) = (Vec::new(), Vec::new(), Vec::new());
-        for (path, their) in &theirs {
-            let line = [path.as_slice(), b"\0"].concat();
-            match (their.absent, mine.get(path).map(|e| e.absent)) {
-                (false, Some(true)) => here.extend(line),
-                (true, None | Some(false)) => {
-                    // Git only removes files that are as in its index.
-                    gone_as.extend([their.id.as_slice(), b"\t", &line].concat());
-                    gone.extend(line);
+        let private = private.open()?;
+        let mut mine = private.index()?;
+        let absent = |e: &git2::IndexEntry| e.flags_extended & SKIP_WORKTREE != 0;
+        for mut entry in own.index()?.iter() {
+            let path = Path::new(OsStr::from_bytes(&entry.path));
+            match (absent(&entry), mine.get_path(path, 0)) {
+                (false, Some(mut known)) if absent(&known) => {
+                    known.flags_extended &= !SKIP_WORKTREE;
+                    mine.add(&known)?;
+                }
+                (true, known) if !known.as_ref().is_some_and(absent) => {
+                    // Files are only taken away while they are as in the workspace's index.
+                    entry.flags &= 0x0fff;
+                    mine.add(&entry)?;
                 }
                 _ => {}
             }
         }
-        for (args, input) in [
-            (["--no-skip-worktree", "-z", "--stdin"].as_slice(), here),
-            (&["-z", "--index-info"], gone_as),
-            (&["--skip-worktree", "-z", "--stdin"], gone),
-        ] {
-            if !input.is_empty() {
-                private.run_with(&[&["update-index"], args].concat(), &input)?;
-            }
-        }
+        mine.write()?;
         fs::write(seen, settings)?;
         Ok(())
     }
@@ -584,49 +598,41 @@ impl Repo {
                 continue;
             }
             match self.git.entry(&head.tree, &path)? {
-                Some(_) => write.extend(format!("{path}\0").bytes()),
-                None => deleted.extend(format!("{path}\0").bytes()),
+                Some(_) => write.push(path),
+                None => deleted.push(path),
             }
         }
         if !write.is_empty() {
-            let args = [
-                "checkout-index",
-                "--ignore-skip-worktree-bits",
-                "--force",
-                "--index",
-                "-z",
-                "--stdin",
-            ];
-            self.ws_git(ws)?.run_with(&args, &write)?;
+            files::bring(&self.ws_git(ws)?.open()?, &write)?;
         }
         if !deleted.is_empty() {
-            let args = ["update-index", "--no-skip-worktree", "-z", "--stdin"];
-            Git::at(&ws.path).run_with(&args, &deleted)?;
+            let shared = SharedIndex::take(&ws.path)?;
+            let mut index = shared.repo.index()?;
+            for path in &deleted {
+                if let Some(mut entry) = index.get_path(Path::new(path), 0) {
+                    entry.flags_extended &= !SKIP_WORKTREE;
+                    index.add(&entry)?;
+                }
+            }
+            index.write()?;
+            shared.finish()?;
         }
         Ok(())
     }
 
     /// Start the private index of a new workspace, whose files are `base`.
     pub fn init_index(&self, ws: &Workspace, base: &str) -> Result<()> {
-        // Git has just recorded the size and time of every file it wrote. With
-        // a copy of that, the first snapshot need not read them all again.
-        let own = Git::at(&ws.path);
-        let index = own.fast(|r| Ok(r.path().join("index")));
-        if !ws.only.is_empty() {
-            // Only this index knows which files are absent on purpose. With any
-            // other, they would count as deleted.
-            let from = match index {
-                Some(path) => path,
-                None => own
-                    .run(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?
-                    .into(),
-            };
-            return Ok(copy_index(&from, &self.index_file(&ws.name))?);
-        }
-        if index.is_some_and(|from| copy_index(&from, &self.index_file(&ws.name)).is_ok()) {
+        // The size and time of every file have just been noted there. With a copy of that, the
+        // first snapshot need not read them all again. It also has which files are absent on
+        // purpose.
+        let own = Git::at(&ws.path).open()?;
+        if copy_index(&own.path().join("index"), &self.index_file(&ws.name)).is_ok() {
             return Ok(());
         }
-        self.ws_git(ws)?.run(&["read-tree", base]).map(drop)
+        let private = self.ws_git(ws)?.open()?;
+        let mut index = private.index()?;
+        index.read_tree(&tree_at(&private, base)?)?;
+        Ok(index.write()?)
     }
 
     /// The newest checkpoint. The caller holds the workspace's lock.
@@ -678,9 +684,13 @@ impl Repo {
             Err(e) => return Err(e.into()),
         };
         let mut head = self.checkpoint(&Self::ws_ref(&ws.name))?;
-        // Git writes the index last, so this tells if all files were changed.
+        // The index is written last, so this tells if all files were changed.
         // Later edits are not in it yet: every snapshot comes after a `head`.
-        if head.id == plan.from && ws.path.exists() && self.ws_git(ws)?.write_tree()? == plan.tree {
+        let indexed = || -> Result<String> {
+            let repo = self.ws_git(ws)?.open()?;
+            Ok(repo.index()?.write_tree_to(&repo)?.to_string())
+        };
+        if head.id == plan.from && ws.path.exists() && indexed()? == plan.tree {
             head = self.append(ws, &head, &plan.tree, plan.meta.clone())?;
         }
         if head.tree == plan.tree && head.meta.base == plan.meta.base && ws.path.exists() {
@@ -789,12 +799,11 @@ impl Repo {
         Ok((new, changed))
     }
 
-    /// Change the workspace's files from one snapshot to another. Git refuses,
-    /// changing nothing, if a file was modified since `from` was taken.
+    /// Change the workspace's files from one snapshot to another. Refuses, changing
+    /// nothing, if a file was modified since `from` was taken.
     pub fn switch_files(&self, ws: &Workspace, from: &str, to: &str) -> Result<()> {
-        self.ws_git(ws)?
-            .run(&["read-tree", "-m", "-u", from, to])
-            .map(drop)
+        let repo = self.ws_git(ws)?.open()?;
+        files::switch(&repo, &tree_at(&repo, from)?, &tree_at(&repo, to)?)
             .map_err(|e| Error::new("workspace_busy", e.message))
     }
 
@@ -818,36 +827,14 @@ impl Repo {
     /// Point the workspace's own HEAD and staging area at a new base, so that
     /// plain `git status` and `git diff` stay meaningful inside it.
     pub fn set_base(&self, ws: &Workspace, base: &str) -> Result<()> {
-        let git = Git::at(&ws.path);
-        let moved = git.fast(|r| r.set_head_detached(git2::Oid::from_str(base)?));
-        if moved.is_none() {
-            git.run(&["update-ref", "--no-deref", "HEAD", base])?;
-        }
-        // Without --reset, git forgets the size and time of every file, and the
-        // agent's next `git status` has to read them all again.
-        git.run(&["read-tree", "--reset", base])?;
-        if !ws.only.is_empty() {
-            // Files that landed elsewhere are not here, which is not a deletion.
-            // Unless someone has since brought all of them in.
-            if git.config("core.sparseCheckout")?.as_deref() == Some("true") {
-                git.run(&["sparse-checkout", "reapply"])?;
-            }
-        }
-        Ok(())
-    }
-
-    /// A copy of `tree` with changes in the format of `update-index --index-info`.
-    pub fn edit_tree(&self, ws: &Workspace, tree: &str, changes: &[u8]) -> Result<String> {
-        let name = format!("_edit-{}", ws.name);
-        let guard = File::create(self.state.join("guards").join(&name))?;
-        let index = self.state.join(&name);
-        let git = Git::at(&self.root).with_index(index.clone(), guard)?;
-        let edited = git
-            .run(&["read-tree", tree])
-            .and_then(|_| git.run_with(&["update-index", "-z", "--index-info"], changes))
-            .and_then(|_| git.write_tree());
-        let _ = fs::remove_file(index);
-        edited
+        let shared = SharedIndex::take(&ws.path)?;
+        let own = &shared.repo;
+        own.set_head_detached(oid(base)?)?;
+        // Fit's index knows the size and time of every file. With those, the agent's next
+        // `git status` need not read the files.
+        let private = git2::Index::open_ext(&self.index_file(&ws.name), own.object_format())?;
+        files::read_tree(own, &tree_at(own, base)?, Some(&private))?;
+        shared.finish()
     }
 
     /// A throwaway commit holding `tree` as one change on top of `base`.
@@ -858,13 +845,7 @@ impl Repo {
 
     /// Three-way merge of trees, whatever their history.
     pub fn merge_trees(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
-        let root = self
-            .git
-            .commit_tree(base, &[], "fit: temporary\n", By::Fit)?;
-        self.git.merge(
-            &self.as_change(ours, &root)?,
-            &self.as_change(theirs, &root)?,
-        )
+        self.git.merge_trees(base, ours, theirs)
     }
 
     /// Merge the change from `base` to `tree` into `tip`.
@@ -874,6 +855,10 @@ impl Repo {
                 tree: tree.to_string(),
                 conflicts: Vec::new(),
             });
+        }
+        // Normally the base is where the two parted, so that no commit has to be made up.
+        if self.git.is_ancestor(base, tip)? {
+            return self.git.merge_trees(base, tip, tree);
         }
         self.git.merge(tip, &self.as_change(tree, base)?)
     }

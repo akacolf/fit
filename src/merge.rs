@@ -68,7 +68,7 @@ pub fn merge(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
         None => format!("Merge {} into {branch}\n", args.from),
     };
     let done = combine(repo, &branch, &tip, &theirs, &message, |m| match &mine {
-        Some((ws, tree, _)) => settle(repo, ws, m, tree, &args.choice, false),
+        Some((_, tree, _)) => settle(repo, m, tree, &args.choice, false),
         None if m.conflicts.is_empty() => Ok(Ok(m.tree.clone())),
         None => Ok(Err(m.conflicts.clone())),
     })?;

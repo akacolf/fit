@@ -6,8 +6,12 @@ mod commands;
 mod conflicts;
 mod crash;
 mod error;
+mod files;
+mod filter;
 mod git;
 mod github;
+mod history;
+mod hooks;
 mod inspect;
 mod known;
 mod limit;
@@ -17,11 +21,14 @@ mod remote;
 mod repo;
 mod settings;
 mod setup;
+mod sign;
+mod sparse;
 mod tags;
 mod update;
 mod verify;
 mod watch;
 mod why;
+mod worktree;
 
 use change::Way;
 use check::Check;
@@ -919,6 +926,10 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
 }
 
 fn main() -> ExitCode {
+    for var in git::REDIRECTING_VARS {
+        // SAFETY: no other thread is running yet.
+        unsafe { std::env::remove_var(var) };
+    }
     let cli = Cli::parse();
     let (out, code) = match run(cli.command, cli.json) {
         Ok(r) if cli.json => {

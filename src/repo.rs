@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::git::{By, CHECKPOINT_PREFIX, Expect, Git, Merge};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -232,6 +233,11 @@ impl Repo {
         self.state.join(format!("sparse-{name}"))
     }
 
+    /// Which state of the index is known to hold the trees of its directories.
+    fn stored_file(&self, name: &str) -> PathBuf {
+        self.state.join(format!("stored-{name}"))
+    }
+
     fn index_file(&self, name: &str) -> PathBuf {
         self.state.join("index").join(name)
     }
@@ -325,6 +331,7 @@ impl Repo {
             self.index_file(name),
             self.move_file(name),
             self.sparse_file(name),
+            self.stored_file(name),
         ] {
             match fs::remove_file(file) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -482,6 +489,7 @@ impl Repo {
             ));
         }
         let git = self.ws_git(ws)?;
+        let before = self.index_stamp(&ws.name);
         if ws.only.is_empty() {
             git.run(&["add", "-A"])?;
         } else {
@@ -489,7 +497,32 @@ impl Repo {
             // Without --sparse, git refuses new files in the other directories.
             git.run(&["add", "-A", "--sparse"])?;
         }
-        git.write_tree()
+        self.tree_of_index(ws, &git, &before)
+    }
+
+    /// The tree for the private index `git`, which was `before` until git looked at the
+    /// files.
+    ///
+    /// The index can hold the trees of its directories. Writing them in-process is
+    /// faster, but does not store them there, so after an edit in many directories every
+    /// save would write all of them again. So once nothing changes any more, let git do
+    /// it, which does store them.
+    fn tree_of_index(&self, ws: &Workspace, git: &Git, before: &str) -> Result<String> {
+        let stored = self.stored_file(&ws.name);
+        let now = self.index_stamp(&ws.name);
+        if before != now || fs::read_to_string(&stored).is_ok_and(|s| s == now) {
+            return git.write_tree();
+        }
+        let tree = git.run(&["write-tree"])?;
+        fs::write(stored, self.index_stamp(&ws.name))?;
+        Ok(tree)
+    }
+
+    /// Tells one state of the private index file from another.
+    fn index_stamp(&self, name: &str) -> String {
+        fs::metadata(self.index_file(name)).map_or(String::new(), |m| {
+            format!("{} {} {}.{}", m.ino(), m.len(), m.mtime(), m.mtime_nsec())
+        })
     }
 
     /// Make the private index agree with the workspace's own about which files are

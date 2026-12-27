@@ -7,7 +7,7 @@
 
 use crate::error::{Error, Result};
 use git2::{DiffOptions, ObjectType, Oid, Repository, Signature};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -194,7 +194,21 @@ impl Git {
     /// A setting, if it has a value. All of them are read at once, the first time,
     /// and by git: libgit2 does not know every way to configure it.
     pub fn config(&self, key: &str) -> Result<Option<String>> {
-        let all = match self.config.get() {
+        Ok(self
+            .all_config()?
+            .get(&config_key(key))
+            .filter(|value| !value.is_empty())
+            .cloned())
+    }
+
+    /// Every setting as text, to notice when any of them changes.
+    pub fn settings(&self) -> Result<String> {
+        let all: BTreeMap<_, _> = self.all_config()?.iter().collect();
+        Ok(format!("{all:?}"))
+    }
+
+    fn all_config(&self) -> Result<&HashMap<String, String>> {
+        Ok(match self.config.get() {
             Some(all) => all,
             None => {
                 let args = ["config", "--list", "-z"];
@@ -208,11 +222,7 @@ impl Git {
                     .collect();
                 self.config.get_or_init(|| read)
             }
-        };
-        Ok(all
-            .get(&config_key(key))
-            .filter(|value| !value.is_empty())
-            .cloned())
+        })
     }
 
     /// The branch that is checked out here. `None` if HEAD is detached.

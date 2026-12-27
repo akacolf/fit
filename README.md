@@ -206,7 +206,8 @@ You are in a fit workspace. Use `fit --json` for version control:
 
 Workspaces are git worktrees. Checkpoints are ordinary git commits under
 `refs/fit/`, made with a private index, so your staging area is never touched.
-Conflicts are found with `git merge-tree`, without touching any files.
+Conflicts are found with `git merge-tree`, without touching any files. `overlaps`
+remembers what it merged, and next time only merges what has changed.
 
 Starting git processes is slow, so fit does small jobs itself with
 [libgit2](https://libgit2.org) and falls back to git for anything libgit2 cannot

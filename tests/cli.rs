@@ -1989,3 +1989,86 @@ fn a_push_refused_by_a_hook_says_so() {
     let message = json["error"]["message"].as_str().unwrap();
     assert!(message.contains("no pushing on fridays"), "{message}");
 }
+
+/// A command that fails `times` times, whatever it is run on, and then passes.
+fn flaky(s: &Sandbox, times: usize) -> String {
+    let runs = s.repo.with_file_name("flaky-runs");
+    format!(
+        "echo run >> '{0}'; echo noise; test $(wc -l < '{0}') -gt {times}",
+        runs.display()
+    )
+}
+
+#[test]
+fn a_flaky_failure_can_be_run_again() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "n.txt", "n");
+    let command = flaky(&s, 3);
+    let land = |reruns| ["land", "-m", "n", "--verify", &command, "--reruns", reruns];
+    // Two runs, and both fail.
+    fit_err(&ws, &land("1"), "verify_failed");
+    // The third fails as well, the fourth passes, and that is on record.
+    let out = fit(&ws, &land("5"));
+    assert_eq!(out["landed"], true);
+    assert_eq!(out["verify"]["failed_before"], 1);
+    let why = fit(&s.repo, &["why", "n.txt:1"]);
+    assert_eq!(why["verify"]["failed_before"], 1, "{why}");
+}
+
+#[test]
+fn a_flaky_batch_does_not_cost_anyone_the_landing() {
+    let s = Sandbox::new();
+    let (runs, go) = (s.repo.with_file_name("runs"), s.repo.with_file_name("go"));
+    // The first run passes, the second is of the batch and fails for no reason.
+    let command = format!(
+        "echo run >> '{0}'; n=$(wc -l < '{0}'); while [ ! -e '{1}' ]; do sleep 0.05; done; test $n -ne 2",
+        runs.display(),
+        go.display()
+    );
+    let spaces: Vec<PathBuf> = (0..3).map(|i| s.spawn(&format!("w{i}"))).collect();
+    let mut lands = Vec::new();
+    for (i, ws) in spaces.iter().enumerate() {
+        write(ws, &format!("{i}.txt"), "x");
+        lands.push(start(
+            ws,
+            &["land", "-m", "x", "--verify", &command, "--reruns", "1"],
+        ));
+        if i == 0 {
+            wait_until("the first is being tested", || runs.exists());
+        }
+    }
+    wait_until("all are queued", || queued(&s) == 3);
+    fs::write(&go, "").unwrap();
+    // The last lands on top of the second, as the very files that failed before.
+    for child in lands {
+        let (code, json) = finish(child);
+        assert_eq!(code, 0, "{json}");
+    }
+    assert_eq!(git(&s.repo, &["rev-list", "--count", "main"]), "4");
+}
+
+#[test]
+fn long_output_goes_to_a_file() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "n.txt", "n");
+    let noisy = "seq 1 5000; exit 1";
+    for args in [
+        ["checkpoint", "-m", "n", "--verify", noisy],
+        ["land", "-m", "n", "--verify", noisy],
+    ] {
+        let out = fit_command(&ws, &args).output().unwrap();
+        assert_eq!(out.status.code(), Some(4));
+        assert!(out.stdout.len() + out.stderr.len() < 12_000, "{args:?}");
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let details = &json["error"]["details"];
+        assert!(details["output"].as_str().unwrap().ends_with("5000"));
+        let log = fs::read_to_string(details["log"].as_str().unwrap()).unwrap();
+        assert_eq!(log.lines().count(), 5000);
+    }
+    // Only failures leave a log.
+    fit(&ws, &["land", "-m", "n", "--verify", "echo fine"]);
+    let logs = fs::read_dir(s.repo.join(".git/fit/logs")).unwrap();
+    assert_eq!(logs.count(), 2);
+}

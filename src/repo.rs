@@ -51,6 +51,13 @@ pub enum Kind {
 pub struct Verify {
     pub command: String,
     pub exit_code: i32,
+    /// How often it failed on the same files before this result.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failed_before: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Deserialize, Clone)]

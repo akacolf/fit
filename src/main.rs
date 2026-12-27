@@ -290,6 +290,9 @@ enum Cmd {
             requires = "verify"
         )]
         verify_timeout: u64,
+        /// If --verify fails, run it up to this many times more before refusing
+        #[arg(long, value_name = "TIMES", default_value_t = 0, requires = "verify")]
+        reruns: u32,
     },
     /// Create a branch, or list all branches
     Branch {
@@ -560,6 +563,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 model,
                 prompt,
                 verify,
+                quiet: as_json,
             },
         ),
         Cmd::Log { place, limit, all } => commands::log(&repo, &find(place)?, limit, all),
@@ -646,6 +650,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             verified,
             verify,
             verify_timeout,
+            reruns,
         } => commands::land(
             &repo,
             &pick(target)?,
@@ -654,6 +659,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 verified,
                 verify,
                 timeout_secs: verify_timeout,
+                reruns,
             },
         ),
         Cmd::Branch {

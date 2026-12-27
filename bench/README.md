@@ -12,9 +12,9 @@ bench/bench.py scale --files 20000     # how long do commands take in a big repo
 This needs Python 3 and git. Jujutsu is included if `jj` is installed, or with
 `--jj <path>`. The agents are scripts, not AI, so runs are cheap and repeatable.
 
-Results below: fit 0.3.0-dev, git 2.50.1, jj 0.48.0, on an old dual-core Mac where
-starting a process takes about 80 ms. `land` and `break` are single runs. Expect
-other times elsewhere; the number of test runs should be much the same.
+"Landing at once" was measured with fit 0.9.0 on GitHub's runners. The sections "Breaking
+the branch", "Losing work" and "Being killed" are older: fit 0.3.0-dev, git 2.50.1, jj 0.48.0,
+on an old dual-core Mac where starting a process takes about 80 ms, with `break` a single run.
 
 ## Landing at once
 
@@ -22,32 +22,49 @@ All agents finish at the same moment. The repository has 200 files and the test
 suite sleeps for one second, so parallel test runs do not slow each other down,
 which favours the retry strategy.
 
-| Strategy | Agents | Time | Test runs |
-| --- | ---: | ---: | ---: |
-| git: rebase, test, retry if main moved | 1 | 2.4 s | 1 |
-| git: one at a time under a lock | 1 | 2.4 s | 1 |
-| jj: one at a time under a lock | 1 | 1.7 s | 1 |
-| **fit land --verify** | 1 | **3.4 s** | 1 |
-| git: rebase, test, retry if main moved | 5 | 14.8 s | 15 |
-| git: one at a time under a lock | 5 | 11.9 s | 5 |
-| jj: one at a time under a lock | 5 | 9.1 s | 5 |
-| **fit land --verify** | 5 | **7.5 s** | 2 |
-| git: rebase, test, retry if main moved | 20 | 143.3 s | 210 |
-| git: one at a time under a lock | 20 | 48.4 s | 20 |
-| jj: one at a time under a lock | 20 | 37.2 s | 20 |
-| **fit land --verify** | 20 | **17.8 s** | 2 |
-| git: one at a time under a lock | 50 | 169.6 s | 50 |
-| **fit land --verify** | 50 | **43.3 s** | 2 |
+The released fit 0.9.0, git 2.56.1 and jj 0.48.0, on 2026-12-27. Five fresh machines for each
+column and table; on each, all strategies ran one after another. Shown are medians, with the
+least and the most in brackets.
 
-With 2 of 20 changes failing the tests (`--agents 20 --bad 2`):
+| Strategy | Agents | Linux | Test runs | macOS | Test runs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| git: rebase, test, retry if main moved | 1 | 1.0 s (1.0-1.0) | 1 | 1.1 s (1.1-1.2) | 1 |
+| git: one at a time under a lock | 1 | 1.0 s (1.0-1.1) | 1 | 1.1 s (1.1-1.2) | 1 |
+| jj: one at a time under a lock | 1 | 1.1 s (1.0-1.1) | 1 | 1.1 s (1.1-1.2) | 1 |
+| **fit land --verify** | 1 | 1.1 s (1.1-1.3) | 1 | 1.3 s (1.2-1.4) | 1 |
+| git: rebase, test, retry if main moved | 20 | 20.8 s (20.6-21.7) | 210 | 25.4 s (25.0-26.6) | 203 (202-210) |
+| git: one at a time under a lock | 20 | 20.7 s (20.4-21.0) | 20 | 23.7 s (22.5-24.0) | 20 |
+| jj: one at a time under a lock | 20 | 21.6 s (21.3-22.1) | 20 | 24.5 s (22.9-25.8) | 20 |
+| **fit land --verify** | 20 | 2.3 s (2.3-2.3) | 2 | 3.2 s (2.9-3.5) | 2 |
 
-| Strategy | Landed | Time | Test runs |
-| --- | ---: | ---: | ---: |
-| git: one at a time under a lock | 18 | 46.8 s | 20 |
-| **fit land --verify** | 18 | **36.7 s** | 9 |
+With 2 of 20 changes failing the tests. Every strategy landed the other 18:
 
-**Where fit is slower:** a single agent, because fit makes a clean checkout for the
-tests while the others test in the agent's own directory. Every failing change also
+| Strategy | Agents | Linux | Test runs | macOS | Test runs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| git: rebase, test, retry if main moved | 20 | 18.8 s (18.4-19.7) | 173 | 22.8 s (22.0-23.8) | 173 |
+| git: one at a time under a lock | 20 | 20.8 s (20.3-21.2) | 20 | 23.3 s (22.9-23.7) | 20 |
+| jj: one at a time under a lock | 20 | 21.5 s (20.8-22.6) | 20 | 24.1 s (23.2-24.8) | 20 |
+| **fit land --verify** | 20 | 13.0 s (10.9-14.0) | 12 (10-13) | 18.2 s (12.8-19.1) | 13 (10-15) |
+
+**Check it yourself.** The numbers come from
+[this public run](https://github.com/akacolf/fit/actions/runs/52178854651), and every
+measurement is in [`results/0.9.0`](results/0.9.0), with the versions and the checksum of the
+`fit` binary. This recomputes the medians:
+
+```sh
+bench/bench.py summary bench/results/0.9.0/*.json
+```
+
+To measure again, start the workflow `bench.yml` with `what` set to `land`, in a fork if you
+like. Linux is `ubuntu-latest` with 4 CPUs, macOS is `macos-latest` with 3. The macOS runners
+reported a load average above 100 when the benchmark started, the Linux ones 1.2 at most, so
+trust the Linux column more.
+
+**What this does not show:** the agents are scripts, the test suite only sleeps, and merge
+queues such as GitHub's, which can also test changes together, were not measured.
+
+**Where fit is slower:** a single agent, by 0.1 to 0.2 seconds here, because fit makes a clean
+checkout for the tests while the others test in the agent's own directory. Every failing change also
 costs extra runs, so the more changes fail, the smaller the gain.
 
 ## Breaking the branch

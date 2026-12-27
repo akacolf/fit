@@ -232,17 +232,23 @@ impl Refs {
         None
     }
 
-    /// The object that a revision means. It can be an id or name, followed by any of
-    /// `~`, `~2`, `^`, `^2`, `^{}`, `^{commit}` and `^{tree}`.
-    pub fn find(&self, rev: &str, read: &dyn Fn(Oid) -> Option<Object>) -> Option<Oid> {
-        let (base, mut steps) = rev.split_at(rev.find(['~', '^']).unwrap_or(rev.len()));
+    /// The object that the id or name at the start of a revision means, and the rest of it.
+    pub fn start<'a>(&self, rev: &'a str) -> Option<(Oid, &'a str)> {
+        let (base, steps) = rev.split_at(rev.find(['~', '^']).unwrap_or(rev.len()));
         if base.contains(':') || base.contains("@{") {
             return None;
         }
-        let mut id = match self.id(base.as_bytes()) {
+        let id = match self.id(base.as_bytes()) {
             Some(id) => id,
             None => self.named(base)?,
         };
+        Some((id, steps))
+    }
+
+    /// The object that a revision means. It can be an id or name, followed by any of
+    /// `~`, `~2`, `^`, `^2`, `^{}`, `^{commit}` and `^{tree}`.
+    pub fn find(&self, rev: &str, read: &dyn Fn(Oid) -> Option<Object>) -> Option<Oid> {
+        let (mut id, mut steps) = self.start(rev)?;
         let mut object = read(id)?;
         while !steps.is_empty() {
             if let Some((what, rest)) = steps.strip_prefix("^{").and_then(|s| s.split_once('}')) {

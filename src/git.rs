@@ -14,7 +14,6 @@ use crate::store::{
     ObjectFormat, ObjectType, Oid, Repository, RepositoryOpenFlags, Signature, Tree, TreeEntry,
 };
 use crate::{files, filter, hooks, names, sign};
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CStr, OsStr, c_char};
 use std::fs::{File, Metadata};
@@ -42,11 +41,6 @@ pub struct Git {
 /// opens a repository, which it still does to find refs, and with many of them a second
 /// list takes longer than we save. Git packs anew when there are more than 50.
 const MOST_PACKS: usize = 50;
-
-/// Up to this many objects, a revision is looked up with libgit2, unless our reader is in
-/// use already. To list and open the packs a second time takes longer than we save, and
-/// libgit2 remembers the commit for what is often next, such as counting commits.
-const FEW: usize = 2;
 
 /// What a ref must hold for an update to go ahead.
 #[derive(Clone, Copy)]
@@ -319,14 +313,14 @@ impl Git {
     }
 
     fn revision(&self, rev: &str) -> Option<Oid> {
-        let count = Cell::new(0);
-        self.known_refs()?.find(rev, &|id| {
-            count.set(count.get() + 1);
-            if count.get() <= FEW && self.objects.get().is_none() {
-                return self.object_from_libgit2(id).ok();
-            }
-            self.object(id).ok()
-        })
+        let refs = self.known_refs()?;
+        if self.objects.get().is_some() {
+            return refs.find(rev, &|id| self.object(id).ok());
+        }
+        // To list and open the packs a second time, for a commit or two, takes longer than
+        // we save. By its full id, libgit2 also finds what it has read and checked before.
+        let (id, steps) = refs.start(rev)?;
+        self.fast(|r| Ok(r.revparse_single(&format!("{id}{steps}"))?.id()))
     }
 
     /// The branch that is checked out here. `None` if HEAD is detached.
@@ -681,10 +675,6 @@ impl Git {
         if let Some(Ok(found)) = ours.as_ref().map(|all| all.read(id)) {
             return Ok(found);
         }
-        self.object_from_libgit2(id)
-    }
-
-    fn object_from_libgit2(&self, id: Oid) -> Result<Object> {
         self.with(|r| {
             let odb = r.odb()?;
             let found = odb.read(id)?;
@@ -1705,7 +1695,7 @@ mod tests {
         }
     }
 
-    /// `fit status` looks up a commit or two, for which our reader is not worth opening.
+    /// `fit status` looks up a commit or two, for which our reader of objects is not worth opening.
     #[test]
     fn a_short_lookup_leaves_the_packs_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -1723,13 +1713,17 @@ mod tests {
 
         let git = Git::at(dir.path());
         assert_eq!(git.commit_id("HEAD").unwrap(), ids[3].to_string());
-        assert_eq!(git.commit_id("HEAD~1").unwrap(), ids[2].to_string());
+        assert_eq!(git.commit_id("HEAD~3").unwrap(), ids[0].to_string());
         assert_eq!(git.tree_of("HEAD").unwrap(), tree.id().to_string());
         assert!(git.commit_id("none").is_err());
         assert!(git.objects.get().is_none());
 
-        assert_eq!(git.commit_id("HEAD~3").unwrap(), ids[0].to_string());
+        // Once it is in use, it gives the same answers.
+        assert_eq!(git.branches().unwrap().len(), 1);
         assert!(git.objects.get().is_some());
         assert_eq!(git.commit_id("HEAD").unwrap(), ids[3].to_string());
+        assert_eq!(git.commit_id("HEAD~3").unwrap(), ids[0].to_string());
+        assert_eq!(git.tree_of("HEAD").unwrap(), tree.id().to_string());
+        assert!(git.commit_id("none").is_err());
     }
 }

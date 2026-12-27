@@ -234,7 +234,7 @@ pub fn left_out(index: &Index, path: &[u8]) -> bool {
 /// Every file at or below a path in an index, or all of them, as mode, object id and path.
 /// The same as `Git::files_under` gives for the tree of the index.
 pub fn files_in(index: &Index, path: &str) -> Vec<(String, String, String)> {
-    let path = path.trim_end_matches('/').as_bytes();
+    let path = names::bytes(path.trim_end_matches('/'));
     // Only announced with `add -N`, and so not in the tree.
     const INTENT_TO_ADD: u16 = 1 << 13;
     index
@@ -243,11 +243,11 @@ pub fn files_in(index: &Index, path: &str) -> Vec<(String, String, String)> {
         .filter(|e| {
             path.is_empty()
                 || e.path
-                    .strip_prefix(path)
+                    .strip_prefix(&*path)
                     .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
         })
         .map(|e| {
-            let path = String::from_utf8_lossy(&e.path).into_owned();
+            let path = names::shown(&e.path);
             (crate::git::mode(e.mode), e.id.to_string(), path)
         })
         .collect()

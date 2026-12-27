@@ -22,6 +22,9 @@ pub struct Workspace {
     /// Git-ignored paths copied in from the main working tree.
     #[serde(default)]
     pub warm: Vec<PathBuf>,
+    /// The only directories that are here, or none if all of them are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<String>,
 }
 
 /// What the main working tree is called where a workspace name is needed. Real
@@ -267,6 +270,7 @@ impl Repo {
             target: String::new(),
             agent: None,
             warm: Vec::new(),
+            only: Vec::new(),
         };
         let _lock = self.lock(MAIN)?;
         if self.git.commit_id(&Self::ws_ref(MAIN)).is_err() {
@@ -465,7 +469,12 @@ impl Repo {
             ));
         }
         let git = self.ws_git(ws)?;
-        git.run(&["add", "-A"])?;
+        if ws.only.is_empty() {
+            git.run(&["add", "-A"])?;
+        } else {
+            // Without --sparse, git refuses new files in the other directories.
+            git.run(&["add", "-A", "--sparse"])?;
+        }
         git.write_tree()
     }
 
@@ -655,7 +664,13 @@ impl Repo {
         if moved.is_none() {
             git.run(&["update-ref", "--no-deref", "HEAD", base])?;
         }
-        git.run(&["read-tree", base])?;
+        // Without --reset, git forgets the size and time of every file, and the
+        // agent's next `git status` has to read them all again.
+        git.run(&["read-tree", "--reset", base])?;
+        if !ws.only.is_empty() {
+            // Files that landed elsewhere are not here, which is not a deletion.
+            git.run(&["sparse-checkout", "reapply"])?;
+        }
         Ok(())
     }
 

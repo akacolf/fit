@@ -83,6 +83,7 @@ pub struct Spawn {
     pub from: Option<String>,
     pub path: Option<PathBuf>,
     pub warm: Vec<PathBuf>,
+    pub only: Vec<String>,
     pub agent: Option<String>,
 }
 
@@ -123,6 +124,11 @@ pub fn spawn(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
         check_warm(repo, warm)?;
     }
 
+    let mut only = Vec::new();
+    for dir in &args.only {
+        only.push(check_only(repo, &base, dir)?);
+    }
+
     let path = match args.path {
         Some(p) => cwd.join(p),
         None => repo.workspace_home().join(&args.name),
@@ -131,7 +137,11 @@ pub fn spawn(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
         fs::create_dir_all(parent)?;
     }
     let path_arg = path.to_string_lossy().into_owned();
-    repo.git.add_worktree(&path_arg, &base)?;
+    if only.is_empty() {
+        repo.git.add_worktree(&path_arg, &base)?;
+    } else {
+        repo.git.add_sparse_worktree(&path_arg, &base, &only)?;
+    }
 
     let ws = Workspace {
         name: args.name,
@@ -139,6 +149,7 @@ pub fn spawn(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
         target,
         agent: args.agent,
         warm: args.warm,
+        only,
     };
     let created = populate(repo, &ws, &base, origin.as_ref());
     let head = match created {
@@ -189,6 +200,30 @@ fn populate(
     let head = repo.write(ws, &tree, &[parent], None, Meta::new(ws, Kind::Spawn, base))?;
     repo.save(ws)?;
     Ok(head)
+}
+
+/// The name git has for a directory that is given to `--only`.
+fn check_only(repo: &Repo, base: &str, dir: &str) -> Result<String> {
+    let bad = |why: &str| Error::new("invalid_only_path", format!("--only {dir}: {why}"));
+    let mut parts = Vec::new();
+    for part in Path::new(dir).components() {
+        match part {
+            Component::Normal(name) => parts.push(name.to_string_lossy()),
+            Component::CurDir => {}
+            _ => return Err(bad("must be relative to the repository root")),
+        }
+    }
+    if parts.is_empty() {
+        return Err(bad(
+            "must name a directory; leave --only out to get all files",
+        ));
+    }
+    let name = parts.join("/");
+    match repo.git.entry(base, &name)? {
+        Some((mode, _)) if mode == "040000" => Ok(name),
+        Some(_) => Err(bad("is not a directory")),
+        None => Err(bad(&format!("does not exist in {}", short(base)))),
+    }
 }
 
 pub fn check_warm(repo: &Repo, path: &Path) -> Result<()> {

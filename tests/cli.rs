@@ -1984,3 +1984,140 @@ fn a_push_refused_by_a_hook_says_so() {
     let message = json["error"]["message"].as_str().unwrap();
     assert!(message.contains("no pushing on fridays"), "{message}");
 }
+
+// --- workspaces with only some directories
+
+impl Sandbox {
+    /// A sandbox with files in `x/in`, `x/out` and `y`.
+    fn with_dirs() -> Self {
+        let s = Self::new();
+        for dir in ["x/in", "x/out", "y"] {
+            fs::create_dir_all(s.repo.join(dir)).unwrap();
+            write(&s.repo, &format!("{dir}/f"), "1\n2\n3\n");
+        }
+        write(&s.repo, "x/next", "next");
+        git(&s.repo, &["add", "."]);
+        git(&s.repo, &["commit", "-q", "-m", "dirs"]);
+        s
+    }
+
+    fn spawn_only(&self, name: &str, dir: &str) -> PathBuf {
+        let out = fit(&self.repo, &["spawn", name, "--only", dir]);
+        PathBuf::from(out["workspace"]["path"].as_str().unwrap())
+    }
+}
+
+#[test]
+fn a_workspace_can_have_only_some_directories() {
+    let s = Sandbox::with_dirs();
+    let ws = s.spawn_only("one", "./x/in/");
+    assert!(ws.join("x/in/f").exists() && ws.join("x/next").exists());
+    assert!(ws.join("a.txt").exists());
+    assert!(!ws.join("x/out").exists() && !ws.join("y").exists());
+    assert_eq!(git(&ws, &["status", "--porcelain"]), "");
+    assert_eq!(fit(&ws, &["checkpoint"])["created"], false);
+
+    write(&ws, "x/in/f", "one\n2\n3\n");
+    let diff = fit(&ws, &["diff"]);
+    assert_eq!(diff["files"], serde_json::json!(["x/in/f"]));
+    // The tests see all files.
+    let all = "test -e y/f && test -e x/out/f && grep -q one x/in/f";
+    fit(&ws, &["land", "-m", "one", "--verify", all]);
+    assert_eq!(read(&s.repo, "x/in/f"), "one\n2\n3\n");
+    assert_eq!(read(&s.repo, "y/f"), "1\n2\n3\n");
+    assert!(!ws.join("y").exists());
+    assert_eq!(git(&ws, &["status", "--porcelain"]), "");
+    // The main working tree and other workspaces are as before.
+    assert_eq!(git(&s.repo, &["status", "--porcelain"]), "");
+    assert!(s.spawn("two").join("y/f").exists());
+    fit(&ws, &["drop"]);
+}
+
+#[test]
+fn what_happens_in_absent_directories_is_not_undone() {
+    let s = Sandbox::with_dirs();
+    let ws = s.spawn_only("one", "x/in");
+    let other = s.spawn("other");
+    write(&other, "y/f", "changed\n");
+    write(&other, "y/new", "new");
+    fs::create_dir(other.join("z")).unwrap();
+    write(&other, "z/f", "z");
+    fs::remove_file(other.join("x/out/f")).unwrap();
+    fit(&other, &["land", "-m", "other"]);
+
+    write(&ws, "x/in/f", "mine\n");
+    fit(&ws, &["checkpoint"]);
+    fit(&ws, &["sync"]);
+    assert_eq!(git(&ws, &["status", "--porcelain"]), " M x/in/f");
+    assert!(!ws.join("y").exists() && !ws.join("z").exists());
+    fit(&ws, &["undo"]);
+    fit(&ws, &["undo"]);
+    assert_eq!(read(&ws, "x/in/f"), "1\n2\n3\n");
+    write(&ws, "x/in/f", "mine\n");
+    fit(&ws, &["land", "-m", "mine"]);
+    assert_eq!(git(&ws, &["status", "--porcelain"]), "");
+    let changed = git(&s.repo, &["diff", "--name-only", "HEAD^", "HEAD"]);
+    assert_eq!(changed, "x/in/f");
+    assert_eq!(read(&s.repo, "y/f"), "changed\n");
+    assert!(!s.repo.join("x/out/f").exists());
+}
+
+#[test]
+fn files_can_be_made_and_resolved_in_absent_directories() {
+    let s = Sandbox::with_dirs();
+    let ws = s.spawn_only("one", "x/in");
+    fs::create_dir(ws.join("y")).unwrap();
+    write(&ws, "y/f", "mine\n");
+    write(&ws, "y/made", "made");
+    let diff = fit(&ws, &["diff"]);
+    assert_eq!(diff["files"], serde_json::json!(["y/f", "y/made"]));
+
+    let other = s.spawn("other");
+    write(&other, "y/f", "theirs\n");
+    fit(&other, &["land", "-m", "other"]);
+    let e = fit_err(&ws, &["land", "-m", "mine"], "conflict");
+    let at = e["error"]["details"]["target_commit"].as_str().unwrap();
+    fs::create_dir_all(ws.join("y")).unwrap();
+    write(&ws, "y/f", "both\n");
+    fit(&ws, &["resolve", "--at", at, "y/f"]);
+    fit(&ws, &["land", "-m", "mine"]);
+    assert_eq!(read(&s.repo, "y/f"), "both\n");
+    assert_eq!(read(&s.repo, "y/made"), "made");
+    assert_eq!(git(&ws, &["status", "--porcelain"]), "");
+    // Later work does not take them for deleted.
+    write(&ws, "x/in/f", "later\n");
+    fit(&ws, &["land", "-m", "later"]);
+    assert_eq!(read(&s.repo, "y/made"), "made");
+
+    // More can be brought in, and work carried on from elsewhere.
+    git(&ws, &["sparse-checkout", "add", "x/out"]);
+    assert_eq!(read(&ws, "x/out/f"), "1\n2\n3\n");
+    assert_eq!(fit(&ws, &["checkpoint"])["created"], false);
+    write(&ws, "x/out/f", "out\n");
+    let head = fit(&ws, &["checkpoint"])["checkpoint"]["id"].clone();
+    let args = [
+        "spawn",
+        "two",
+        "--from",
+        head.as_str().unwrap(),
+        "--only",
+        "y",
+    ];
+    let two = PathBuf::from(fit(&s.repo, &args)["workspace"]["path"].as_str().unwrap());
+    assert!(two.join("y/made").exists() && !two.join("x/out").exists());
+    let diff = fit(&two, &["diff"]);
+    assert_eq!(diff["files"], serde_json::json!(["x/out/f"]));
+}
+
+#[test]
+fn only_takes_directories_that_exist() {
+    let s = Sandbox::with_dirs();
+    for dir in ["nope", "a.txt", "../x", "/x", "."] {
+        fit_err(
+            &s.repo,
+            &["spawn", "one", "--only", dir],
+            "invalid_only_path",
+        );
+    }
+    assert!(!s.repo.with_file_name("proj.fit").join("one").exists());
+}

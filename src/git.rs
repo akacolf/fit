@@ -241,6 +241,22 @@ impl Git {
         self.run(&args).map(drop)
     }
 
+    /// Create a working tree with only some directories of `commit`, and the files
+    /// next to and above them.
+    pub fn add_sparse_worktree(&self, path: &str, commit: &str, only: &[String]) -> Result<()> {
+        let empty = ["worktree", "add", "--quiet", "--detach", "--no-checkout"];
+        self.run(&[&empty[..], &["--", path, commit]].concat())?;
+        let new = Git::at(self.dir.join(path));
+        let dirs: Vec<&str> = only.iter().map(String::as_str).collect();
+        let set = ["sparse-checkout", "set", "--cone", "--end-of-options"];
+        new.run(&[&set[..], &dirs].concat())
+            .and_then(|_| new.run(&["read-tree", "-m", "-u", commit]))
+            .map(drop)
+            .inspect_err(|_| {
+                let _ = self.run(&["worktree", "remove", "--force", "--", path]);
+            })
+    }
+
     /// The branch that is checked out here. `None` if HEAD is detached.
     pub fn current_branch(&self) -> Option<String> {
         let found = self.fast(|r| {

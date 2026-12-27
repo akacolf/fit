@@ -4,6 +4,7 @@ use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
 use crate::files;
 use crate::git::{Git, letters, patch};
+use crate::habits::not_a_commit;
 use crate::history;
 use crate::limit;
 use crate::remote::{branch_or_default, distance};
@@ -210,7 +211,15 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
         until: read(args.until)?,
     };
     let commits = here.with(|r| {
-        history::find(r, &range, &wanted)?
+        history::find(r, &range, &wanted)
+            .map_err(|e| {
+                let is_path = std::fs::symlink_metadata(repo.cwd_top.join(&range)).is_ok();
+                if is_path {
+                    not_a_commit(e, &range, true)
+                } else {
+                    e
+                }
+            })?
             .iter()
             .map(|id| history::describe(r, &id.to_string()))
             .collect::<Result<Vec<_>>>()
@@ -440,12 +449,17 @@ pub fn diff(
     args: Diff,
 ) -> Result<Report> {
     let here = Git::at(&repo.cwd_top);
+    let commit = |rev: &str| {
+        let is_path = std::fs::symlink_metadata(repo.cwd_top.join(rev)).is_ok();
+        here.commit_id(rev)
+            .map_err(|e| not_a_commit(e, rev, is_path))
+    };
     let from = match &args.from {
-        Some(rev) => Some(here.commit_id(rev)?),
+        Some(rev) => Some(commit(rev)?),
         None => None,
     };
     let (base, new) = match (from, &args.to) {
-        (Some(from), Some(to)) => (from, here.commit_id(to)?),
+        (Some(from), Some(to)) => (from, commit(to)?),
         (from, _) => {
             let ws = place()?;
             let _lock = repo.lock(&ws.name)?;

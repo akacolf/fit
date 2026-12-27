@@ -12,6 +12,7 @@ mod filter;
 mod gc;
 mod git;
 mod github;
+mod habits;
 mod history;
 mod hooks;
 mod inspect;
@@ -1101,7 +1102,10 @@ fn main() -> ExitCode {
         // SAFETY: no other thread is running yet.
         unsafe { std::env::remove_var(var) };
     }
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => return misread(&e),
+    };
     let (out, code) = match run(cli.command, cli.json) {
         Ok(r) if cli.json => {
             let mut value = r.json;
@@ -1127,6 +1131,37 @@ fn main() -> ExitCode {
         let _ = writeln!(std::io::stdout(), "{out}");
     }
     ExitCode::from(code)
+}
+
+/// Answer a command line that makes no sense, or that asked for help.
+fn misread(error: &clap::Error) -> ExitCode {
+    if !error.use_stderr() {
+        error.exit(); // help or the version
+    }
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let explained = habits::explain(&args, error);
+    if args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--json")
+    {
+        let e = explained.unwrap_or_else(|| {
+            let why = error.to_string();
+            habits::usage(why.trim().trim_start_matches("error: ").to_string())
+        });
+        let _ = writeln!(std::io::stdout(), "{}", e.to_json());
+        return ExitCode::from(e.exit_code());
+    }
+    match explained {
+        Some(e) => {
+            eprintln!("error[{}]: {}", e.code, e.message);
+            ExitCode::from(e.exit_code())
+        }
+        None => error.exit(),
+    }
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use crate::repo::{Repo, SharedIndex, Workspace};
 use crate::setup::{looks_secret, save_first};
 use crate::signoff::SignOff;
 use crate::store;
-use crate::{files, hooks, inspect, sparse};
+use crate::{files, habits, hooks, inspect, sparse};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -373,22 +373,128 @@ pub fn only(repo: &Repo, ws: &Workspace, args: Only) -> Result<Report> {
     report(json!({ "workspace": ws.name, "only": dirs }), shown)
 }
 
-/// The fit command for something people know from git.
-pub fn instead_of_git(args: &[String]) -> Error {
-    let mut rest = args.iter();
-    let mut name = "";
-    while let Some(arg) = rest.next() {
-        match arg.as_str() {
-            // Options of git itself that have a value.
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => drop(rest.next()),
-            _ if arg.starts_with('-') => {}
-            _ => {
-                name = arg;
-                break;
-            }
-        }
-    }
-    let use_ = match name {
+/// Commands of git, those that fit replaces and those that it does not.
+pub const GIT_COMMANDS: &[&str] = &[
+    "add",
+    "am",
+    "annotate",
+    "apply",
+    "archive",
+    "bisect",
+    "blame",
+    "branch",
+    "bundle",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "check-mailmap",
+    "check-ref-format",
+    "checkout",
+    "checkout-index",
+    "cherry",
+    "cherry-pick",
+    "clean",
+    "clone",
+    "commit",
+    "commit-tree",
+    "config",
+    "count-objects",
+    "credential",
+    "describe",
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "difftool",
+    "fast-export",
+    "fast-import",
+    "fetch",
+    "fetch-pack",
+    "filter-branch",
+    "filter-repo",
+    "for-each-ref",
+    "format-patch",
+    "fsck",
+    "gc",
+    "grep",
+    "hash-object",
+    "help",
+    "init",
+    "init-db",
+    "interpret-trailers",
+    "lfs",
+    "log",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "maintenance",
+    "merge",
+    "merge-file",
+    "merge-tree",
+    "mergetool",
+    "mktag",
+    "mktree",
+    "mv",
+    "name-rev",
+    "notes",
+    "pack-objects",
+    "pack-refs",
+    "patch-id",
+    "prune",
+    "prune-packed",
+    "pull",
+    "push",
+    "range-diff",
+    "read-tree",
+    "rebase",
+    "reflog",
+    "remote",
+    "repack",
+    "replace",
+    "request-pull",
+    "rerere",
+    "reset",
+    "restore",
+    "rev-list",
+    "rev-parse",
+    "revert",
+    "rm",
+    "shortlog",
+    "show",
+    "show-branch",
+    "show-ref",
+    "sparse-checkout",
+    "stage",
+    "stash",
+    "status",
+    "submodule",
+    "subtree",
+    "switch",
+    "symbolic-ref",
+    "tag",
+    "unpack-objects",
+    "update-index",
+    "update-ref",
+    "var",
+    "verify-commit",
+    "verify-pack",
+    "verify-tag",
+    "version",
+    "whatchanged",
+    "worktree",
+    "write-tree",
+];
+
+/// What fit has for a command of git.
+pub enum Known {
+    Use(&'static str),
+    /// It is one of git, and fit has nothing that does the same.
+    Nothing,
+    NotGit,
+}
+
+pub fn instead_of(name: &str) -> Known {
+    Known::Use(match name {
         "add" | "stash" => "fit checkpoint",
         "am" | "apply" => "the patch program, then fit checkpoint",
         "bisect" => "fit bisect",
@@ -424,11 +530,55 @@ pub fn instead_of_git(args: &[String]) -> Error {
         "switch" => "fit switch",
         "tag" | "describe" => "fit tag",
         "worktree" => "fit spawn, fit list or fit drop",
-        _ => "one of the commands in fit --help",
+        "stage" => "fit checkpoint",
+        "rm" | "mv" => "the programs rm and mv",
+        "clean" => "fit undo, which also takes back new files, but not ignored ones",
+        "format-patch" => "fit show <commit> --all, or fit diff --all",
+        "difftool" => "fit diff",
+        "mergetool" => "fit conflicts",
+        "whatchanged" | "cherry" => "fit history",
+        "for-each-ref" | "show-ref" | "show-branch" => "fit branch or fit tag",
+        "symbolic-ref" => "fit status",
+        "update-ref" => "fit reset, or fit branch for a new one",
+        "prune" | "pack-refs" | "pack-objects" | "prune-packed" => "fit gc",
+        "request-pull" => "fit pr open",
+        "check-ref-format" => "fit branch, which refuses bad names",
+        "init-db" => "fit init",
+        "help" => "fit --help",
+        "version" => "fit --version",
+        _ if GIT_COMMANDS.contains(&name) => return Known::Nothing,
+        _ => return Known::NotGit,
+    })
+}
+
+/// The fit command for something people know from git.
+pub fn instead_of_git(args: &[String]) -> Error {
+    let mut rest = args.iter();
+    let mut name = "";
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            // Options of git itself that have a value.
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => drop(rest.next()),
+            _ if arg.starts_with('-') => {}
+            _ => {
+                name = arg;
+                break;
+            }
+        }
+    }
+    let use_ = match instead_of(name) {
+        Known::Use(use_) => Some(use_),
+        Known::Nothing => None,
+        Known::NotGit => Some("one of the commands in fit --help"),
     };
+    let what = use_.map_or("fit has no command for this".into(), |use_| {
+        format!("use {use_}")
+    });
+    let rest: Vec<String> = rest.cloned().collect();
+    let more = habits::about_any(name, &rest).map_or(String::new(), |more| format!("; {more}"));
     Error::new(
         "no_git",
-        format!("fit does not run git any more, so nothing was done; use {use_}"),
+        format!("fit does not run git any more, so nothing was done; {what}{more}"),
     )
     .with(json!({ "use": use_ }))
 }

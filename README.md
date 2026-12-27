@@ -348,7 +348,9 @@ fit reset <commit>                    # and forward again
 - `gc` runs by itself after a landing when there are many loose objects, at the limit of
   git's setting `gc.auto`. It never deletes a commit, so what `moves` and `log --all` show
   can be brought back. Git's own `git gc` does delete old commits that nothing refers to.
-- `fit git <command>` does not run git. It says which command of fit to use.
+- `fit git <command>` does not run git. It says which command of fit to use. So do commands and
+  options of git that fit does not have, such as `fit stash`, `fit checkout -b x` or
+  `fit log --oneline`. They fail and change nothing: fit never runs what only looks similar.
 
 ## Never losing work
 
@@ -394,6 +396,8 @@ in `.claude/settings.json`:
 - Repeating `checkpoint`, `sync` or `land` when nothing changed is a no-op.
 - `sync` and `land` either complete or, on conflict, leave your files alone and
   list the conflicting ones.
+- A command line that fit cannot read exits with 2 and `bad_usage`, or with `unknown_command` or
+  `unknown_option` if git has it. The message, and `error.details.use`, then say what to use.
 - Exit codes: `0` ok, `1` error, `2` bad usage, `3` conflict, `4` verification or
   checks failed.
 

@@ -536,8 +536,28 @@ fn take_idle(repo: &Repo) -> Option<(PathBuf, Lock)> {
     })
 }
 
-/// Remove the idle checkouts.
+/// Remove checkouts that are neither idle nor in use: a killed fit left them. The caller
+/// holds the lock on the repository.
+fn remove_abandoned(repo: &Repo) -> Result<()> {
+    let Ok(entries) = fs::read_dir(repo.workspace_home()) else {
+        return Ok(()); // there are none yet
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(SITE_PREFIX)
+            && let Some(_abandoned) = repo.try_lock(&name)?
+            && !idle(repo).contains(&name)
+        {
+            remove(repo, &entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// Remove the checkouts that nobody uses. The caller holds the lock on the repository.
 pub fn tidy(repo: &Repo) {
+    let _ = remove_abandoned(repo);
     while let Some((path, _in_use)) = take_idle(repo) {
         remove(repo, &path);
     }
@@ -545,34 +565,28 @@ pub fn tidy(repo: &Repo) {
 
 impl<'a> TestSite<'a> {
     pub fn open(repo: &'a Repo, commit: &str) -> Result<Self> {
-        match take_idle(repo) {
-            Some((path, in_use)) => Ok(Self {
-                repo,
-                path,
-                used: true,
-                cloned: false,
-                quiet: true,
-                left_running: false,
-                _in_use: in_use,
-            }),
-            None => Self::create(repo, commit),
+        let Some((path, in_use)) = take_idle(repo) else {
+            return Self::create(repo, commit);
+        };
+        // Otherwise they would stay for as long as there is an idle one to use.
+        if let Ok(_lock) = repo.lock_repo() {
+            let _ = remove_abandoned(repo);
         }
+        Ok(Self {
+            repo,
+            path,
+            used: true,
+            cloned: false,
+            quiet: true,
+            left_running: false,
+            _in_use: in_use,
+        })
     }
 
     fn create(repo: &'a Repo, commit: &str) -> Result<Self> {
         let home = repo.make_home()?;
         let _lock = repo.lock_repo()?;
-        // Those that are neither idle nor in use were left by a killed fit.
-        for entry in fs::read_dir(&home)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with(SITE_PREFIX)
-                && let Some(_abandoned) = repo.try_lock(&name)?
-                && !idle(repo).contains(&name)
-            {
-                remove(repo, &entry.path());
-            }
-        }
+        remove_abandoned(repo)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());

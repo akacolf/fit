@@ -187,6 +187,26 @@ pub fn delete_branch(repo: &Repo, name: &str, args: Delete) -> Result<Report> {
     report(facts, text)
 }
 
+/// Delete the local branch of a merged pull request whose newest commit was `head`, and say
+/// where it was. `None` if there is no such branch.
+pub fn delete_merged(repo: &Repo, name: &str, head: &str) -> Result<Option<String>> {
+    let _lock = repo.lock_repo()?;
+    let Ok(tip) = repo.branch_tip(name) else {
+        return Ok(None);
+    };
+    // After a squash no branch has these commits, but the pull request had them. If its
+    // newest one is not here, there is no telling.
+    if tip != head && !repo.git.is_ancestor(&tip, head).unwrap_or(false) {
+        return Err(Error::new(
+            "branch_not_merged",
+            format!("'{name}' has commits that were not merged"),
+        ));
+    }
+    check_unused(repo, name)?;
+    repo.git.delete_branch(name)?;
+    Ok(Some(tip))
+}
+
 fn unknown_branch(name: &str) -> Error {
     Error::new("unknown_branch", format!("there is no branch '{name}'"))
 }

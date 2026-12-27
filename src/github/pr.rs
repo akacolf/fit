@@ -197,7 +197,7 @@ enum Cmd {
         /// Take back an earlier --auto instead
         #[arg(long, conflicts_with = "auto")]
         cancel_auto: bool,
-        /// Then delete its branch on GitHub [default: the setting fit.deleteBranch,
+        /// Then delete its branch, on GitHub and here [default: the setting fit.deleteBranch,
         /// but not with --auto or --repo]
         #[arg(long, conflicts_with_all = ["auto", "cancel_auto"])]
         delete_branch: bool,
@@ -1252,6 +1252,31 @@ fn merge(context: &Context, given: &str, order: Merge) -> Result<Report> {
             text += &format!("\nwarning: {warning}");
         }
     }
+    let mut local = json!({ "deleted": false, "commit": null, "kept_because": null });
+    if order.delete_branch
+        && warning.is_none()
+        && let Some(repo) = context.repo
+        && remote_for(repo, &hub.site).is_ok()
+    {
+        let name = str_of(&pull["head"]["ref"]);
+        match remote::delete_merged(repo, name, head) {
+            Ok(None) => {}
+            Ok(Some(tip)) => {
+                text += &format!("\ndeleted {name} here too (was {})", short(&tip));
+                local["deleted"] = true.into();
+                local["commit"] = tip.into();
+            }
+            // Nothing is wrong: it often still has the workspace it was made in.
+            Err(e) => {
+                text += &format!(
+                    "\nkept your local branch: {}\n  when you are done with it: \
+                     fit branch {name} --delete",
+                    e.message
+                );
+                local["kept_because"] = e.message.into();
+            }
+        }
+    }
     let mut after = facts(&pull);
     if newly {
         // GitHub can take a moment to show it everywhere, but we know.
@@ -1265,6 +1290,7 @@ fn merge(context: &Context, given: &str, order: Merge) -> Result<Report> {
         json!({
             "pull_request": after, "merged": true, "changed": newly, "commit": commit,
             "branch_deleted": order.delete_branch && warning.is_none(), "warning": warning,
+            "local_branch": local,
         }),
         text,
     )

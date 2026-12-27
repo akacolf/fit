@@ -30,6 +30,7 @@ pub fn commit(repo: &Repo, message: &str, signoff: SignOff, allow_secrets: bool)
     }
     let dir = &repo.cwd_top;
     let here = Git::at(dir);
+    let message = signoff.apply(&here, message)?;
     if let Some(what) = inspect::in_progress(&here)? {
         return Err(Error::new(
             "in_progress",
@@ -43,7 +44,6 @@ pub fn commit(repo: &Repo, message: &str, signoff: SignOff, allow_secrets: bool)
         )
     })?;
     let tip = repo.branch_tip(&branch)?;
-    let message = signoff.apply(&here, message)?;
     let _lock = repo.lock_repo()?;
 
     let shared = SharedIndex::take(dir)?;

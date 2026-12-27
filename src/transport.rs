@@ -182,7 +182,7 @@ impl Site {
         let secure = url.starts_with("https://");
         let allowed = if secure { "=https" } else { "=http,https" };
         cmd.args(["--proto", allowed, "--proto-redir", allowed]);
-        let off = |v: String| git2::Config::parse_bool(v).is_ok_and(|on| !on);
+        let off = |v: String| crate::rules::parse_bool(&v) == Some(false);
         if std::env::var_os("GIT_SSL_NO_VERIFY").is_some()
             || setting("sslVerify").pop().is_some_and(off)
         {

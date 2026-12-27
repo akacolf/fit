@@ -33,7 +33,7 @@ pub fn branch_or_default(repo: &Repo, cwd: &Path, name: Option<String>) -> Resul
 
 pub fn check_branch_name(name: &str) -> Result<()> {
     let full = format!("refs/heads/{name}");
-    if name.starts_with('-') || name == "HEAD" || !git2::Reference::is_valid_name(&full) {
+    if name.starts_with('-') || name == "HEAD" || !crate::rules::is_ref_name(&full) {
         return Err(Error::new(
             "invalid_name",
             format!("'{name}' is not a valid branch name"),

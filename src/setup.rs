@@ -237,7 +237,7 @@ pub fn remote(repo: &Repo, what: Remote) -> Result<Report> {
         )),
     };
     let free = |name: &String| match known.contains(name) {
-        false if git2::Remote::is_valid_name(name) => Ok(()),
+        false if crate::rules::is_remote_name(name) => Ok(()),
         false => Err(Error::new(
             "invalid_name",
             format!("'{name}' is not a valid name for a remote"),

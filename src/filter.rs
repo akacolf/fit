@@ -133,8 +133,7 @@ extern "C" fn check(
     let repo = unsafe { git_filter_source_repo(src) };
     let to_worktree = unsafe { git_filter_source_mode(src) } == TO_WORKTREE;
     let setting = |key: &str| unsafe { setting(repo, &format!("filter.{driver}.{key}")) };
-    let required =
-        setting("required").is_some_and(|v| git2::Config::parse_bool(v).unwrap_or(false));
+    let required = setting("required").is_some_and(|v| crate::rules::parse_bool(&v) == Some(true));
     let Some(command) = setting(if to_worktree { "smudge" } else { "clean" }) else {
         if required {
             return fail(&format!(

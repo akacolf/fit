@@ -22,6 +22,7 @@ mod net;
 mod queue;
 mod remote;
 mod repo;
+mod rules;
 mod search;
 mod settings;
 mod setup;

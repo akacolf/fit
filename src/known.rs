@@ -105,9 +105,8 @@ impl<'a> Known<'a> {
 /// A hash of whatever else can change how `files` are merged.
 fn stamp<'a>(repo: &Repo, files: impl Iterator<Item = &'a String>) -> Result<String> {
     // Attributes come from the main working tree.
-    let dirs: BTreeSet<&Path> = files
-        .flat_map(|f| Path::new(f).ancestors().skip(1))
-        .collect();
+    let files: Vec<PathBuf> = files.map(|f| crate::names::path(f)).collect();
+    let dirs: BTreeSet<&Path> = files.iter().flat_map(|f| f.ancestors().skip(1)).collect();
     let mut all = format!(
         "{} in-process\n{}",
         env!("CARGO_PKG_VERSION"),

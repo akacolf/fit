@@ -1,0 +1,220 @@
+# What git takes and fit does not, and what to do instead: the command, the options or
+# arguments, and the advice. `<more>` is any argument that is not an option, and `-<number>`
+# a count such as -5. The first line that fits counts. A test checks that everything named
+# here exists in fit.
+
+bisect <more>
+    fit runs the command itself: fit bisect --good <commit> --run <command>
+
+branch -d -D
+    to delete a branch: fit branch <name> --delete, with --force even if no other branch has its commits
+branch -m -M --move
+    to rename a branch: fit branch <name> --rename <new name>
+branch -c -C --copy <more>
+    to say where a new branch starts: fit branch <name> --from <commit>
+branch --show-current
+    fit status says which branch you are on
+branch -a --all -l --list -v -vv --verbose
+    leave it out: fit branch lists all of yours, and how far they are from the remote
+branch --merged --no-merged --contains
+    to see what one branch has and another lacks: fit history <branch>..<other>
+branch -u --set-upstream-to -t --track
+    leave it out: fit push and fit pull use the branch of the same name
+
+checkout -b -B --orphan
+    for a new branch with a workspace: fit start <name>; without one: fit branch <name>, then fit switch <name>
+checkout --ours --theirs -m --merge
+    to look at both sides of a conflict: fit conflicts
+
+cherry-pick --abort --quit
+    to give up one that git began: fit abort
+cherry-pick --continue --skip
+    fit pick never stops halfway; to give up one that git began: fit abort
+
+clone -b
+    write it out: --branch <name>
+clone --recursive --recurse-submodules
+    fit does not fetch submodules
+
+commit -a --all
+    leave it out: every change is committed, new files too
+commit --amend
+    to replace the newest commit: fit reset HEAD~1, fit undo --main, fit commit -m <message>
+commit -F --file
+    give the message with -m
+commit -n --no-verify
+    hooks always run in fit commit; fit land has --no-hooks
+commit --allow-empty
+    fit makes no commits without changes
+commit -p --patch <more>
+    every change is committed; to deliver only some, make them in a workspace: fit spawn <name>
+
+config --get --local --set
+    leave it out: fit config <key> shows a setting, and fit config <key> <value> changes it
+config -l --list --get-regexp
+    one at a time: fit config <key>
+
+diff --cached --staged
+    leave it out: fit has no staging area, so fit diff shows every change
+diff --name-only --name-status --numstat --shortstat
+    for the names of the files: fit diff --stat, or `files` in fit diff --json
+diff -p -u --patch --no-color --no-ext-diff --no-pager
+    leave it out: this is what fit does anyway
+diff <more>
+    for only some files: --path <path>, once for each
+
+fetch --all <more>
+    name the remote with --remote <remote>
+fetch -p
+    write it out: --prune
+fetch --depth --deepen
+    to get all that a shallow clone left out: --unshallow
+
+gc --prune --aggressive --auto
+    leave it out: fit gc never deletes a commit
+
+grep -n --line-number -E --extended-regexp -r -I
+    leave it out: this is what fit does anyway
+grep --files-with-matches --name-only
+    for only the names of the files: --names
+grep -e
+    leave it out, and put the pattern first
+
+history --oneline --decorate --no-decorate --no-pager --no-color
+    leave it out: each commit has one line
+history -p -u --patch --stat --name-only --name-status
+    to see the changes of a commit: fit show <commit>
+history --format --pretty
+    for all that is known about each commit: --json
+history -<number> --max-count
+    write it as: -n <number>
+history --after --before
+    write it as: --since <date> or --until <date>
+history <more>
+    for only some files: --path <path>, once for each
+history --all --graph -g --walk-reflogs
+    it shows one branch at a time: fit branch lists them, and fit moves <branch> shows where one has been
+
+init -b --initial-branch
+    write it as: --branch <name>
+init --bare
+    fit only makes repositories that have files
+
+log -p -u --patch --stat
+    fit log is about checkpoints; to see the changes of a commit: fit show <commit>
+log -<number> --max-count
+    write it as: -n <number>; fit log is about checkpoints, and for commits there is fit history -n <number>
+log --oneline --graph --decorate --format --pretty --author --grep --since --after --until --before --follow --name-only --name-status --merges --no-merges --first-parent -S -G --reverse <more>
+    fit log is about checkpoints; for commits: fit history
+
+merge --abort --quit
+    to give up one that git began: fit abort
+merge --continue
+    fit merge never stops halfway; to give up one that git began: fit abort
+merge --squash
+    one commit for all changes is what fit land makes of a workspace
+merge --no-edit
+    leave it out: fit never opens an editor
+merge --ff --ff-only --no-ff
+    fit merge makes a merge commit if both sides have new commits, and only then
+merge --no-commit -s --strategy -X --strategy-option
+    conflicts are settled in a workspace: fit conflicts --with <branch> shows them
+merge <more>
+    one at a time: fit merge <branch>
+
+pull -r --rebase --no-rebase --ff --no-ff --ff-only
+    leave it out: fit pull merges if both sides have new commits, and never rebases
+pull <more>
+    name the remote with an option: fit pull <branch> --remote <remote>
+
+push -f --force --force-with-lease
+    to replace commits on the remote: fit push --replacing <the commit it is at>
+push -u --set-upstream
+    leave it out: fit push remembers where the branch went
+push -d
+    to delete a branch here and on the remote: fit branch <name> --delete --push
+push --delete
+    to delete a branch here and on the remote: fit branch <name> --delete --push; for a tag: fit tag <name> --delete --push
+push --tags --follow-tags
+    to push a tag: fit tag <name> --push
+push <more>
+    name the remote with an option: fit push <branch> --remote <remote>, and --to <name> for another name there
+
+rebase --abort --quit
+    to give up one that git began: fit abort
+rebase --continue --skip
+    fit sync never stops halfway; to give up one that git began: fit abort
+rebase -i --interactive --autosquash
+    fit does not change old commits; a workspace lands as one commit, whatever its checkpoints
+
+remote -v --verbose show get-url
+    fit remote lists them with their addresses
+remote rm
+    write it out: fit remote remove <name>
+remote prune update
+    to forget branches that were deleted there: fit fetch --prune
+
+reset --hard --soft --mixed --keep --merge
+    leave it out: fit reset <commit> moves the branch and its files, saves first, and stops if an edit is in the way; to take back edits: fit undo, or fit undo --main in the main working tree
+reset -p --patch <more>
+    nothing is staged in fit; to give a file back its contents: fit restore <path>, in a workspace
+
+restore -S --staged
+    nothing is staged in fit; fit restore <path> changes the file
+restore -s --source
+    write it as: --from <commit>
+restore --worktree
+    leave it out: this is what fit does anyway
+
+revert --abort --quit
+    to give up one that git began: fit abort
+revert --continue --skip
+    fit revert never stops halfway; to give up one that git began: fit abort
+revert -n --no-commit --no-edit
+    leave it out: fit revert changes the files, and fit land makes the commit
+revert -m --mainline
+    leave it out: of a merge, fit takes back all that it brought to the branch
+
+show --stat --name-only --name-status -p --patch --oneline --format --pretty
+    leave it out; `files` in fit show --json has the names of the files
+show -s --no-patch
+    to see only messages: fit history
+show <more>
+    one at a time: fit show <commit>, or fit show <commit>:<path> for a file
+
+stash pop apply
+    to get it back: fit undo
+stash list show
+    to see what was saved: fit log
+stash drop clear
+    nothing has to be cleaned up: checkpoints are out of the way
+
+status -s --short --porcelain -b --branch -u --untracked-files
+    leave it out: fit status is short and lists every file; for scripts there is --json
+
+switch -c -C --create
+    for a new branch with a workspace: fit start <name>; without one: fit branch <name>, then fit switch <name>
+switch -d --detach
+    to work from any commit: fit start <name> --from <commit>
+switch -f --force --discard-changes
+    to take back edits first: fit undo --main
+
+tag -a --annotate
+    leave it out: a tag with a message, -m, is one
+tag -d
+    write it out: --delete
+tag -f --force
+    delete it first: fit tag <name> --delete
+tag -l --list -n
+    leave it out: fit tag lists them
+tag -s --sign
+    leave it out: tags are signed if the setting tag.gpgsign says so
+tag <more>
+    to tag another commit: --at <commit>
+
+worktree add
+    for a workspace: fit spawn <name>
+worktree list
+    to see them: fit list
+worktree remove prune
+    to remove one: fit drop --workspace <name>

@@ -2,11 +2,11 @@
 
 use crate::error::{Error, Result};
 use crate::git::{oid, pathspecs};
+use crate::names;
 use crate::store::{self, Commit, DiffOptions, Oid, Repository, Tree};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::ffi::CString;
-use std::path::Path;
 
 pub struct Wanted {
     pub limit: usize,
@@ -124,7 +124,7 @@ fn touched(repo: &Repository, from: Option<&Tree>, to: &Tree, paths: &[String]) 
         if path.is_empty() || path == "." {
             return Some((tree.id(), 0));
         }
-        let entry = tree.get_path(Path::new(path)).ok()?;
+        let entry = tree.get_path(&names::path(path)).ok()?;
         Some((entry.id(), entry.filemode()))
     };
     Ok(paths

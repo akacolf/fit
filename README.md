@@ -87,6 +87,7 @@ fit drop                              # remove the workspace, keep its history
 | `status` | Show where you are, what changed and how far the remote is. |
 | `diff [<from>] [<to>]` | Show everything changed since the base, or between any two commits. |
 | `history [<range>]` | List commits, filtered by `--path`, `--author`, `--grep`, `--since` or `--until`. |
+| `base <commit> [<commit>]` | Print the newest commit that two branches have in common, as in `fit diff $(fit base main search) search`. |
 | `show <commit>[:<path>]` | Show a commit, or a file as it was in it. `--output <file>` writes a file of any kind. |
 | `files [<path>...]` | List the files that are not ignored, or those `--at` a commit. |
 | `grep <pattern> [<path>...]` | Find lines in those files, now or `--at` a commit. |
@@ -103,7 +104,7 @@ fit drop                              # remove the workspace, keep its history
 | `bisect --good <commit> --run <command>` | Find the commit that broke something, in a checkout of its own. |
 | `branch [<name>]` | Create a branch, `--from` any commit; also `--rename` and `--delete`. Without a name, list branches and how far they are from the remote. |
 | `switch <branch>` | Check out another branch in the main working tree. |
-| `commit -m <message>` | Commit everything that changed in the main working tree. |
+| `commit -m <message>` | Commit everything that changed in the main working tree, also as the first commit. |
 | `reset <commit>` | Move a branch to another commit. Stops if that would overwrite edits. |
 | `moves [<branch>]` | Show where a branch has been, also at commits that it lost. |
 | `abort` | Give up a merge, rebase, cherry-pick or revert that git left unfinished. |
@@ -126,6 +127,7 @@ Say once what is the same every time:
 ```sh
 fit config fit.verify "npm test"          # what `land` and `check` run
 fit config fit.warm node_modules          # what to copy to new workspaces
+fit config fit.signoff true               # sign off your commits
 fit config fit.authorEmail me@example.com # for the commits of `pr merge`
 fit config fit.deleteBranch true          # `pr merge` deletes the branch on GitHub
 ```
@@ -141,7 +143,10 @@ fit pr merge login
 ```
 
 - Options win over settings: `--verify`, `--warm` and `--author-email` replace them, and
-  `--no-verify`, `--no-warm` and `--keep-branch` turn them off for once.
+  `--no-verify`, `--no-warm`, `--no-signoff` and `--keep-branch` turn them off for once.
+- `fit.signoff`, or `--signoff` for once, adds `Signed-off-by: <name> <address>` to the
+  message, if it is not there yet. It counts for `land`, `commit`, `merge` and `init`. Hooks see
+  the line. `pull` and `pr merge` do not add it.
 - `fit.warm` can have several paths, separated by commas. It also counts for the checkouts of
   `check` and `bisect`. One that does not exist yet is left out, with a warning.
 - `fit.deleteBranch` does not count with `--auto` or `--repo`.
@@ -343,7 +348,9 @@ fit reset <commit>                    # and forward again
 - `gc` runs by itself after a landing when there are many loose objects, at the limit of
   git's setting `gc.auto`. It never deletes a commit, so what `moves` and `log --all` show
   can be brought back. Git's own `git gc` does delete old commits that nothing refers to.
-- `fit git <command>` does not run git. It says which command of fit to use.
+- `fit git <command>` does not run git. It says which command of fit to use. So do commands and
+  options of git that fit does not have, such as `fit stash`, `fit checkout -b x` or
+  `fit log --oneline`. They fail and change nothing: fit never runs what only looks similar.
 
 ## Never losing work
 
@@ -386,9 +393,13 @@ in `.claude/settings.json`:
   and size of each. Get them by name
   (`diff --path <file>`, `show <commit>:<file>`, `conflicts <file>`), or everything with
   `--all`. A directory given to `--path` does not count as naming the files in it.
+- Names of files are shown as they are. One that is not UTF-8 is in quotes, as git writes it:
+  `"caf\351.txt"`. Commands take it like that, or as it is.
 - Repeating `checkpoint`, `sync` or `land` when nothing changed is a no-op.
 - `sync` and `land` either complete or, on conflict, leave your files alone and
   list the conflicting ones.
+- A command line that fit cannot read exits with 2 and `bad_usage`, or with `unknown_command` or
+  `unknown_option` if git has it. The message, and `error.details.use`, then say what to use.
 - Exit codes: `0` ok, `1` error, `2` bad usage, `3` conflict, `4` verification or
   checks failed.
 
@@ -481,6 +492,10 @@ credential helpers keep. fit never starts git.
   makes a full copy elsewhere.
 - Changes inside submodules are not captured, and `land --verify` does not fetch
   submodules for the tests.
+- In a clone without all contents (`git clone --filter`), fit cannot get what is missing:
+  `partial_clone`. It cannot read git's split index either: `split_index`. Both change nothing.
+- A file whose full path is longer than the system allows, 4096 bytes on Linux, is not seen and
+  not saved.
 - If a file is in conflict with a directory of the same name, `resolve` cannot
   settle it. Move yours, then run `fit sync`.
 

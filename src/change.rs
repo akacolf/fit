@@ -8,9 +8,11 @@ use crate::conflicts::{Choice, INCOMING, WORKSPACE, settle, versions};
 use crate::error::{Error, Result};
 use crate::git::{By, Git};
 use crate::limit;
+use crate::names;
 use crate::repo::{Kind, Meta, Repo, Workspace};
 use serde_json::json;
-use std::path::{Component, Path};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Component;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Way {
@@ -74,9 +76,10 @@ pub fn transfer(
                     code,
                     format!(
                         "nothing was changed: {} conflicts in: {} (write the merged versions into \
-                         the workspace, then: fit {verb} {} --resolved {})",
+                         the workspace, then: fit {verb}{} {} --resolved {})",
                         short(&id),
                         open.join(", "),
+                        repo.flag(ws),
                         short(&id),
                         open.join(" "),
                     ),
@@ -130,12 +133,12 @@ pub fn transfer(
 
 /// A path as git has it, from the top of the workspace. Empty for all of it.
 fn from_top(ws: &Workspace, given: &str) -> Result<String> {
-    let path = Path::new(given);
-    let inside = path.strip_prefix(&ws.path).unwrap_or(path);
+    let path = names::path(given);
+    let inside = path.strip_prefix(&ws.path).unwrap_or(&path);
     let mut parts = Vec::new();
     for part in inside.components() {
         match part {
-            Component::Normal(name) => parts.push(name.to_string_lossy()),
+            Component::Normal(name) => parts.push(name.as_bytes()),
             Component::CurDir => {}
             _ => {
                 return Err(Error::new(
@@ -145,7 +148,7 @@ fn from_top(ws: &Workspace, given: &str) -> Result<String> {
             }
         }
     }
-    Ok(parts.join("/"))
+    Ok(names::shown(&parts.join(&b'/')))
 }
 
 /// Give files or directories the contents they have elsewhere in history.

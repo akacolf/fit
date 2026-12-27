@@ -6,9 +6,11 @@
 use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
 use crate::git::{Blame, By, Git};
+use crate::names;
 use crate::repo::{Checkpoint, Kind, Repo, Verify};
 use serde_json::json;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 struct Trail {
@@ -33,21 +35,18 @@ pub fn why(repo: &Repo, cwd: &Path, spot: &str) -> Result<Report> {
     if line == 0 {
         return Err(usage());
     }
-    let full = match fs::canonicalize(cwd.join(file)) {
+    let full = match fs::canonicalize(cwd.join(names::path(file))) {
         Ok(full) => full,
         Err(_) => absent(repo, cwd, file)?
             .ok_or_else(|| Error::new("unknown_file", format!("{file} does not exist")))?,
     };
-    let path = full
-        .strip_prefix(&repo.cwd_top)
-        .map_err(|_| {
-            Error::new(
-                "unknown_file",
-                format!("{file} is outside this working tree"),
-            )
-        })?
-        .to_string_lossy()
-        .into_owned();
+    let path = full.strip_prefix(&repo.cwd_top).map_err(|_| {
+        Error::new(
+            "unknown_file",
+            format!("{file} is outside this working tree"),
+        )
+    })?;
+    let path = names::shown(path.as_os_str().as_bytes());
 
     let (found, trail) = trace(repo, &path, line)?;
     let commit_message = match &trail.commit {
@@ -151,7 +150,7 @@ fn absent(repo: &Repo, cwd: &Path, file: &str) -> Result<Option<PathBuf>> {
         return Ok(None);
     };
     let mut full = fs::canonicalize(cwd)?;
-    for part in Path::new(file).components() {
+    for part in names::path(file).components() {
         match part {
             Component::ParentDir => drop(full.pop()),
             Component::CurDir => {}
@@ -163,7 +162,10 @@ fn absent(repo: &Repo, cwd: &Path, file: &str) -> Result<Option<PathBuf>> {
     };
     let _lock = repo.lock(&ws.name)?;
     let tree = repo.snapshot(&ws)?;
-    let known = repo.git.entry(&tree, &path.to_string_lossy())?.is_some();
+    let known = repo
+        .git
+        .entry(&tree, &names::shown(path.as_os_str().as_bytes()))?
+        .is_some();
     Ok(known.then_some(full))
 }
 

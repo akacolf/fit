@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::filter;
 use crate::git::{Git, SKIP_WORKTREE, index_entry, raw_repo};
 use crate::hooks;
+use crate::names;
 use crate::sparse::Sparse;
 use crate::store::{
     self, Delta, DiffOptions, Index, IndexEntry, IndexTime, ObjectType, Oid, Repository, Tree,
@@ -62,10 +63,7 @@ fn as_path(path: &[u8]) -> &Path {
 fn busy(path: &[u8], why: &str) -> Error {
     Error::new(
         "workspace_busy",
-        format!(
-            "nothing was changed: {} {why}",
-            String::from_utf8_lossy(path)
-        ),
+        format!("nothing was changed: {} {why}", names::shown(path)),
     )
 }
 
@@ -698,7 +696,7 @@ pub fn bring(repo: &Repository, paths: &[String]) -> Result<()> {
     index.read(false)?;
     let wanted: Vec<_> = paths
         .iter()
-        .filter_map(|p| index.get_path(Path::new(p), 0))
+        .filter_map(|p| index.get_path(&names::path(p), 0))
         .map(|e| new_entry(e.path, e.id, e.mode))
         .collect();
     for entry in write_all(repo, &top, wanted)? {

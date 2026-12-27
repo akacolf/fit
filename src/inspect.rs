@@ -6,6 +6,7 @@ use crate::files;
 use crate::git::{Git, letters, patch};
 use crate::history;
 use crate::limit;
+use crate::names;
 use crate::remote::{branch_or_default, distance};
 use crate::repo::Repo;
 use crate::store;
@@ -138,7 +139,7 @@ fn uncommitted(r: &store::Repository) -> Result<Vec<(String, String)>> {
             } else {
                 "M"
             };
-            let path = String::from_utf8_lossy(entry.path_bytes()).into_owned();
+            let path = names::shown(entry.path_bytes());
             Some((letter.to_string(), path))
         })
         .collect();

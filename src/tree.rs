@@ -38,8 +38,13 @@ pub fn commit(repo: &Repo, message: &str, allow_secrets: bool) -> Result<Report>
             "no branch is checked out here; choose one with fit switch",
         )
     })?;
-    let tip = repo.branch_tip(&branch)?;
     let _lock = repo.lock_repo()?;
+    // A repository can be without commits, and a branch too.
+    let tip = repo.branch_tip(&branch).ok();
+    let before = match &tip {
+        Some(tip) => tip.clone(),
+        None => here.empty_tree()?,
+    };
 
     let shared = SharedIndex::take(dir)?;
     files::add_all(&shared.repo)?;
@@ -48,7 +53,7 @@ pub fn commit(repo: &Repo, message: &str, allow_secrets: bool) -> Result<Report>
         .index()?
         .write_tree_to(&shared.repo)?
         .to_string();
-    let changed = here.changes(&tip, &tree)?;
+    let changed = here.changes(&before, &tree)?;
     if changed.is_empty() {
         return report(
             json!({ "created": false, "branch": branch, "commit": tip }),
@@ -85,11 +90,13 @@ pub fn commit(repo: &Repo, message: &str, allow_secrets: bool) -> Result<Report>
     let mut index = r.index()?;
     index.read(true)?;
     let tree = index.write_tree_to(&r)?.to_string();
-    let id = here.commit_tree(&tree, &[&tip], &message, By::User)?;
-    here.update_ref(&format!("refs/heads/{branch}"), &id, Expect::Id(&tip))?;
+    let parents: Vec<&str> = tip.as_deref().into_iter().collect();
+    let id = here.commit_tree(&tree, &parents, &message, By::User)?;
+    let expected = tip.as_deref().map_or(Expect::Missing, Expect::Id);
+    here.update_ref(&format!("refs/heads/{branch}"), &id, expected)?;
     hooks::run(&r, "post-commit", &[], "")?;
     let names: Vec<String> = here
-        .changes(&tip, &id)?
+        .changes(&before, &id)?
         .into_iter()
         .map(|(_, path)| path)
         .collect();

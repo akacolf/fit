@@ -8,6 +8,7 @@ use crate::commands::{Report, conflict, move_to, report, short};
 use crate::error::{Error, Result};
 use crate::git::{Git, Merge, Stage};
 use crate::limit;
+use crate::names::Name;
 use crate::repo::{Repo, Workspace};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -249,10 +250,10 @@ fn take(repo: &Repo, merged: &str, mine: &str, file: &str) -> Result<Vec<u8>> {
 #[derive(clap::Args)]
 pub struct Choice {
     /// Take the workspace's version of this file, which you have merged by hand
-    #[arg(long, value_name = "FILE", num_args = 1..)]
+    #[arg(long, value_name = "FILE", num_args = 1.., value_parser = Name)]
     pub resolved: Vec<String>,
     /// Settle the conflict in this file by leaving the file out
-    #[arg(long, value_name = "FILE", num_args = 1..)]
+    #[arg(long, value_name = "FILE", num_args = 1.., value_parser = Name)]
     pub delete: Vec<String>,
 }
 

@@ -26,8 +26,7 @@ struct Site<'a> {
 
 impl<'a> Site<'a> {
     fn create(repo: &'a Repo, commit: &str) -> Result<Self> {
-        let home = repo.workspace_home();
-        fs::create_dir_all(&home)?;
+        let home = repo.make_home()?;
         let _lock = repo.lock_repo()?;
         for entry in fs::read_dir(&home)? {
             let entry = entry?;

@@ -1,0 +1,895 @@
+//! Reading objects from a repository in git's format: packs, and files of their own.
+//!
+//! Each object is hashed as it is read, so damaged data is never taken for good.
+
+use crate::store::{ObjectFormat, ObjectType, Oid};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// What an object is, and its content.
+pub type Object = (ObjectType, Arc<Vec<u8>>);
+
+/// Why an object could not be read. It may still be there in a way we do not know.
+#[derive(Debug, PartialEq)]
+pub enum Problem {
+    Missing,
+    Damaged(&'static str),
+}
+
+type Read<T> = std::result::Result<T, Problem>;
+
+use Problem::{Damaged, Missing};
+
+/// How many directories can lead from one to the next, as in git.
+const MOST_ALTERNATES: usize = 5;
+/// Git makes chains of up to 4095. A longer one is likely to be a circle.
+const LONGEST_CHAIN: usize = 10_000;
+/// How much to keep of what other objects are made from.
+const CACHE_SIZE: usize = 32 << 20;
+
+pub struct Objects {
+    dirs: Vec<PathBuf>,
+    format: ObjectFormat,
+    packs: Mutex<Vec<Arc<Pack>>>,
+    bases: Mutex<Bases>,
+}
+
+#[derive(Default)]
+struct Bases {
+    /// By the address of the pack, none of which is ever let go, and the place in it.
+    known: HashMap<(usize, usize), Object>,
+    size: usize,
+}
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Objects {
+    /// The objects in a directory such as `.git/objects`, and in those it refers to.
+    pub fn at(dir: &Path, format: ObjectFormat) -> Self {
+        let mut dirs = Vec::new();
+        add_dirs(dir, 0, &mut dirs);
+        let new = Self {
+            dirs,
+            format,
+            packs: Mutex::default(),
+            bases: Mutex::default(),
+        };
+        new.find_packs();
+        new
+    }
+
+    pub fn read(&self, id: Oid) -> Read<Object> {
+        let found = match self.look(id) {
+            // Someone may have packed the objects since we looked.
+            Err(Missing) if self.find_packs() => self.look(id)?,
+            other => other?,
+        };
+        match Oid::hash_object_ext(found.0, &found.1, self.format) {
+            Ok(real) if real == id => Ok(found),
+            _ => Err(Damaged("the content does not match the id")),
+        }
+    }
+
+    fn look(&self, id: Oid) -> Read<Object> {
+        let packs = lock(&self.packs).clone();
+        for pack in packs {
+            if let Some(at) = pack.find(id.as_bytes())? {
+                return self.unpack(&pack, at);
+            }
+        }
+        let hex = id.to_string();
+        for dir in &self.dirs {
+            match fs::read(dir.join(&hex[..2]).join(&hex[2..])) {
+                Ok(content) => return loose(&content),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(Damaged("the file cannot be read")),
+            }
+        }
+        Err(Missing)
+    }
+
+    /// Open packs that are new. Says whether there were any.
+    fn find_packs(&self) -> bool {
+        let mut packs = lock(&self.packs);
+        let before = packs.len();
+        for dir in &self.dirs {
+            let Ok(entries) = fs::read_dir(dir.join("pack")) else {
+                continue;
+            };
+            for path in entries.flatten().map(|e| e.path()) {
+                if path.extension().is_some_and(|e| e == "idx")
+                    && !packs.iter().any(|p| p.path == path)
+                    && let Some(pack) = Pack::open(path, self.format)
+                {
+                    packs.push(Arc::new(pack));
+                }
+            }
+        }
+        packs.len() > before
+    }
+
+    fn unpack(&self, pack: &Pack, at: usize) -> Read<Object> {
+        // From the object we want down to one that is stored whole.
+        let name = std::ptr::from_ref(pack).addr();
+        let mut deltas = Vec::new();
+        let mut next = at;
+        let (kind, mut content) = loop {
+            let key = (name, next);
+            if let Some((kind, content)) = lock(&self.bases).known.get(&key) {
+                break (*kind, content.clone());
+            }
+            let entry = pack.entry(next)?;
+            match entry.what {
+                What::Whole(kind) => {
+                    let content = Arc::new(inflate(pack.after(entry.data)?, entry.size)?);
+                    if !deltas.is_empty() {
+                        self.keep(key, (kind, content.clone()));
+                    }
+                    break (kind, content);
+                }
+                What::Delta(base) => {
+                    deltas.push((next, entry.data, entry.size));
+                    if deltas.len() > LONGEST_CHAIN {
+                        return Err(Damaged("a chain of deltas does not end"));
+                    }
+                    next = base;
+                }
+            }
+        };
+        while let Some((place, data, size)) = deltas.pop() {
+            let delta = inflate(pack.after(data)?, size)?;
+            content = Arc::new(apply(&content, &delta)?);
+            if !deltas.is_empty() {
+                self.keep((name, place), (kind, content.clone()));
+            }
+        }
+        Ok((kind, content))
+    }
+
+    /// Remember an object that others are made from.
+    fn keep(&self, key: (usize, usize), object: Object) {
+        let size = object.1.len();
+        if size > CACHE_SIZE / 8 {
+            return;
+        }
+        let mut bases = lock(&self.bases);
+        if bases.size + size > CACHE_SIZE {
+            *bases = Bases::default();
+        }
+        if bases.known.insert(key, object).is_none() {
+            bases.size += size;
+        }
+    }
+}
+
+/// The directory, and those that it names as further places to look.
+fn add_dirs(dir: &Path, depth: usize, all: &mut Vec<PathBuf>) {
+    if depth > MOST_ALTERNATES || all.iter().any(|d| d == dir) {
+        return;
+    }
+    all.push(dir.to_path_buf());
+    let others = fs::read(dir.join("info/alternates")).unwrap_or_default();
+    for line in others.split(|b| matches!(b, b'\n' | b'\r')) {
+        if !line.is_empty() && line[0] != b'#' {
+            add_dirs(&dir.join(std::ffi::OsStr::from_bytes(line)), depth + 1, all);
+        }
+    }
+}
+
+/// A file in memory, read as needed.
+struct Mapped {
+    start: *mut libc::c_void,
+    len: usize,
+}
+
+// SAFETY: nobody writes to the memory, and it stays until the value is dropped.
+unsafe impl Send for Mapped {}
+unsafe impl Sync for Mapped {}
+
+impl Mapped {
+    fn open(path: &Path) -> Option<Self> {
+        let file = File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        let len = usize::try_from(meta.len()).ok()?;
+        if !meta.is_file() || len == 0 {
+            return None;
+        }
+        // SAFETY: a new mapping of an open file. Git never changes a pack that has its
+        // name, and one that is deleted stays readable.
+        let start = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        (start != libc::MAP_FAILED).then_some(Self { start, len })
+    }
+}
+
+impl std::ops::Deref for Mapped {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: the mapping has this length and lives as long as `self`.
+        unsafe { std::slice::from_raw_parts(self.start.cast(), self.len) }
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // SAFETY: made by `open`, and nothing borrows from it any more.
+        unsafe { libc::munmap(self.start, self.len) };
+    }
+}
+
+struct Pack {
+    /// Of the index.
+    path: PathBuf,
+    index: Mapped,
+    data: Mapped,
+    count: usize,
+    /// How long an id is.
+    width: usize,
+    old: bool,
+}
+
+struct Entry {
+    what: What,
+    size: usize,
+    /// Where the compressed part starts.
+    data: usize,
+}
+
+enum What {
+    Whole(ObjectType),
+    /// Made from the object at this place.
+    Delta(usize),
+}
+
+fn number(bytes: &[u8], at: usize) -> Option<usize> {
+    let four = bytes.get(at..at.checked_add(4)?)?;
+    Some(u32::from_be_bytes(four.try_into().ok()?) as usize)
+}
+
+impl Pack {
+    /// `None` if the index or the pack is not as it should be.
+    fn open(path: PathBuf, format: ObjectFormat) -> Option<Self> {
+        let width = match format {
+            ObjectFormat::Sha256 => 32,
+            _ => 20,
+        };
+        let index = Mapped::open(&path)?;
+        let data = Mapped::open(&path.with_extension("pack"))?;
+        let old = !index.starts_with(b"\xfftOc");
+        if !old && number(&index, 4)? != 2 {
+            return None;
+        }
+        let table = if old { 0 } else { 8 };
+        let mut count = 0;
+        for i in 0..256 {
+            let next = number(&index, table + 4 * i)?;
+            if next < count {
+                return None;
+            }
+            count = next;
+        }
+        let each = if old { width + 4 } else { width + 8 };
+        let least = table + 1024 + count * each + 2 * width;
+        let most = if old {
+            least
+        } else {
+            least + 8 * count.saturating_sub(1)
+        };
+        if index.len() < least || index.len() > most {
+            return None;
+        }
+        // The pack has to be the one that the index is about.
+        let same = data.len() >= 12 + width
+            && data.starts_with(b"PACK")
+            && matches!(number(&data, 4)?, 2 | 3)
+            && number(&data, 8)? == count
+            && data[data.len() - width..] == index[index.len() - 2 * width..index.len() - width];
+        same.then_some(Self {
+            path,
+            index,
+            data,
+            count,
+            width,
+            old,
+        })
+    }
+
+    /// Where an object is in the pack.
+    fn find(&self, id: &[u8]) -> Read<Option<usize>> {
+        let bad = Damaged("the index of a pack is damaged");
+        if id.len() != self.width {
+            return Ok(None);
+        }
+        let table = if self.old { 0 } else { 8 };
+        let ids = table + 1024;
+        let (step, skip) = if self.old {
+            (self.width + 4, 4)
+        } else {
+            (self.width, 0)
+        };
+        let upto = |byte: usize| number(&self.index, table + 4 * byte).unwrap_or(0);
+        let first = usize::from(id[0]);
+        let (mut low, mut high) = (if first == 0 { 0 } else { upto(first - 1) }, upto(first));
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let at = ids + middle * step + skip;
+            match self.index[at..at + self.width].cmp(id) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => {
+                    return self.place(middle, ids).map(Some).ok_or(bad);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Where the object with this number in the index starts.
+    fn place(&self, n: usize, ids: usize) -> Option<usize> {
+        if self.old {
+            return number(&self.index, ids + n * (self.width + 4));
+        }
+        let places = ids + self.count * (self.width + 4);
+        let place = number(&self.index, places + 4 * n)?;
+        if place & 0x8000_0000 == 0 {
+            return Some(place);
+        }
+        // Too far for 31 bits, so in a table of its own.
+        let at = places + 4 * self.count + 8 * (place & 0x7fff_ffff);
+        if at + 8 > self.index.len() - 2 * self.width {
+            return None;
+        }
+        Some(number(&self.index, at)? << 32 | number(&self.index, at + 4)?)
+    }
+
+    /// All from this place to the end of the objects.
+    fn after(&self, at: usize) -> Read<&[u8]> {
+        self.data
+            .get(at..self.data.len() - self.width)
+            .ok_or(Damaged("a pack is too short"))
+    }
+
+    fn entry(&self, at: usize) -> Read<Entry> {
+        let short = Damaged("a pack is too short");
+        let bytes = self.after(at)?;
+        let mut used = 0;
+        let mut next = || {
+            let byte = bytes.get(used).copied();
+            used += 1;
+            byte.map(usize::from)
+        };
+        let Some(first) = next() else {
+            return Err(short);
+        };
+        let (mut size, mut shift, mut more) = (first & 15, 4, first & 128 != 0);
+        while more {
+            let Some(byte) = next() else {
+                return Err(short);
+            };
+            if shift > usize::BITS - 7 {
+                return Err(Damaged("an object is too large"));
+            }
+            size |= (byte & 127) << shift;
+            shift += 7;
+            more = byte & 128 != 0;
+        }
+        let what = match first >> 4 & 7 {
+            1 => What::Whole(ObjectType::Commit),
+            2 => What::Whole(ObjectType::Tree),
+            3 => What::Whole(ObjectType::Blob),
+            4 => What::Whole(ObjectType::Tag),
+            6 => {
+                // How far back the other object is.
+                let Some(mut byte) = next() else {
+                    return Err(short);
+                };
+                let mut back = byte & 127;
+                while byte & 128 != 0 {
+                    if back >= usize::MAX >> 8 {
+                        return Err(Damaged("a delta has no base"));
+                    }
+                    byte = next().ok_or(Damaged("a pack is too short"))?;
+                    back = (back + 1) << 7 | byte & 127;
+                }
+                if back == 0 || back >= at {
+                    return Err(Damaged("a delta has no base"));
+                }
+                What::Delta(at - back)
+            }
+            7 => {
+                let base = bytes.get(used..used + self.width).ok_or(short)?;
+                used += self.width;
+                What::Delta(self.find(base)?.ok_or(Damaged("a delta has no base"))?)
+            }
+            _ => return Err(Damaged("a pack has an object of an unknown kind")),
+        };
+        Ok(Entry {
+            what,
+            size,
+            data: at + used,
+        })
+    }
+}
+
+/// Decompresses one stream of zlib.
+struct Inflate<'a> {
+    stream: Box<libz_sys::z_stream>,
+    input: &'a [u8],
+    ended: bool,
+}
+
+impl<'a> Inflate<'a> {
+    fn new(input: &'a [u8]) -> Read<Self> {
+        extern "C" fn alloc(
+            _: *mut libc::c_void,
+            items: libz_sys::uInt,
+            size: libz_sys::uInt,
+        ) -> *mut libc::c_void {
+            // SAFETY: always sound; zlib checks for null.
+            unsafe { libc::calloc(items as usize, size as usize) }
+        }
+        extern "C" fn free(_: *mut libc::c_void, memory: *mut libc::c_void) {
+            // SAFETY: zlib passes what `alloc` gave it.
+            unsafe { libc::free(memory) }
+        }
+        let mut stream = Box::new(libz_sys::z_stream {
+            next_in: std::ptr::null_mut(),
+            avail_in: 0,
+            total_in: 0,
+            next_out: std::ptr::null_mut(),
+            avail_out: 0,
+            total_out: 0,
+            msg: std::ptr::null_mut(),
+            state: std::ptr::null_mut(),
+            zalloc: alloc,
+            zfree: free,
+            opaque: std::ptr::null_mut(),
+            data_type: 0,
+            adler: 0,
+            reserved: 0,
+        });
+        // SAFETY: the stream is set up as zlib asks, and does not move, being in a box.
+        let code = unsafe {
+            libz_sys::inflateInit_(
+                &mut *stream,
+                libz_sys::zlibVersion(),
+                size_of::<libz_sys::z_stream>() as libc::c_int,
+            )
+        };
+        if code != libz_sys::Z_OK {
+            return Err(Damaged("zlib does not start"));
+        }
+        Ok(Self {
+            stream,
+            input,
+            ended: false,
+        })
+    }
+
+    /// Fill `out` as far as the stream goes. Returns how much there was.
+    fn read(&mut self, out: &mut [u8]) -> Read<usize> {
+        let most = 1 << 30;
+        let mut done = 0;
+        while done < out.len() && !self.ended {
+            let (from, to) = (self.input.len().min(most), (out.len() - done).min(most));
+            self.stream.next_in = self.input.as_ptr().cast_mut();
+            self.stream.avail_in = from as libz_sys::uInt;
+            self.stream.next_out = out[done..].as_mut_ptr();
+            self.stream.avail_out = to as libz_sys::uInt;
+            // SAFETY: both buffers have the sizes given, and zlib only reads the input.
+            let code = unsafe { libz_sys::inflate(&mut *self.stream, libz_sys::Z_NO_FLUSH) };
+            let used = from - self.stream.avail_in as usize;
+            let made = to - self.stream.avail_out as usize;
+            self.input = &self.input[used..];
+            done += made;
+            match code {
+                libz_sys::Z_STREAM_END => self.ended = true,
+                libz_sys::Z_OK if used + made > 0 => {}
+                _ => return Err(Damaged("an object cannot be decompressed")),
+            }
+        }
+        Ok(done)
+    }
+
+    /// The next `size` bytes, which have to be the last.
+    fn rest(&mut self, size: usize) -> Read<Vec<u8>> {
+        // Do not trust a size that would need far more memory than the data can fill:
+        // zlib makes at most 1032 bytes from one.
+        if size / 1100 > self.input.len() + 64 {
+            return Err(Damaged("an object is shorter than it says"));
+        }
+        let mut out = vec![0; size];
+        if self.read(&mut out)? != size {
+            return Err(Damaged("an object is shorter than it says"));
+        }
+        if self.read(&mut [0])? != 0 {
+            return Err(Damaged("an object is longer than it says"));
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for Inflate<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `new` set the stream up.
+        unsafe { libz_sys::inflateEnd(&mut *self.stream) };
+    }
+}
+
+fn inflate(input: &[u8], size: usize) -> Read<Vec<u8>> {
+    Inflate::new(input)?.rest(size)
+}
+
+/// An object in a file of its own: compressed, with its kind and size in front.
+fn loose(content: &[u8]) -> Read<Object> {
+    let bad = || Damaged("the start of an object makes no sense");
+    let mut stream = Inflate::new(content)?;
+    let mut head = [0; 64];
+    let got = stream.read(&mut head)?;
+    let end = head[..got].iter().position(|b| *b == 0).ok_or_else(bad)?;
+    let text = std::str::from_utf8(&head[..end]).map_err(|_| bad())?;
+    let (kind, size) = text.split_once(' ').ok_or_else(bad)?;
+    let kind = match kind {
+        "commit" => ObjectType::Commit,
+        "tree" => ObjectType::Tree,
+        "blob" => ObjectType::Blob,
+        "tag" => ObjectType::Tag,
+        _ => return Err(bad()),
+    };
+    if !size.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let size: usize = size.parse().map_err(|_| bad())?;
+    let first = &head[end + 1..got];
+    let left = size
+        .checked_sub(first.len())
+        .ok_or(Damaged("an object is longer than it says"))?;
+    let rest = stream.rest(left)?;
+    Ok((kind, Arc::new([first, &rest].concat())))
+}
+
+/// Make an object from another one and the difference.
+fn apply(base: &[u8], delta: &[u8]) -> Read<Vec<u8>> {
+    make(base, delta).ok_or(Damaged("a delta makes no sense"))
+}
+
+fn make(base: &[u8], mut delta: &[u8]) -> Option<Vec<u8>> {
+    fn byte(delta: &mut &[u8]) -> Option<usize> {
+        let (first, rest) = delta.split_first()?;
+        *delta = rest;
+        Some(usize::from(*first))
+    }
+    fn size(delta: &mut &[u8]) -> Option<usize> {
+        let (mut size, mut shift) = (0, 0);
+        loop {
+            let next = byte(delta)?;
+            if shift > usize::BITS - 7 {
+                return None;
+            }
+            size |= (next & 127) << shift;
+            shift += 7;
+            if next & 128 == 0 {
+                return Some(size);
+            }
+        }
+    }
+    if size(&mut delta)? != base.len() {
+        return None;
+    }
+    let size = size(&mut delta)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(size).ok()?;
+    while !delta.is_empty() {
+        let command = byte(&mut delta)?;
+        let part = if command & 128 != 0 {
+            // Copy from the base. Only bytes that are not 0 are given.
+            let (mut from, mut len) = (0, 0);
+            for i in 0..4 {
+                if command & 1 << i != 0 {
+                    from |= byte(&mut delta)? << (8 * i);
+                }
+            }
+            for i in 0..3 {
+                if command & 16 << i != 0 {
+                    len |= byte(&mut delta)? << (8 * i);
+                }
+            }
+            if len == 0 {
+                len = 0x10000;
+            }
+            base.get(from..from.checked_add(len)?)?
+        } else if command != 0 {
+            let part;
+            (part, delta) = delta.split_at_checked(command)?;
+            part
+        } else {
+            return None;
+        };
+        if out.len() + part.len() > size {
+            return None;
+        }
+        out.extend_from_slice(part);
+    }
+    (out.len() == size).then_some(out)
+}
+
+/// One name in a directory.
+pub struct Item<'a> {
+    pub mode: u32,
+    pub name: &'a [u8],
+    pub id: Oid,
+}
+
+impl Item<'_> {
+    pub fn is_dir(&self) -> bool {
+        self.mode & 0o170000 == 0o040000
+    }
+}
+
+/// What a tree has, in its order. `width` is the length of an id.
+pub fn items(tree: &[u8], width: usize) -> Read<Vec<Item<'_>>> {
+    let mut all = Vec::new();
+    let mut rest = tree;
+    while !rest.is_empty() {
+        let (item, after) = item(rest, width).ok_or(Damaged("a tree makes no sense"))?;
+        all.push(item);
+        rest = after;
+    }
+    Ok(all)
+}
+
+fn item(tree: &[u8], width: usize) -> Option<(Item<'_>, &[u8])> {
+    let space = tree.iter().take(8).position(|b| *b == b' ')?;
+    let digits = std::str::from_utf8(&tree[..space]).ok()?;
+    if !digits.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        return None;
+    }
+    let mode = u32::from_str_radix(digits, 8).ok()?;
+    let rest = &tree[space + 1..];
+    let end = rest.iter().position(|b| *b == 0)?;
+    let id = Oid::from_bytes(rest.get(end + 1..end + 1 + width)?).ok()?;
+    let name = &rest[..end];
+    let fits = mode <= 0xffff && !name.is_empty();
+    fits.then_some((Item { mode, name, id }, &rest[end + 1 + width..]))
+}
+
+/// The id that a commit or tag names in its first line, such as after `tree`.
+pub fn first_id(content: &[u8], name: &str) -> Option<Oid> {
+    let line = content.split(|b| *b == b'\n').next()?;
+    let hex = line.strip_prefix(name.as_bytes())?.strip_prefix(b" ")?;
+    let format = match hex.len() {
+        40 => ObjectFormat::Sha1,
+        64 => ObjectFormat::Sha256,
+        _ => return None,
+    };
+    Oid::from_str_ext(std::str::from_utf8(hex).ok()?, format).ok()
+}
+
+/// The message in a commit, without empty lines before it.
+pub fn message(commit: &[u8]) -> &[u8] {
+    let start = commit.windows(2).position(|two| two == b"\n\n");
+    let mut message = start.map_or(&[][..], |at| &commit[at + 2..]);
+    while let [b'\n', rest @ ..] = message {
+        message = rest;
+    }
+    // As libgit2 has it, a zero ends the text.
+    message.split(|b| *b == 0).next().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Repository, RepositoryOpenFlags};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "gc.auto=0",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+
+    /// Read every object in both ways. Returns how many there were and how long we and
+    /// libgit2 took.
+    fn compare(dir: &Path) -> (usize, Duration, Duration) {
+        let none: [&str; 0] = [];
+        let r = Repository::open_ext(dir, RepositoryOpenFlags::empty(), none).unwrap();
+        let odb = r.odb().unwrap();
+        let mut ids = Vec::new();
+        odb.foreach(|id| {
+            ids.push(*id);
+            true
+        })
+        .unwrap();
+        let ours = Objects::at(&r.commondir().join("objects"), r.object_format());
+        let (mut one, mut two) = (Duration::ZERO, Duration::ZERO);
+        for id in &ids {
+            let start = Instant::now();
+            let (kind, content) = ours.read(*id).unwrap_or_else(|e| panic!("{id}: {e:?}"));
+            one += start.elapsed();
+            let start = Instant::now();
+            let theirs = odb.read(*id).unwrap();
+            two += start.elapsed();
+            assert_eq!(kind, theirs.kind(), "{id}");
+            assert!(*content == theirs.data(), "{id} differs");
+            match kind {
+                ObjectType::Tree => {
+                    let ours = items(&content, id.as_bytes().len()).unwrap();
+                    let theirs = r.find_tree(*id).unwrap();
+                    assert_eq!(ours.len(), theirs.len(), "{id}");
+                    for (a, b) in ours.iter().zip(theirs.iter()) {
+                        assert_eq!(a.mode, b.filemode_raw() as u32, "{id}");
+                        assert_eq!((a.name, a.id), (b.name_bytes(), b.id()), "{id}");
+                        assert_eq!(a.is_dir(), b.kind() == Some(ObjectType::Tree), "{id}");
+                    }
+                }
+                ObjectType::Commit => {
+                    let theirs = r.find_commit(*id).unwrap();
+                    assert_eq!(message(&content), theirs.message_bytes(), "{id}");
+                    assert_eq!(first_id(&content, "tree"), Some(theirs.tree_id()));
+                }
+                ObjectType::Tag => {
+                    let theirs = r.find_tag(*id).unwrap();
+                    assert_eq!(first_id(&content, "object"), Some(theirs.target_id()));
+                }
+                _ => {}
+            }
+        }
+        (ids.len(), one, two)
+    }
+
+    /// A repository with files that change a little from commit to commit.
+    fn sample(format: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path();
+        git(at, &["init", "-q", "--object-format", format]);
+        fs::create_dir(at.join("sub")).unwrap();
+        fs::write(at.join("empty"), "").unwrap();
+        let mut lines: Vec<String> = (0..3000).map(|i| format!("line {}", i * i)).collect();
+        for i in 0..12 {
+            lines[i * 100] = format!("changed {i}");
+            fs::write(at.join("sub/big"), lines.join("\n")).unwrap();
+            fs::write(at.join("small"), format!("{i}")).unwrap();
+            git(at, &["add", "."]);
+            git(
+                at,
+                &["commit", "-q", "-m", &format!("commit {i}\n\nwith more")],
+            );
+        }
+        git(at, &["tag", "-a", "-m", "a tag", "v1"]);
+        dir
+    }
+
+    #[test]
+    fn objects_are_read_as_libgit2_reads_them() {
+        for format in ["sha1", "sha256"] {
+            let dir = sample(format);
+            let (loose, ..) = compare(dir.path());
+            assert!(loose > 50);
+            // Deltas that say how far back their base is.
+            git(dir.path(), &["repack", "-adfq", "--depth=50"]);
+            assert_eq!(compare(dir.path()).0, loose);
+            // Deltas that name their base, and the older kind of index.
+            git(
+                dir.path(),
+                &[
+                    "-c",
+                    "repack.useDeltaBaseOffset=false",
+                    "-c",
+                    "pack.indexVersion=1",
+                    "repack",
+                    "-adfq",
+                ],
+            );
+            assert_eq!(compare(dir.path()).0, loose);
+        }
+    }
+
+    #[test]
+    fn objects_packed_meanwhile_and_elsewhere_are_found() {
+        let dir = sample("sha1");
+        let r = Repository::open(dir.path()).unwrap();
+        let id = r.head().unwrap().target().unwrap();
+        let ours = Objects::at(&dir.path().join(".git/objects"), r.object_format());
+        git(dir.path(), &["repack", "-adq"]);
+        git(dir.path(), &["prune-packed"]);
+        assert_eq!(ours.read(id).unwrap().0, ObjectType::Commit);
+        // Another repository that borrows the objects.
+        let other = tempfile::tempdir().unwrap();
+        let from = dir.path().to_str().unwrap();
+        git(other.path(), &["clone", "-q", "--shared", from, "there"]);
+        let ours = Objects::at(&other.path().join("there/.git/objects"), r.object_format());
+        assert_eq!(ours.read(id).unwrap().0, ObjectType::Commit);
+        let absent = Oid::from_str(&"1".repeat(40)).unwrap();
+        assert_eq!(ours.read(absent), Err(Missing));
+    }
+
+    #[test]
+    fn damage_is_noticed_and_never_crashes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = sample("sha1");
+        git(dir.path(), &["repack", "-adfq"]);
+        git(dir.path(), &["prune-packed"]);
+        let r = Repository::open(dir.path()).unwrap();
+        let mut good = HashMap::new();
+        let objects = dir.path().join(".git/objects");
+        let ours = Objects::at(&objects, r.object_format());
+        r.odb()
+            .unwrap()
+            .foreach(|id| good.insert(*id, ours.read(*id).unwrap()).is_none())
+            .unwrap();
+        drop(ours);
+        let packs: Vec<_> = fs::read_dir(objects.join("pack"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "pack" || e == "idx"))
+            .collect();
+        assert_eq!(packs.len(), 2);
+        let mut failed = 0;
+        for path in packs {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            let whole = fs::read(&path).unwrap();
+            for n in 0..60 {
+                let mut bad = whole.clone();
+                let at = (n * 7919 + n * n * 31) % bad.len();
+                if n % 10 == 9 {
+                    bad.truncate(at);
+                } else {
+                    bad[at] ^= 1 << (n % 8);
+                }
+                // A new file, as the old one is still mapped by libgit2.
+                fs::remove_file(&path).unwrap();
+                fs::write(&path, bad).unwrap();
+                let ours = Objects::at(&objects, r.object_format());
+                for (id, object) in &good {
+                    match ours.read(*id) {
+                        Ok(found) => assert!(found == *object, "{id} is wrong"),
+                        Err(_) => failed += 1,
+                    }
+                }
+            }
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, whole).unwrap();
+        }
+        assert!(failed > 0);
+    }
+
+    /// For real repositories: `FIT_COMPARE=<dir>:<dir> cargo test --release
+    /// real_repositories -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs repositories"]
+    fn real_repositories() {
+        for dir in std::env::var("FIT_COMPARE").unwrap().split(':') {
+            let (count, ours, theirs) = compare(Path::new(dir));
+            println!("{dir}: {count} objects, ours {ours:?}, libgit2 {theirs:?}");
+        }
+    }
+}

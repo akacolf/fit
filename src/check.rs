@@ -26,6 +26,14 @@ pub struct Check {
     pub reruns: u32,
 }
 
+/// A run that did not pass.
+struct Failure {
+    outcome: Outcome,
+    /// Tracked files that the command changed. If it repairs what it tests, then
+    /// passing says nothing about the commit.
+    changed: Vec<String>,
+}
+
 struct Tester<'a> {
     repo: &'a Repo,
     args: &'a Check,
@@ -35,7 +43,7 @@ struct Tester<'a> {
 
 impl Tester<'_> {
     /// `None` if the commit passes.
-    fn test(&mut self, commit: &str) -> Result<Option<Outcome>> {
+    fn test(&mut self, commit: &str) -> Result<Option<Failure>> {
         let mut failures = 0;
         loop {
             let mut site = match self.site.take() {
@@ -52,17 +60,21 @@ impl Tester<'_> {
                 Duration::from_secs(self.args.timeout_secs),
                 &self.repo.state.join("logs"),
             )?;
+            let changed = site.changed_files(commit)?;
             // What it left running could disturb the next run.
             if quiet && outcome.quiet {
                 site.quiet = true;
                 self.site = Some(site);
             }
-            if outcome.exit_code == 0 && !outcome.timed_out {
+            let passed = outcome.exit_code == 0 && !outcome.timed_out;
+            if passed && changed.is_empty() {
                 return Ok(None);
             }
             failures += 1;
-            if outcome.timed_out || failures > self.args.reruns {
-                return Ok(Some(outcome));
+            // Changing files is no accident, and running out of time again would
+            // take as long again.
+            if passed || outcome.timed_out || failures > self.args.reruns {
+                return Ok(Some(Failure { outcome, changed }));
             }
         }
     }
@@ -137,17 +149,25 @@ pub fn check(repo: &Repo, args: &Check) -> Result<Report> {
                 }
                 good = passed;
             }
-            Some(outcome) => {
-                failure = outcome;
+            Some(earlier) => {
+                failure = earlier;
                 suspects.truncate(middle + 1);
             }
         }
     }
 
-    let how = if failure.timed_out {
+    let Failure { outcome, changed } = failure;
+    let mut code = "verify_failed";
+    let how = if outcome.timed_out {
         "takes too long".to_string()
+    } else if outcome.exit_code != 0 {
+        format!("exits with {}", outcome.exit_code)
     } else {
-        format!("exits with {}", failure.exit_code)
+        code = "changed_during_verify";
+        format!(
+            "passes, but changes the files it is testing: {}",
+            changed.join(", ")
+        )
     };
     let mut message = format!(
         "{branch} fails at {}: `{}` {how}",
@@ -177,16 +197,17 @@ pub fn check(repo: &Repo, args: &Check) -> Result<Report> {
     } else {
         message += "\n  no commit is known to pass; name one with --good to find the culprit";
     }
-    Err(Error::new("verify_failed", message).with(json!({
+    Err(Error::new(code, message).with(json!({
         "branch": branch,
         "commit": tip,
         "culprit": culprit,
         "last_good": good,
         "runs": tester.runs,
         "command": args.command,
-        "exit_code": failure.exit_code,
-        "timed_out": failure.timed_out,
-        "output": failure.output,
-        "log": failure.log,
+        "exit_code": outcome.exit_code,
+        "timed_out": outcome.timed_out,
+        "files": changed,
+        "output": outcome.output,
+        "log": outcome.log,
     })))
 }

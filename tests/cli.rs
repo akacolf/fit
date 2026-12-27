@@ -2161,3 +2161,50 @@ fn landings_go_on_during_a_check() {
     assert_eq!(code, 0, "{json}");
     assert_eq!(json["commit"], tip);
 }
+
+#[test]
+fn check_does_not_accept_a_command_that_repairs_files() {
+    let s = Sandbox::new();
+    let first = git(&s.repo, &["rev-parse", "main"]);
+    write(&s.repo, "b.txt", "bad\n");
+    git(&s.repo, &["commit", "-qam", "by hand"]);
+    let bad = git(&s.repo, &["rev-parse", "main"]);
+    write(&s.repo, "c.txt", "c");
+    git(&s.repo, &["add", "c.txt"]);
+    git(&s.repo, &["commit", "-qm", "harmless"]);
+
+    let repairs = "test \"$(cat b.txt)\" = b || echo b > b.txt";
+    let args = [
+        "check", "--verify", repairs, "--good", &first, "--reruns", "2",
+    ];
+    let e = fit_err(&s.repo, &args, "changed_during_verify");
+    let details = &e["error"]["details"];
+    assert_eq!(details["files"], serde_json::json!(["b.txt"]));
+    // It was not landed with fit, so only the commit is known.
+    assert_eq!(details["culprit"]["commit"], bad);
+    assert_eq!(details["culprit"]["workspace"], Value::Null);
+    assert_eq!(details["runs"], 2);
+    // It did not count as passing, so it fails again.
+    fit_err(&s.repo, &args, "changed_during_verify");
+}
+
+#[test]
+fn check_can_run_a_flaky_command_again_and_stops_one_that_hangs() {
+    let s = Sandbox::new();
+    let command = flaky(&s, 2);
+    let args = ["check", "--verify", &command, "--reruns", "2"];
+    assert_eq!(fit(&s.repo, &args)["runs"], 3);
+
+    let args = [
+        "check",
+        "--verify",
+        "sleep 60",
+        "--verify-timeout",
+        "1",
+        "--reruns",
+        "2",
+    ];
+    let e = fit_err(&s.repo, &args, "verify_failed");
+    assert_eq!(e["error"]["details"]["timed_out"], true);
+    assert_eq!(e["error"]["details"]["runs"], 1);
+}

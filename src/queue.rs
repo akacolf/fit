@@ -615,7 +615,7 @@ impl<'a> TestSite<'a> {
     }
 
     /// Tracked files that differ from `commit`.
-    fn changed_files(&self, commit: &str) -> Result<Vec<String>> {
+    pub fn changed_files(&self, commit: &str) -> Result<Vec<String>> {
         let out = Git::at(&self.path).run(&[
             // Compare contents, not times, whatever the user's settings.
             "-c",

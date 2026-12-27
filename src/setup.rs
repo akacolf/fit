@@ -187,6 +187,7 @@ pub fn config(
         );
     }
     if let Some(value) = value {
+        crate::settings::check_key(key)?;
         // Without this, a value that begins with a dash would be an option.
         args.extend(["--replace-all", key, value]);
         if value.starts_with('-') {

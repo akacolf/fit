@@ -2500,6 +2500,131 @@ fn long_output_goes_to_a_file() {
     assert_eq!(logs.count(), 2);
 }
 
+// --- shorter commands
+
+#[test]
+fn start_makes_a_branch_and_its_workspace() {
+    let s = Sandbox::new();
+    let first = git(&s.repo, &["rev-parse", "main"]);
+    let out = fit(&s.repo, &["start", "one"]);
+    assert_eq!(out["branch_created"], true);
+    assert_eq!(out["workspace"]["target"], "one");
+    let one = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    write(&one, "x", "x");
+    let landed = fit(&one, &["land", "-m", "x"]);
+    assert_eq!(landed["target"], "one");
+    assert_eq!(git(&s.repo, &["rev-parse", "main"]), first);
+
+    // Like `branch`, it starts where you land, unless told otherwise.
+    assert_eq!(fit(&one, &["start", "two"])["base"], landed["commit"]);
+    let three = fit(&one, &["start", "three", "--from", "main"]);
+    assert_eq!(three["base"], first);
+}
+
+#[test]
+fn a_start_that_fails_leaves_nothing() {
+    let s = Sandbox::new();
+    let branches = || git(&s.repo, &["branch", "--format=%(refname:short)"]);
+    fit_err(&s.repo, &["start", "a/b"], "invalid_name");
+    fit_err(
+        &s.repo,
+        &["start", "one", "--from", "nope"],
+        "unknown_revision",
+    );
+    let warm = ["start", "one", "--warm", "b.txt"];
+    fit_err(&s.repo, &warm, "invalid_warm_path");
+    let only = ["start", "one", "--only", "nope"];
+    fit_err(&s.repo, &only, "invalid_only_path");
+    s.spawn("two");
+    fit_err(&s.repo, &["start", "two"], "workspace_exists");
+    assert_eq!(branches(), "main");
+    // A branch that was there is not touched.
+    git(&s.repo, &["branch", "one"]);
+    let e = fit_err(&s.repo, &["start", "one"], "branch_exists");
+    let message = e["error"]["message"].as_str().unwrap();
+    assert!(message.contains("fit spawn one --onto one"), "{message}");
+    assert_eq!(branches(), "main\none");
+}
+
+#[test]
+fn the_command_that_tests_a_landing_can_be_a_setting() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    let land = |more: &[&str]| fit_raw(&ws, &[&["land", "-m", "x"], more].concat());
+    write(&ws, "bad", "");
+    // Without a test there is nothing to run again.
+    let (code, json) = land(&["--reruns", "1"]);
+    assert_eq!((code, &json["error"]["code"]), (1, &"bad_arguments".into()));
+    fit_err(&s.repo, &["check"], "bad_arguments");
+
+    fit(&s.repo, &["config", "fit.verify", "test ! -e bad"]);
+    assert_eq!(land(&[]).0, 4);
+    assert_eq!(land(&["--reruns", "1"]).0, 4);
+    assert_eq!(
+        land(&["--verified"]).1["error"]["code"],
+        "not_verified",
+        "asked for something else"
+    );
+    let (code, json) = land(&["--verify", "test -e bad"]);
+    assert_eq!(
+        (code, &json["verify"]["command"]),
+        (0, &"test -e bad".into())
+    );
+    fit_err(&s.repo, &["check"], "verify_failed");
+    write(&ws, "more", "");
+    let (code, json) = land(&["--no-verify"]);
+    assert_eq!((code, &json["verify"]), (0, &Value::Null));
+    fs::remove_file(ws.join("bad")).unwrap();
+    let (code, json) = land(&[]);
+    assert_eq!(
+        (code, &json["verify"]["command"]),
+        (0, &"test ! -e bad".into())
+    );
+    assert_eq!(fit(&s.repo, &["check"])["passed"], true);
+}
+
+#[test]
+fn paths_to_copy_can_be_a_setting() {
+    let s = Sandbox::new();
+    fit(&s.repo, &["config", "fit.warm", "cache/one, cache/two"]);
+    // Nothing was built yet.
+    let (code, _, err) = plain(&s.repo, &["spawn", "early"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("cache/two is not in"), "{err}");
+
+    fs::create_dir(s.repo.join("cache")).unwrap();
+    for file in ["cache/one", "cache/two"] {
+        write(&s.repo, file, "built");
+    }
+    let copied = |args: &[&str]| {
+        let out = fit(&s.repo, args);
+        let ws = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+        ["cache/one", "cache/two"].map(|file| ws.join(file).exists())
+    };
+    assert_eq!(copied(&["start", "a"]), [true, true]);
+    assert_eq!(
+        copied(&["spawn", "b", "--warm", "cache/two"]),
+        [false, true]
+    );
+    assert_eq!(copied(&["spawn", "c", "--no-warm"]), [false, false]);
+    let check = ["check", "--verify", "test -e cache/one"];
+    assert_eq!(fit(&s.repo, &check)["passed"], true);
+
+    // What git does not ignore is refused all the same.
+    fit(&s.repo, &["config", "fit.warm", "b.txt"]);
+    fit_err(&s.repo, &["spawn", "d"], "invalid_warm_path");
+}
+
+#[test]
+fn a_misspelled_setting_is_refused() {
+    let s = Sandbox::new();
+    let e = fit_err(&s.repo, &["config", "fit.verfy", "x"], "bad_arguments");
+    let message = e["error"]["message"].as_str().unwrap();
+    assert!(message.contains("fit.verify"), "{message}");
+    fit(&s.repo, &["config", "FIT.Verify", "x"]);
+    assert_eq!(fit(&s.repo, &["config", "fit.verify"])["value"], "x");
+}
+
 /// Without --json, as an agent sees it: exit code, stdout and stderr.
 fn plain(dir: &Path, args: &[&str]) -> (i32, String, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_fit"));

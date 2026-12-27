@@ -519,6 +519,10 @@ version control system with automatic snapshots and an operation log, and
 in one directory. fit is narrower: a small command line for many agents sharing
 one repository.
 
+## Contributing
+
+Bug reports, ideas and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## License
 
 MIT

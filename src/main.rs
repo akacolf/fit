@@ -182,6 +182,9 @@ enum Cmd {
         /// Where it starts [default: the branch you are on or land on]
         #[arg(long, value_name = "COMMIT", requires = "name")]
         from: Option<String>,
+        /// Delete it here, if another branch has all its commits
+        #[arg(long, requires = "name", conflicts_with = "from")]
+        delete: bool,
     },
     /// See what is new on a remote, without changing your branches
     Fetch {
@@ -308,7 +311,8 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 timeout_secs: verify_timeout,
             },
         ),
-        Cmd::Branch { name, from } => match name {
+        Cmd::Branch { name, from, delete } => match name {
+            Some(name) if delete => remote::delete_branch(&repo, &name),
             Some(name) => remote::create_branch(&repo, &cwd, &name, from),
             None => remote::list_branches(&repo),
         },

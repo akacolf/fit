@@ -131,6 +131,7 @@ fit spawn index --onto search         # work that lands on it
 fit push search                       # send it, ready for a pull request
 fit push main --to add-search         # or offer what landed on main as a branch
 fit pull                              # get what others pushed to your branch
+fit branch search --delete            # once it is merged
 ```
 
 In a workspace, `push`, `pull` and `branch` are about the branch it lands on.
@@ -148,6 +149,9 @@ Elsewhere, they are about the one that is checked out.
 - `pull <branch>` also gets a branch that only the remote has.
 - For ssh, use an agent or a key without a passphrase, and connect to a new host
   once by hand: fit fails instead of asking.
+- `branch <name> --delete` only deletes your copy, not the one on the remote. It
+  refuses if the branch is in use, or if no other branch has all its commits. After
+  a squash or rebase merge that is the case, because those make new commits.
 
 ## Never losing work
 

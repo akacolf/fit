@@ -1434,6 +1434,48 @@ fn a_new_branch_in_a_workspace_starts_at_its_target() {
 }
 
 #[test]
+fn a_branch_is_deleted_only_if_nothing_is_lost() {
+    let s = Sandbox::new();
+    fit_err(&s.repo, &["branch", "main", "--delete"], "branch_in_use");
+    fit_err(&s.repo, &["branch", "nope", "--delete"], "unknown_branch");
+    fit(&s.repo, &["branch", "side"]);
+    let out = fit(&s.repo, &["spawn", "one", "--onto", "side"]);
+    let ws = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    write(&ws, "n.txt", "n");
+    let tip = fit(&ws, &["land", "-m", "n"])["commit"].clone();
+    let json = fit_err(&s.repo, &["branch", "side", "--delete"], "branch_in_use");
+    assert_eq!(
+        json["error"]["details"]["workspaces"],
+        serde_json::json!(["one"])
+    );
+
+    fit(&s.repo, &["drop", "-w", "one"]);
+    let json = fit_err(
+        &s.repo,
+        &["branch", "side", "--delete"],
+        "branch_not_merged",
+    );
+    assert_eq!(json["error"]["details"]["commit"], tip);
+    assert_eq!(git(&s.repo, &["rev-parse", "side"]), tip);
+
+    git(&s.repo, &["merge", "-q", "--no-ff", "--no-edit", "side"]);
+    assert_eq!(fit(&s.repo, &["branch", "side", "--delete"])["commit"], tip);
+    assert_eq!(git(&s.repo, &["branch", "--list", "side"]), "");
+}
+
+#[test]
+fn a_pushed_branch_can_be_deleted_here() {
+    let (s, hub, _) = Sandbox::shared();
+    git(&s.repo, &["checkout", "-q", "-b", "side"]);
+    let tip = commit(&s.repo, "n.txt", "n");
+    git(&s.repo, &["checkout", "-q", "main"]);
+    fit(&s.repo, &["push", "side"]);
+    fit(&s.repo, &["branch", "side", "--delete"]);
+    assert_eq!(git(&hub, &["rev-parse", "side"]), tip);
+    assert_eq!(fit(&s.repo, &["pull", "side"])["commit"], tip);
+}
+
+#[test]
 fn push_goes_to_the_same_name_whatever_the_upstream() {
     let (s, hub, _) = Sandbox::shared();
     let before = git(&hub, &["rev-parse", "main"]);

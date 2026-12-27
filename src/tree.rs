@@ -1,0 +1,366 @@
+//! Work on branches and working trees that is not about a workspace's changes: committing
+//! in the main working tree, moving a branch back, and which directories are there.
+
+use crate::commands::{Report, report, short};
+use crate::error::{Error, Result};
+use crate::git::{By, Expect, Git, text};
+use crate::remote::branch_or_default;
+use crate::repo::{Repo, SharedIndex, Workspace};
+use crate::setup::{looks_secret, save_first};
+use crate::{files, hooks, inspect, sparse};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::Path;
+
+/// Commit everything that changed in the main working tree.
+pub fn commit(repo: &Repo, message: &str, allow_secrets: bool) -> Result<Report> {
+    if let Some(ws) = repo.current()? {
+        return Err(Error::new(
+            "in_workspace",
+            format!(
+                "workspace '{}' delivers its work with: fit land -m <message>",
+                ws.name
+            ),
+        ));
+    }
+    let dir = &repo.cwd_top;
+    let here = Git::at(dir);
+    if let Some(what) = inspect::in_progress(&here)? {
+        return Err(Error::new(
+            "in_progress",
+            format!("a {what} is in progress here; to give it up: fit abort"),
+        ));
+    }
+    let branch = here.current_branch().ok_or_else(|| {
+        Error::new(
+            "no_branch",
+            "no branch is checked out here; choose one with fit switch",
+        )
+    })?;
+    let tip = repo.branch_tip(&branch)?;
+    let _lock = repo.lock_repo()?;
+
+    let shared = SharedIndex::take(dir)?;
+    files::add_all(&shared.repo)?;
+    let tree = shared
+        .repo
+        .index()?
+        .write_tree_to(&shared.repo)?
+        .to_string();
+    let changed = here.changes(&tip, &tree)?;
+    if changed.is_empty() {
+        return report(
+            json!({ "created": false, "branch": branch, "commit": tip }),
+            "nothing to commit",
+        );
+    }
+    let secrets: Vec<&String> = changed
+        .iter()
+        .filter(|(how, path)| how == "A" && looks_secret(path))
+        .map(|(_, path)| path)
+        .collect();
+    if !secrets.is_empty() && !allow_secrets {
+        let list: Vec<&str> = secrets.iter().map(|s| s.as_str()).collect();
+        return Err(Error::new(
+            "likely_secrets",
+            format!(
+                "nothing was committed, as these may hold keys or passwords: {}; list them in \
+                 .gitignore, or add --allow-secrets",
+                list.join(", ")
+            ),
+        )
+        .with(json!({ "files": secrets })));
+    }
+    // Hooks look at the index, and some of them change it.
+    shared.repo.index()?.write()?;
+    shared.finish()?;
+    let r = here.open()?;
+    let refused = |hook: &str, said: String| {
+        Error::new(
+            "hook_failed",
+            format!("nothing was committed: the {hook} hook refused it\n{said}"),
+        )
+    };
+    let (passed, said) = hooks::ask(&r, "pre-commit", &[], "")?;
+    if !passed {
+        return Err(refused("pre-commit", said));
+    }
+    let file = r.path().join("COMMIT_EDITMSG");
+    fs::write(&file, format!("{}\n", message.trim_end()))?;
+    let name = file.to_string_lossy().into_owned();
+    for (hook, args) in [
+        ("prepare-commit-msg", &[name.as_str(), "message"][..]),
+        ("commit-msg", &[name.as_str()][..]),
+    ] {
+        let (passed, said) = hooks::ask(&r, hook, args, "")?;
+        if !passed {
+            return Err(refused(hook, said));
+        }
+    }
+    let message = text(&fs::read(&file)?);
+    let mut index = r.index()?;
+    index.read(true)?;
+    let tree = index.write_tree_to(&r)?.to_string();
+    let id = here.commit_tree(&tree, &[&tip], &message, By::User)?;
+    here.update_ref(&format!("refs/heads/{branch}"), &id, Expect::Id(&tip))?;
+    hooks::run(&r, "post-commit", &[], "")?;
+    let names: Vec<String> = here
+        .changes(&tip, &id)?
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect();
+    report(
+        json!({ "created": true, "branch": branch, "commit": id, "files": names }),
+        format!(
+            "committed {} to {branch}: {} files",
+            short(&id),
+            names.len()
+        ),
+    )
+}
+
+/// Move a branch to another commit, and the files where it is checked out.
+pub fn reset(repo: &Repo, cwd: &Path, to: &str, branch: Option<String>) -> Result<Report> {
+    let branch = branch_or_default(repo, cwd, branch)?;
+    let new = Git::at(&repo.cwd_top).commit_id(to)?;
+    let saved = save_first(repo)?;
+    let _lock = repo.lock_repo()?;
+    let old = repo.branch_tip(&branch)?;
+    let left = repo.git.count_ahead(&new, &old)?;
+    if old != new {
+        repo.advance_branch(&branch, &old, &new)?;
+    }
+    report(
+        json!({
+            "branch": branch, "from": old, "commit": new, "commits_left": left, "saved": saved,
+        }),
+        format!(
+            "{branch} is at {} now, without {left} commits it had\n  to reverse this: fit reset {} --branch {branch}",
+            short(&new),
+            short(&old)
+        ),
+    )
+}
+
+/// Where a branch has been, the newest first. Also finds commits that no branch has now.
+pub fn moves(repo: &Repo, cwd: &Path, branch: Option<String>, limit: usize) -> Result<Report> {
+    let branch = branch_or_default(repo, cwd, branch)?;
+    let rows = repo.git.with(|r| {
+        let log = r.reflog(&format!("refs/heads/{branch}"))?;
+        let mut rows = Vec::new();
+        for entry in log.iter().take(limit) {
+            let id = entry.id_new();
+            let commit = r.find_commit(id).ok();
+            let subject = commit.as_ref().map(|c| {
+                let message = text(c.message_bytes());
+                message.lines().next().unwrap_or_default().to_string()
+            });
+            rows.push(json!({
+                "commit": id.to_string(),
+                "from": Some(entry.id_old()).filter(|id| !id.is_zero()).map(|id| id.to_string()),
+                "moved_unix": entry.committer().when().seconds(),
+                "by": entry.message_bytes().map(text),
+                "subject": subject,
+            }));
+        }
+        Ok(rows)
+    })?;
+    let mut shown = String::new();
+    for row in &rows {
+        shown += &format!(
+            "{}  {}\n",
+            short(row["commit"].as_str().unwrap_or_default()),
+            row["subject"].as_str().unwrap_or("(gone)")
+        );
+    }
+    if rows.is_empty() {
+        shown = format!("nothing is known about where {branch} has been");
+    }
+    report(json!({ "branch": branch, "moves": rows }), shown)
+}
+
+/// Give up a merge or the like that git, or another program, began here.
+pub fn abort(repo: &Repo) -> Result<Report> {
+    let here = Git::at(&repo.cwd_top);
+    let Some(what) = inspect::in_progress(&here)? else {
+        return Err(Error::new(
+            "nothing_in_progress",
+            "no merge, rebase, cherry-pick or revert is in progress here",
+        ));
+    };
+    let saved = save_first(repo)?;
+    let _lock = repo.lock_repo()?;
+    let r = here.open()?;
+    let mut stashed = None;
+    let read = |name: &str| {
+        ["rebase-merge", "rebase-apply"].iter().find_map(|dir| {
+            let text = fs::read_to_string(r.path().join(dir).join(name)).ok()?;
+            Some(text.trim().to_string()).filter(|t| !t.is_empty())
+        })
+    };
+    let commit = match read("orig-head") {
+        Some(start) if what == "rebase" => {
+            stashed = read("autostash");
+            // Until a rebase is done, the branch stays where it was.
+            match read("head-name").filter(|name| name.starts_with("refs/heads/")) {
+                Some(branch) => r.set_head(&branch)?,
+                None => r.set_head_detached(crate::git::oid(&start)?)?,
+            }
+            start
+        }
+        _ => here.commit_id("HEAD")?,
+    };
+    let target = r.find_object(crate::git::oid(&commit)?, None)?;
+    r.reset(&target, git2::ResetType::Hard, None)?;
+    r.cleanup_state()?;
+    let mut shown = format!(
+        "gave up the {what}; the files are those of {}",
+        short(&commit)
+    );
+    if saved.is_some() {
+        shown += "\n  to get back what was here: fit undo --main";
+    }
+    if let Some(id) = &stashed {
+        shown += &format!("\n  git had put edits aside before the rebase; they are in {id}");
+    }
+    report(
+        json!({ "aborted": what, "commit": commit, "saved": saved, "put_aside": stashed }),
+        shown,
+    )
+}
+
+pub struct Only {
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+    pub all: bool,
+}
+
+/// Choose which directories a workspace has. Files with changes stay in any case.
+pub fn only(repo: &Repo, ws: &Workspace, args: Only) -> Result<Report> {
+    if ws.is_main() {
+        return Err(Error::new(
+            "bad_arguments",
+            "the main working tree has all directories; this is for workspaces",
+        ));
+    }
+    let _lock = repo.lock(&ws.name)?;
+    let (head, _) = repo.autosave(ws)?;
+    let mut ws = ws.clone();
+    let tidy = |dir: &String| {
+        dir.trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let mut dirs = ws.only.clone();
+    for dir in args.remove.iter().map(tidy) {
+        let Some(at) = dirs.iter().position(|d| *d == dir) else {
+            return Err(Error::new(
+                "unknown_directory",
+                format!(
+                    "{dir} is not among the chosen directories: {}",
+                    dirs.join(", ")
+                ),
+            ));
+        };
+        dirs.remove(at);
+    }
+    for dir in &args.add {
+        let dir = crate::commands::check_only(repo, &head.meta.base, dir)?;
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    if args.all {
+        dirs.clear();
+    } else if dirs.is_empty() && !ws.only.is_empty() {
+        return Err(Error::new(
+            "bad_arguments",
+            "that would leave no directory; for all of them, use --all",
+        ));
+    }
+    if dirs != ws.only {
+        let own = Git::at(&ws.path).open()?;
+        if dirs.is_empty() {
+            sparse::everything(&own)?;
+        } else {
+            sparse::choose(&own, &dirs)?;
+        }
+        let shared = SharedIndex::take(&ws.path)?;
+        files::follow_choice(&shared.repo)?;
+        shared.finish()?;
+        ws.only = dirs.clone();
+        repo.save(&ws)?;
+        // The index for checkpoints has to agree.
+        repo.snapshot(&ws)?;
+    }
+    let shown = if dirs.is_empty() {
+        format!("'{}' has all directories", ws.name)
+    } else {
+        format!("'{}' has only: {}", ws.name, dirs.join(", "))
+    };
+    let dirs = if dirs.is_empty() {
+        Value::Null
+    } else {
+        json!(dirs)
+    };
+    report(json!({ "workspace": ws.name, "only": dirs }), shown)
+}
+
+/// The fit command for something people know from git.
+pub fn instead_of_git(args: &[String]) -> Error {
+    let mut rest = args.iter();
+    let mut name = "";
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            // Options of git itself that have a value.
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => drop(rest.next()),
+            _ if arg.starts_with('-') => {}
+            _ => {
+                name = arg;
+                break;
+            }
+        }
+    }
+    let use_ = match name {
+        "add" | "stash" => "fit checkpoint",
+        "am" | "apply" => "the patch program, then fit checkpoint",
+        "bisect" => "fit bisect",
+        "blame" | "annotate" => "fit why <file>:<line>",
+        "branch" => "fit branch",
+        "cat-file" => "fit show <commit>:<path>, with --output <file> for binary files",
+        "checkout" => "fit switch or fit restore",
+        "cherry-pick" => "fit pick",
+        "clone" => "fit clone",
+        "commit" => "fit land in a workspace, or fit commit in the main working tree",
+        "config" => "fit config",
+        "diff" => "fit diff",
+        "fetch" => "fit fetch",
+        "gc" | "repack" | "maintenance" => "fit gc",
+        "grep" => "fit grep",
+        "init" => "fit init",
+        "log" | "rev-list" | "shortlog" => "fit history",
+        "ls-files" | "ls-tree" => "fit files",
+        "merge" => "fit merge, or fit abort to give one up",
+        "pull" => "fit pull",
+        "push" => "fit push, with --replacing <commit> instead of --force-with-lease",
+        "rebase" => "fit sync, or fit abort to give one up",
+        "reflog" => "fit moves",
+        "remote" | "ls-remote" => "fit remote and fit fetch",
+        "reset" => "fit reset for a branch, or fit undo for files",
+        "restore" => "fit restore",
+        "revert" => "fit revert",
+        "rev-parse" => "fit show <commit>",
+        "show" => "fit show",
+        "sparse-checkout" => "fit only",
+        "status" => "fit status",
+        "switch" => "fit switch",
+        "tag" | "describe" => "fit tag",
+        "worktree" => "fit spawn, fit list or fit drop",
+        _ => "one of the commands in fit --help",
+    };
+    Error::new(
+        "no_git",
+        format!("fit does not run git any more, so nothing was done; use {use_}"),
+    )
+    .with(json!({ "use": use_ }))
+}

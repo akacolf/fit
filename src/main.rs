@@ -9,6 +9,7 @@ mod credential;
 mod error;
 mod files;
 mod filter;
+mod gc;
 mod git;
 mod github;
 mod history;
@@ -21,12 +22,14 @@ mod net;
 mod queue;
 mod remote;
 mod repo;
+mod search;
 mod settings;
 mod setup;
 mod sign;
 mod sparse;
 mod tags;
 mod transport;
+mod tree;
 mod update;
 mod verify;
 mod watch;
@@ -249,6 +252,9 @@ enum Cmd {
         /// Unless in a terminal, long files are left out: show them too
         #[arg(long)]
         all: bool,
+        /// Write the file here, of any size and kind, instead of showing it
+        #[arg(long, value_name = "FILE", conflicts_with = "all")]
+        output: Option<PathBuf>,
     },
     /// Make the changes of a commit again, in a workspace
     Pick {
@@ -459,10 +465,73 @@ Settings of fit, which options override:
         #[arg(long)]
         global: bool,
     },
-    /// Run any git command, after saving your work so that undo can bring it back
+    /// Commit everything that changed in the main working tree
+    Commit {
+        #[arg(short, long)]
+        message: String,
+        /// Even if a new file looks like it holds a key or a password
+        #[arg(long)]
+        allow_secrets: bool,
+    },
+    /// Move a branch to another commit; edits that this would overwrite stop it
+    Reset {
+        /// Such as main~1, or one that fit moves shows
+        #[arg(value_name = "COMMIT")]
+        to: String,
+        /// [default: the branch you are on or land on]
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Show where a branch has been, also at commits that it lost
+    Moves {
+        /// [default: the branch you are on or land on]
+        branch: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Give up a merge, rebase, cherry-pick or revert that git has not finished here
+    Abort,
+    /// Choose which directories a workspace has
+    Only {
+        /// Bring these in too
+        #[arg(value_name = "DIRECTORY", required_unless_present_any = ["remove", "all"])]
+        add: Vec<String>,
+        /// Leave this one out; files with changes stay
+        #[arg(long, value_name = "DIRECTORY")]
+        remove: Vec<String>,
+        /// Bring in everything
+        #[arg(long, conflicts_with_all = ["add", "remove"])]
+        all: bool,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// List the files that are not ignored, or those of a commit
+    Files {
+        #[arg(value_name = "PATH")]
+        paths: Vec<String>,
+        #[arg(long, value_name = "COMMIT")]
+        at: Option<String>,
+    },
+    /// Find lines in the files that are not ignored, or in those of a commit
+    Grep {
+        /// A regular expression, as grep -E takes it
+        pattern: String,
+        #[arg(value_name = "PATH")]
+        paths: Vec<String>,
+        #[arg(long, value_name = "COMMIT")]
+        at: Option<String>,
+        #[arg(short, long)]
+        ignore_case: bool,
+        /// Only show the names of the files
+        #[arg(short = 'l', long)]
+        names: bool,
+    },
+    /// Make the repository smaller and faster; never deletes what could be wanted back
+    Gc,
+    /// Say which command of fit does what one of git did
+    #[command(hide = true)]
     Git {
         #[arg(
-            required = true,
             trailing_var_arg = true,
             allow_hyphen_values = true,
             value_name = "ARGUMENTS"
@@ -511,10 +580,13 @@ Settings of fit, which options override:
         #[arg(long)]
         remote: Option<String>,
     },
-    /// Send a branch's landed commits to a remote; never forces
+    /// Send a branch's landed commits to a remote
     Push {
         /// [default: the branch you are on or land on]
         branch: Option<String>,
+        /// Drop commits there that the branch lacks, if the remote is still at this one
+        #[arg(long, value_name = "COMMIT")]
+        replacing: Option<String>,
         /// Name of the branch on the remote [default: the same name]
         #[arg(long, value_name = "NAME")]
         to: Option<String>,
@@ -592,7 +664,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             unset,
             global,
         } => return setup::config(&cwd, &key, value.as_deref(), unset, global),
-        Cmd::Git { args } => return setup::git(&cwd, &args, as_json),
+        Cmd::Git { args } => return Err(tree::instead_of_git(&args)),
         Cmd::Pr(args) => return github::pr::run(maybe_repo()?.as_ref(), &cwd, args),
         Cmd::Issue(args) => return github::issue::run(maybe_repo()?.as_ref(), args),
         Cmd::Release(args) => return github::release::run(maybe_repo()?.as_ref(), &cwd, args),
@@ -741,7 +813,41 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 until,
             },
         ),
-        Cmd::Show { what, all } => inspect::show(&repo, &what, all),
+        Cmd::Show { what, all, output } => match output {
+            Some(file) => inspect::write_file(&repo, &cwd, &what, &file),
+            None => inspect::show(&repo, &what, all),
+        },
+        Cmd::Commit {
+            message,
+            allow_secrets,
+        } => tree::commit(&repo, &message, allow_secrets),
+        Cmd::Reset { to, branch } => tree::reset(&repo, &cwd, &to, branch),
+        Cmd::Moves { branch, limit } => tree::moves(&repo, &cwd, branch, limit),
+        Cmd::Abort => tree::abort(&repo),
+        Cmd::Only {
+            add,
+            remove,
+            all,
+            target,
+        } => tree::only(&repo, &pick(target)?, tree::Only { add, remove, all }),
+        Cmd::Files { paths, at } => search::files(&repo, at.as_deref(), &paths),
+        Cmd::Grep {
+            pattern,
+            paths,
+            at,
+            ignore_case,
+            names,
+        } => search::grep(
+            &repo,
+            search::Grep {
+                pattern,
+                at,
+                paths,
+                ignore_case,
+                names,
+            },
+        ),
+        Cmd::Gc => gc::run(&repo),
         Cmd::Pick {
             commits,
             target,
@@ -919,7 +1025,12 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             unshallow,
         } => remote::fetch(&repo, remote, prune, unshallow),
         Cmd::Pull { branch, remote } => remote::pull(&repo, &cwd, branch, remote),
-        Cmd::Push { branch, to, remote } => remote::push(&repo, &cwd, branch, to, remote),
+        Cmd::Push {
+            branch,
+            to,
+            remote,
+            replacing,
+        } => remote::push(&repo, &cwd, branch, to, remote, replacing),
         Cmd::Drop { target } => commands::drop_workspace(&repo, &pick(target)?),
         Cmd::Update { .. }
         | Cmd::Init { .. }

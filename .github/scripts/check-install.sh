@@ -34,20 +34,12 @@ PATH="$tmp/shim:$PATH" FIT_VERSION="$version" FIT_INSTALL_DIR="$tmp/bin" sh "$ro
 PATH="$tmp/bin:$PATH"
 [ "$(fit --version)" = "fit $version" ]
 
-# Ubuntu 22.04 comes with git 2.34; there it is enough that the binary runs.
-minor=$(git --version | cut -d . -f 2)
-if [ "$minor" -lt 38 ]; then
-    echo "The binary runs; git is too old for the rest"
-    exit 0
-fi
-
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
-git init -q -b main "$tmp/repo"
+fit init "$tmp/repo"
 cd "$tmp/repo"
-git commit -q --allow-empty -m start
 fit spawn one
 echo hello > ../repo.fit/one/hello.txt
 (cd ../repo.fit/one && fit land -m "Add hello" --verify "test -f hello.txt")
-[ "$(git show main:hello.txt)" = hello ]
+[ "$(fit show main:hello.txt)" = hello ]
 echo "Installed, and landed a tested commit"

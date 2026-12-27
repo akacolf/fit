@@ -191,12 +191,22 @@ pub struct Pattern(Box<libc::regex_t>);
 
 impl Pattern {
     pub fn new(text: &str) -> Result<Self> {
+        Self::compile(text, 0)
+    }
+
+    /// As `grep -E` takes them, where `|`, `+` and `()` need no backslash.
+    pub fn extended(text: &str, ignore_case: bool) -> Result<Self> {
+        let case = if ignore_case { libc::REG_ICASE } else { 0 };
+        Self::compile(text, libc::REG_EXTENDED | case)
+    }
+
+    fn compile(text: &str, flags: libc::c_int) -> Result<Self> {
         let bad = |why: &str| Error::new("bad_arguments", format!("'{text}' {why}"));
         let pattern = CString::new(text).map_err(|_| bad("contains a zero byte"))?;
         // SAFETY: `regcomp` fills it in, and it is only used if that worked.
         unsafe {
             let mut regex: Box<libc::regex_t> = Box::new(std::mem::zeroed());
-            if libc::regcomp(&mut *regex, pattern.as_ptr(), libc::REG_NOSUB) != 0 {
+            if libc::regcomp(&mut *regex, pattern.as_ptr(), flags | libc::REG_NOSUB) != 0 {
                 return Err(bad("is not a regular expression"));
             }
             Ok(Self(regex))

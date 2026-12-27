@@ -246,6 +246,7 @@ pub fn switch(repo: &Repository, from: &Tree, to: &Tree) -> Result<()> {
         .collect();
 
     let (mut remove, mut write, mut note) = (Vec::new(), Vec::new(), Vec::new());
+    let mut before = Before::default();
     for change in &all {
         let path = &change.path;
         let known = index.get_path(as_path(path), 0);
@@ -267,6 +268,9 @@ pub fn switch(repo: &Repository, from: &Tree, to: &Tree) -> Result<()> {
             if (there || change.new.is_some()) && !unchanged(repo, &top, entry, stamp)? {
                 return Err(busy(path, "has edits that are not saved"));
             }
+            if there {
+                before.there.extend(index.get_path(as_path(path), 0));
+            }
         }
         let Some((id, mode)) = change.new else {
             remove.push((path.clone(), absent));
@@ -284,24 +288,70 @@ pub fn switch(repo: &Repository, from: &Tree, to: &Tree) -> Result<()> {
         }
         if known.is_none() {
             check_free(repo, &top, path, id, &going, &folded)?;
+            // Else it has the same contents already.
+            if !fs::symlink_metadata(top.join(as_path(path))).is_ok_and(|m| !m.is_dir()) {
+                before.free.push(path.clone());
+            }
         }
         write.push(entry);
     }
     check_names(repo, write.iter().chain(&note))?;
 
     // From here on, files change.
-    for (path, absent) in &remove {
-        if !absent {
-            remove_file(&top, as_path(path))?;
+    let mut gone = remove.iter().filter(|(_, absent)| !absent);
+    let changed = gone
+        .try_for_each(|(path, _)| remove_file(&top, as_path(path)))
+        .and_then(|()| write_all(repo, &top, write));
+    let written = match changed {
+        Ok(written) => written,
+        Err(mut e) => {
+            // Otherwise what is half done would pass for edits, and be in the way next time.
+            if let Err(why) = put_back(repo, &top, &mut index, stamp, before) {
+                e.message += &format!("; and not all files could be put back: {}", why.message);
+            }
+            return Err(e);
         }
+    };
+    for (path, _) in &remove {
         index.remove(as_path(path), 0)?;
     }
-    for entry in note.iter().chain(&write_all(repo, &top, write)?) {
+    for entry in note.iter().chain(&written) {
         index.add(entry)?;
     }
     index.write_tree_to(repo)?; // which the index then keeps
     index.write()?;
     Ok(())
+}
+
+/// What `switch` found where it is going to change files.
+#[derive(Default)]
+struct Before {
+    there: Vec<IndexEntry>,
+    /// Paths where there was nothing.
+    free: Vec<Vec<u8>>,
+}
+
+/// Take back what `switch` did to files before something went wrong.
+fn put_back(
+    repo: &Repository,
+    top: &Path,
+    index: &mut Index,
+    stamp: (i32, u32),
+    before: Before,
+) -> Result<()> {
+    for path in &before.free {
+        remove_file(top, as_path(path))?;
+    }
+    let mut lost = Vec::new();
+    for entry in before.there {
+        if !unchanged(repo, top, &entry, stamp)? {
+            lost.push(new_entry(entry.path, entry.id, entry.mode));
+        }
+    }
+    for entry in write_all(repo, top, lost)? {
+        index.add(&entry)?;
+    }
+    Ok(index.write()?)
 }
 
 /// Whether a new file can be put at `path` without overwriting anything.
@@ -465,18 +515,23 @@ fn write_one(repo: &Repository, top: &Path, entry: &IndexEntry) -> Result<IndexE
         fs::create_dir_all(&full)?;
         return Ok(new_entry(entry.path.clone(), entry.id, entry.mode));
     }
+    let blob = repo.find_blob(entry.id)?;
+    // Before the old file goes, as a filter can fail.
+    let made = if entry.mode == LINK {
+        None
+    } else {
+        filter::smudge(repo, path, blob.content())?
+    };
     match fs::symlink_metadata(&full) {
         // Only empty directories can be left by now.
         Ok(meta) if meta.is_dir() => remove_empty(&full)?,
         Ok(_) => fs::remove_file(&full)?,
         Err(_) => {}
     }
-    let blob = repo.find_blob(entry.id)?;
     if entry.mode == LINK {
         std::os::unix::fs::symlink(OsStr::from_bytes(blob.content()), &full)?;
         return Ok(index_entry(entry, &fs::symlink_metadata(&full)?));
     }
-    let made = filter::smudge(repo, path, blob.content())?;
     // `create_new` also refuses to follow a link that someone puts there now.
     let mut file = OpenOptions::new()
         .write(true)

@@ -605,6 +605,47 @@ fn filters_of_the_repository_are_used() {
 }
 
 #[test]
+fn files_are_put_back_if_not_all_can_be_written() {
+    let s = Sandbox::new();
+    for (key, value) in [("clean", "cat"), ("smudge", "cat"), ("required", "true")] {
+        git(&s.repo, &["config", &format!("filter.big.{key}"), value]);
+    }
+    write(&s.repo, ".gitattributes", "*.big filter=big\n");
+    write(&s.repo, "old.big", "old\n");
+    git(&s.repo, &["add", "."]);
+    git(&s.repo, &["commit", "-q", "-m", "filtered"]);
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    write(&one, "a.txt", "changed\n");
+    fs::remove_file(one.join("b.txt")).unwrap();
+    write(&one, "new.txt", "new\n");
+    write(&one, "old.big", "changed\n");
+    write(&one, "z.big", "new\n");
+    let before = read(&s.repo, "a.txt");
+
+    // Such as Git LFS when its server cannot be reached.
+    git(&s.repo, &["config", "filter.big.smudge", "false"]);
+    let same = |dir: &Path| {
+        assert_eq!(read(dir, "a.txt"), before);
+        assert_eq!(read(dir, "b.txt"), "b\n");
+        assert_eq!(read(dir, "old.big"), "old\n");
+        assert!(!dir.join("new.txt").exists() && !dir.join("z.big").exists());
+    };
+    fit_err(&one, &["land", "-m", "x"], "target_busy");
+    same(&s.repo);
+    assert_eq!(git(&s.repo, &["status", "--porcelain"]), "");
+    git(&s.repo, &["config", "filter.big.smudge", "cat"]);
+    fit(&one, &["land", "-m", "x"]);
+    assert_eq!(read(&s.repo, "z.big"), "new\n");
+
+    git(&s.repo, &["config", "filter.big.smudge", "false"]);
+    fit_err(&two, &["sync"], "workspace_busy");
+    same(&two);
+    git(&s.repo, &["config", "filter.big.smudge", "cat"]);
+    fit(&two, &["sync"]);
+    assert_eq!(read(&two, "a.txt"), "changed\n");
+}
+
+#[test]
 fn commits_and_tags_are_signed_if_git_would() {
     let s = Sandbox::new();
     let key = s.repo.with_file_name("key");

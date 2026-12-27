@@ -678,8 +678,10 @@ impl Git {
         let out = self.output(&args)?;
         check(&args, &out)?;
         Ok(split_nul(&out.stdout)
-            .chunks_exact(2)
-            .map(|pair| (pair[0].clone(), pair[1].clone()))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[status, path]| (status.clone(), path.clone()))
             .collect())
     }
 

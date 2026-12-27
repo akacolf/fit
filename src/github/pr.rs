@@ -262,7 +262,7 @@ fn facts(pull: &Value) -> Value {
         "created_at": pull["created_at"],
         "updated_at": pull["updated_at"],
         "merged_at": pull["merged_at"],
-        "merge_commit": Some(&pull["merge_commit_sha"]).filter(|_| is_merged(pull)),
+        "merge_commit": is_merged(pull).then_some(&pull["merge_commit_sha"]),
         "url": pull["html_url"],
     })
 }

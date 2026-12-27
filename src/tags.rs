@@ -39,7 +39,7 @@ pub fn list(repo: &Repo) -> Result<Report> {
                 "name": name,
                 "commit": commit,
                 "annotated": annotated,
-                "message": Some(subject).filter(|_| annotated),
+                "message": annotated.then_some(subject),
             })
         })
         .collect();

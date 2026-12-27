@@ -102,7 +102,8 @@ pub fn change(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
                 Some(m) => repo
                     .git
                     .run(&["tag", "-a", "-m", m, "--", &args.name, &id])?,
-                None => repo.git.run(&["tag", "--", &args.name, &id])?,
+                // Only a tag with a message can be signed, whatever the settings say.
+                None => repo.git.run(&["tag", "--no-sign", "--", &args.name, &id])?,
             };
             created = true;
             id

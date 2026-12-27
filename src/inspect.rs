@@ -245,10 +245,17 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
 /// A commit with its changes or, as `<commit>:<path>`, a file or directory in it.
 pub fn show(repo: &Repo, what: &str) -> Result<Report> {
     let here = Git::at(&repo.cwd_top);
-    if let Some((rev, path)) = what.split_once(':') {
+    not_an_option(what)?;
+    // A search such as `HEAD^{/fix: x}` or `:/text` has a colon of its own.
+    if what.contains(':') && here.commit_id(what).is_err() {
+        let braces = what.rfind('}').map_or(0, |end| end + 1);
+        let (rev, path) = what[braces..]
+            .split_once(':')
+            .map(|(rest, path)| (&what[..braces + rest.len()], path))
+            .filter(|(rev, _)| !rev.is_empty())
+            .ok_or_else(|| Error::new("unknown_revision", format!("no such commit: {what}")))?;
         return show_file(&here, rev, path.trim_end_matches('/'));
     }
-    not_an_option(what)?;
     let id = here.commit_id(what)?;
     let mut commit = read_commits(&here, &["-1", &id, "--"])?
         .pop()

@@ -131,7 +131,7 @@ enum Cmd {
         #[command(flatten)]
         body: Body,
     },
-    /// Show the checks; exits with 4 if one failed
+    /// Show the checks; exits with 4 if one failed, and with 1 if there are none
     Checks {
         /// [default: that of the branch you are on or land on]
         pr: Option<String>,
@@ -767,12 +767,20 @@ fn show(hub: &Hub, pull: &Value) -> Result<Report> {
             );
         }
     }
-    text += &format!("\nchecks: {overall}\n{}", check_lines(&checks));
+    text += &format!(
+        "\nchecks: {}\n{}",
+        if overall == "none" {
+            "none, so nothing was tested"
+        } else {
+            overall
+        },
+        check_lines(&checks)
+    );
     done(json!({ "pull_request": all }), text)
 }
 
-/// The checks of a commit, and what they amount to: `failed`, `pending`, `passed`
-/// or `none`.
+/// The checks of a commit, and what they amount to: `failed`, `pending`, `passed`,
+/// or `none` if nothing was checked.
 fn checks(hub: &Hub, commit: &str) -> Result<(Vec<Value>, &'static str)> {
     let at = hub.path(&format!("/commits/{commit}"));
     let mut all = Vec::new();
@@ -813,15 +821,33 @@ fn checks(hub: &Hub, commit: &str) -> Result<(Vec<Value>, &'static str)> {
             "url": status["target_url"],
         }));
     }
+    // A workflow that waits for its turn, or for someone to allow it, has no checks
+    // yet, and without this it would look as if there were nothing to wait for.
+    let path = hub.path(&format!("/actions/runs?head_sha={commit}"));
+    let runs = match hub.list(&path, Some("workflow_runs"), usize::MAX, |_| true) {
+        Err(e) if matches!(e.code, "not_found" | "forbidden") => Vec::new(),
+        found => found?,
+    };
+    for run in runs {
+        let state = match (str_of(&run["status"]), str_of(&run["conclusion"])) {
+            ("completed", "action_required" | "startup_failure") => "failed",
+            ("completed", _) => continue, // its checks tell more
+            _ => "pending",
+        };
+        all.push(json!({
+            "name": format!("workflow {}", str_of(&run["name"])), "state": state,
+            "conclusion": run["conclusion"], "url": run["html_url"],
+        }));
+    }
     let any = |state: &str| all.iter().any(|check| check["state"] == state);
     let overall = if any("failed") {
         "failed"
     } else if any("pending") {
         "pending"
-    } else if all.is_empty() {
-        "none"
-    } else {
+    } else if any("passed") {
         "passed"
+    } else {
+        "none" // or all were skipped, which proves as little
     };
     Ok((all, overall))
 }
@@ -840,31 +866,47 @@ fn check_lines(checks: &[Value]) -> String {
         .collect()
 }
 
-/// How often to look, and how long GitHub may take to start the first check.
-const PAUSE: Duration = Duration::from_secs(10);
-const PATIENCE: Duration = Duration::from_secs(60);
+/// How often to look again if there are no checks yet, which GitHub may take a
+/// while to start. Not a time, which slow answers alone could use up.
+const PATIENCE: u32 = 6;
+
+/// How long to wait before looking again. Tests are less patient.
+fn pause() -> Duration {
+    let chosen = std::env::var("FIT_CHECKS_PAUSE_MS").ok();
+    let chosen = chosen.filter(|_| cfg!(debug_assertions));
+    let ms = chosen.and_then(|ms| ms.parse().ok());
+    ms.map_or(Duration::from_secs(10), Duration::from_millis)
+}
 
 fn wait_for_checks(hub: &Hub, pull: &Value, limit: Option<Duration>) -> Result<Report> {
     let commit = str_of(&pull["head"]["sha"]);
     let start = Instant::now();
+    let pause = pause();
+    let mut looks = 0;
+    let mut before = None;
     loop {
         let (all, overall) = checks(hub, commit)?;
         let running = all.iter().any(|check| check["state"] == "pending");
-        let not_begun = overall == "none" && start.elapsed() < PATIENCE;
+        let not_begun = overall == "none" && looks < PATIENCE;
+        // One workflow can be over before GitHub has made the checks of the next,
+        // so a result only counts if it is still the same after a while.
+        let unsure = overall == "passed" && before.as_ref() != Some(&all);
         let facts = json!({
             "number": pull["number"], "commit": commit, "state": overall, "checks": all,
         });
         if let Some(limit) = limit
-            && (running || not_begun)
+            && (running || not_begun || unsure)
         {
-            if start.elapsed() + PAUSE > limit {
+            if start.elapsed() + pause > limit {
                 return Err(Error::new(
                     "checks_pending",
                     format!("not all checks were done after {} seconds", limit.as_secs()),
                 )
                 .with(facts));
             }
-            std::thread::sleep(PAUSE);
+            std::thread::sleep(pause);
+            before = Some(all);
+            looks += 1;
             continue;
         }
         let lines = check_lines(&all);
@@ -873,6 +915,17 @@ fn wait_for_checks(hub: &Hub, pull: &Value, limit: Option<Duration>) -> Result<R
                 "checks_failed",
                 format!(
                     "#{} at {} has failed checks\n{lines}",
+                    pull["number"],
+                    short(commit)
+                ),
+            )
+            .with(facts));
+        }
+        if overall == "none" {
+            return Err(Error::new(
+                "no_checks",
+                format!(
+                    "nothing has checked #{} at {}\n{lines}",
                     pull["number"],
                     short(commit)
                 ),
@@ -1096,22 +1149,7 @@ fn merge(context: &Context, given: &str, order: Merge) -> Result<Report> {
                 format!("#{number} is closed; first run: fit pr reopen {number}"),
             ));
         }
-        // GitHub refuses to wait if there is nothing to wait for.
-        let wait = order.auto && pull["mergeable_state"] != "clean";
-        let (name, input, answer) = if wait {
-            (
-                "enablePullRequestAutoMerge",
-                "EnablePullRequestAutoMergeInput",
-                "clientMutationId",
-            )
-        } else {
-            (
-                "mergePullRequest",
-                "MergePullRequestInput",
-                "pullRequest { mergeCommit { oid } }",
-            )
-        };
-        let mut input_value = json!({
+        let mut input = json!({
             "pullRequestId": pull["node_id"],
             "expectedHeadOid": head,
             "mergeMethod": match order.method {
@@ -1126,19 +1164,46 @@ fn merge(context: &Context, given: &str, order: Merge) -> Result<Report> {
             ("authorEmail", order.author_email),
         ] {
             if let Some(value) = value {
-                input_value[key] = value.into();
+                input[key] = value.into();
             }
         }
-        let query =
-            format!("mutation {name}($input: {input}!) {{ {name}(input: $input) {{ {answer} }} }}");
-        let data = hub.graphql(&query, json!({ "input": input_value }))?;
-        if wait {
+        if order.auto && pull["mergeable_state"] != "clean" {
+            let asked = hub.graphql(
+                "mutation enablePullRequestAutoMerge($input: EnablePullRequestAutoMergeInput!) { \
+                 enablePullRequestAutoMerge(input: $input) { clientMutationId } }",
+                json!({ "input": input }),
+            );
+            match asked {
+                Ok(_) => {
+                    return done(
+                        json!({
+                            "pull_request": facts(&pull), "merged": false, "auto_merge": true,
+                        }),
+                        format!("#{number} will be merged when everything required is there"),
+                    );
+                }
+                // There is nothing left to wait for. GitHub works that out in the
+                // background, so we could not know.
+                Err(e) if e.message.contains("clean status") => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let data = hub.graphql(
+            "mutation mergePullRequest($input: MergePullRequestInput!) { \
+             mergePullRequest(input: $input) { pullRequest { merged mergeCommit { oid } } } }",
+            json!({ "input": input }),
+        )?;
+        let result = &data["mergePullRequest"]["pullRequest"];
+        if result["merged"] != true {
+            // Such as a branch with a merge queue.
             return done(
-                json!({ "pull_request": facts(&pull), "merged": false, "auto_merge": true }),
-                format!("#{number} will be merged when everything required is there"),
+                json!({ "pull_request": facts(&pull), "merged": false, "auto_merge": false }),
+                format!(
+                    "GitHub took the order, but #{number} is not merged yet; see fit pr show {number}"
+                ),
             );
         }
-        commit = data[name]["pullRequest"]["mergeCommit"]["oid"].clone();
+        commit = result["mergeCommit"]["oid"].clone();
     }
 
     let mut text = format!(
@@ -1148,39 +1213,64 @@ fn merge(context: &Context, given: &str, order: Merge) -> Result<Report> {
         short(str_of(&commit)),
         str_of(&pull["base"]["ref"]),
     );
-    let mut deleted = false;
+    // The merge is done; trouble after that is no reason to say it failed.
     let mut warning = None;
     if order.delete_branch {
-        let same_repo =
-            str_of(&pull["head"]["repo"]["full_name"]).eq_ignore_ascii_case(&hub.site.full());
-        // The merge is done; trouble after that is no reason to say it failed.
-        warning = if !same_repo {
-            Some("the branch is in another repository, and was left there".to_string())
-        } else {
-            let branch: Vec<String> = str_of(&pull["head"]["ref"])
-                .split('/')
-                .map(encoded)
-                .collect();
-            let path = hub.path(&format!("/git/refs/heads/{}", branch.join("/")));
-            match hub.send("DELETE", &path, None) {
-                Ok(_) => None,
-                Err(e) => Some(format!("the branch was not deleted: {}", e.message)),
-            }
-        };
-        deleted = warning.is_none();
+        warning = delete_head(hub, &pull)
+            .err()
+            .map(|e| format!("the branch was not deleted: {}", e.message));
         if let Some(warning) = &warning {
             text += &format!("\nwarning: {warning}");
         }
     }
     let mut after = facts(&pull);
-    after["state"] = "merged".into();
+    if newly {
+        // GitHub can take a moment to show it everywhere, but we know.
+        if let Ok(now) = hub.get(&hub.path(&format!("/pulls/{number}"))) {
+            after = facts(&now);
+        }
+        after["state"] = "merged".into();
+        after["merge_commit"] = commit.clone();
+    }
     done(
         json!({
             "pull_request": after, "merged": true, "changed": newly, "commit": commit,
-            "branch_deleted": deleted, "warning": warning,
+            "branch_deleted": order.delete_branch && warning.is_none(), "warning": warning,
         }),
         text,
     )
+}
+
+/// Delete the branch of a merged pull request, if nothing needs it any more.
+fn delete_head(hub: &Hub, pull: &Value) -> Result<()> {
+    let refuse = |why: String| Err(Error::new("branch_in_use", why));
+    let from = str_of(&pull["head"]["repo"]["full_name"]);
+    if !from.eq_ignore_ascii_case(&hub.site.full()) {
+        return refuse("it is in another repository".into());
+    }
+    let name = str_of(&pull["head"]["ref"]);
+    let encoded_name: Vec<String> = name.split('/').map(encoded).collect();
+    let encoded_name = encoded_name.join("/");
+    let branch = match hub.get(&hub.path(&format!("/git/ref/heads/{encoded_name}"))) {
+        Err(e) if e.code == "not_found" => return Ok(()), // GitHub can do it by itself
+        found => found?,
+    };
+    // Commits pushed after the merge are not in it, and would be lost.
+    if branch["object"]["sha"] != pull["head"]["sha"] {
+        return refuse(format!("{name} has commits that were not merged"));
+    }
+    // GitHub closes pull requests whose base disappears.
+    let path = hub.path(&format!("/pulls?state=open&base={}", encoded(name)));
+    let based: Vec<String> = hub
+        .list(&path, None, usize::MAX, |_| true)?
+        .iter()
+        .map(|p| format!("#{}", p["number"]))
+        .collect();
+    if !based.is_empty() {
+        return refuse(format!("{} is to be merged into {name}", based.join(", ")));
+    }
+    let path = hub.path(&format!("/git/refs/heads/{encoded_name}"));
+    hub.send("DELETE", &path, None).map(drop)
 }
 
 fn set_state(

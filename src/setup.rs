@@ -2,14 +2,20 @@
 
 use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
-use crate::git::{Git, text};
+use crate::git::{Git, split_nul, text};
 use crate::repo::{Kind, Repo};
 use serde_json::{Value, json};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Make `dir` a repository that fit can work with, which takes a first commit.
-pub fn init(cwd: &Path, dir: Option<&Path>, branch: &str, message: &str) -> Result<Report> {
+pub fn init(
+    cwd: &Path,
+    dir: Option<&Path>,
+    branch: &str,
+    message: &str,
+    allow_secrets: bool,
+) -> Result<Report> {
     let dir = dir.map_or(cwd.to_path_buf(), |d| cwd.join(d));
     fs::create_dir_all(&dir)?;
     let dir = fs::canonicalize(dir)?;
@@ -34,6 +40,27 @@ pub fn init(cwd: &Path, dir: Option<&Path>, branch: &str, message: &str) -> Resu
     if !git.succeeds(&["rev-parse", "--git-dir"])? {
         git.run(&["init", "--quiet", "-b", branch])?;
     }
+    let args = [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ];
+    let mut secrets = split_nul(&git.output(&args)?.stdout);
+    secrets.retain(|path| looks_secret(path));
+    if !secrets.is_empty() && !allow_secrets {
+        // Once committed, they would stay in the history for everyone to read.
+        return Err(Error::new(
+            "likely_secrets",
+            format!(
+                "nothing was committed: these look like keys or passwords: {} (add them to \
+                 .gitignore, or if they are harmless, use --allow-secrets)",
+                secrets.join(", ")
+            ),
+        )
+        .with(json!({ "files": secrets })));
+    }
     git.run(&["add", "-A"])?;
     git.run(&["commit", "--quiet", "--allow-empty", "-m", message])?;
     let git = Git::at(&dir);
@@ -49,6 +76,44 @@ pub fn init(cwd: &Path, dir: Option<&Path>, branch: &str, message: &str) -> Resu
             dir.display()
         ),
     )
+}
+
+/// Whether a file usually holds something that must not be shared, by its name.
+fn looks_secret(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let example = [".example", ".sample", ".template", ".dist"]
+        .iter()
+        .any(|end| name.ends_with(end));
+    let known = [
+        ".env",
+        ".envrc",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".pgpass",
+        ".htpasswd",
+        ".git-credentials",
+        "credentials",
+        "credentials.json",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+    ];
+    let ends = [
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".keystore",
+        ".tfstate",
+        ".env",
+    ];
+    !example
+        && (known.contains(&name.as_str())
+            || name.starts_with(".env.")
+            || ends.iter().any(|end| name.ends_with(end)))
 }
 
 pub struct Clone {
@@ -294,15 +359,74 @@ const HARMLESS: [&str; 25] = [
     "version",
 ];
 
+/// What there is to know about a git command before it runs.
+struct Plan {
+    /// Where it works.
+    dir: PathBuf,
+    /// Its name, such as `log`.
+    name: String,
+    /// It works on files elsewhere, so nothing can be saved first.
+    elsewhere: bool,
+    harmless: bool,
+}
+
+fn plan(cwd: &Path, args: &[String]) -> Plan {
+    let mut plan = Plan {
+        dir: cwd.to_path_buf(),
+        name: String::new(),
+        elsewhere: false,
+        harmless: false,
+    };
+    // Options before the command are about git itself.
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let takes_dir = |name: &str| arg == name || arg.starts_with(&format!("{name}="));
+        match arg.as_str() {
+            "-C" => plan.dir.extend(rest.next()),
+            "-c" | "--config-env" | "--namespace" | "--super-prefix" => {
+                rest.next();
+            }
+            _ if takes_dir("--git-dir") || takes_dir("--work-tree") => {
+                plan.elsewhere = true;
+                if !arg.contains('=') {
+                    rest.next();
+                }
+            }
+            _ if arg.starts_with('-') => {}
+            _ => {
+                plan.name = arg.clone();
+                break;
+            }
+        }
+    }
+    // Some of those that only look can still write to a file.
+    let writes = |arg: &String| arg.starts_with("--output") || arg.starts_with("-O");
+    plan.harmless =
+        plan.name.is_empty() || (HARMLESS.contains(&plan.name.as_str()) && !rest.any(writes));
+    plan
+}
+
 /// Run any git command, after saving the files it might change.
 pub fn git(cwd: &Path, args: &[String], as_json: bool) -> Result<Report> {
+    let plan = plan(cwd, args);
     let mut saved = None;
-    if !HARMLESS.contains(&args[0].as_str()) {
-        match Repo::discover(cwd) {
-            Ok(repo) => saved = save_first(&repo)?,
+    let mut warning = None;
+    if !plan.harmless {
+        match Repo::discover(&plan.dir) {
+            Ok(repo) if !plan.elsewhere => {
+                saved = save_first(&repo)?;
+                // With no commits yet there is nothing to go back to either.
+                if saved.is_none() && repo.git.commit_id("HEAD").is_ok() {
+                    warning = Some("fit does not look after this working tree");
+                }
+            }
+            Ok(_) => warning = Some("with --git-dir or --work-tree, fit cannot tell what to save"),
             Err(e) if e.code == "not_a_repo" => {}
             Err(e) => return Err(e),
         }
+    }
+    if let Some(why) = warning {
+        eprintln!("warning: nothing was saved first: {why}");
     }
     let all: Vec<&str> = args.iter().map(String::as_str).collect();
     let git = Git::at(cwd);
@@ -313,6 +437,7 @@ pub fn git(cwd: &Path, args: &[String], as_json: bool) -> Result<Report> {
             "stdout": String::from_utf8_lossy(&out.stdout),
             "stderr": String::from_utf8_lossy(&out.stderr),
             "saved": saved,
+            "warning": warning,
         });
         (out.status.code(), facts)
     } else {
@@ -323,7 +448,7 @@ pub fn git(cwd: &Path, args: &[String], as_json: bool) -> Result<Report> {
     if code != Some(0) {
         let why = facts["stderr"].as_str().unwrap_or_default().trim();
         let code = code.map_or("a signal".into(), |c| c.to_string());
-        let mut message = format!("git {} exited with {code}", args[0]);
+        let mut message = format!("git {} exited with {code}", plan.name);
         if !why.is_empty() {
             message += &format!(": {why}");
         }
@@ -334,7 +459,54 @@ pub fn git(cwd: &Path, args: &[String], as_json: bool) -> Result<Report> {
 
 #[cfg(test)]
 mod tests {
-    use super::{directory_for, without_password};
+    use super::{directory_for, looks_secret, plan, without_password};
+    use std::path::Path;
+
+    #[test]
+    fn options_of_git_itself_are_not_the_command() {
+        let of = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(String::from).collect();
+            let plan = plan(Path::new("/x"), &args);
+            (plan.name, plan.dir, plan.harmless, plan.elsewhere)
+        };
+        let x = Path::new("/x");
+        assert_eq!(of("log -3"), ("log".into(), x.into(), true, false));
+        assert_eq!(
+            of("-C log -c a=b reset --hard"),
+            ("reset".into(), x.join("log"), false, false)
+        );
+        assert_eq!(
+            of("diff --output=f"),
+            ("diff".into(), x.into(), false, false)
+        );
+        assert_eq!(
+            of("--work-tree /y clean"),
+            ("clean".into(), x.into(), false, true)
+        );
+        assert_eq!(of("--version"), (String::new(), x.into(), true, false));
+    }
+
+    #[test]
+    fn files_with_secrets_are_recognised() {
+        for path in [
+            ".env",
+            "a/.env.local",
+            "server.KEY",
+            "prod.env",
+            "x/id_ed25519",
+        ] {
+            assert!(looks_secret(path), "{path}");
+        }
+        for path in [
+            ".env.example",
+            "keys.rs",
+            "id_rsa.pub",
+            "environment",
+            "a.env/b",
+        ] {
+            assert!(!looks_secret(path), "{path}");
+        }
+    }
 
     #[test]
     fn clones_go_where_git_would_put_them() {

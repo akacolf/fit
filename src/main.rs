@@ -22,6 +22,7 @@ mod why;
 use change::Way;
 use clap::{Args, Parser, Subcommand};
 use commands::{CheckpointArgs, Land, Report, Spawn};
+use conflicts::Choice;
 use error::{Error, Result};
 use repo::{Repo, Workspace};
 use serde_json::json;
@@ -73,6 +74,9 @@ enum Cmd {
         branch: String,
         #[arg(short, long, default_value = "Initial commit")]
         message: String,
+        /// Also commit files that look like keys or passwords
+        #[arg(long)]
+        allow_secrets: bool,
     },
     /// Copy a repository from somewhere else
     Clone {
@@ -199,9 +203,8 @@ enum Cmd {
         commits: Vec<String>,
         #[command(flatten)]
         target: Target,
-        /// Keep the workspace's version of this file, which you have merged by hand
-        #[arg(long, value_name = "FILE", num_args = 1..)]
-        resolved: Vec<String>,
+        #[command(flatten)]
+        choice: Choice,
     },
     /// Take the changes of a commit back, in a workspace
     Revert {
@@ -209,9 +212,8 @@ enum Cmd {
         commits: Vec<String>,
         #[command(flatten)]
         target: Target,
-        /// Keep the workspace's version of this file, which you have merged by hand
-        #[arg(long, value_name = "FILE", num_args = 1..)]
-        resolved: Vec<String>,
+        #[command(flatten)]
+        choice: Choice,
     },
     /// Give files or directories back the contents they had
     Restore {
@@ -238,6 +240,9 @@ enum Cmd {
         /// Also copy this git-ignored path, such as node_modules (repeatable)
         #[arg(long, value_name = "PATH")]
         warm: Vec<PathBuf>,
+        /// Seconds that one run of the command may take
+        #[arg(long, value_name = "SECONDS", default_value_t = 1800)]
+        timeout: u64,
     },
     /// Find workspaces that touch the same files or would conflict
     Overlaps,
@@ -332,9 +337,8 @@ enum Cmd {
         /// The target commit you merged with, as shown by `conflicts --with`
         #[arg(long, value_name = "COMMIT")]
         at: Option<String>,
-        /// Take the workspace's version of this file, which you have merged by hand
-        #[arg(long, value_name = "FILE", num_args = 1.., requires = "at")]
-        resolved: Vec<String>,
+        #[command(flatten)]
+        choice: Choice,
         #[command(flatten)]
         target: Target,
     },
@@ -480,7 +484,8 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             dir,
             branch,
             message,
-        } => return setup::init(&cwd, dir.as_deref(), &branch, &message),
+            allow_secrets,
+        } => return setup::init(&cwd, dir.as_deref(), &branch, &message, allow_secrets),
         Cmd::Clone {
             url,
             dir,
@@ -624,13 +629,13 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
         Cmd::Pick {
             commits,
             target,
-            resolved,
-        } => change::transfer(&repo, &pick(target)?, Way::Pick, &commits, &resolved),
+            choice,
+        } => change::transfer(&repo, &pick(target)?, Way::Pick, &commits, &choice),
         Cmd::Revert {
             commits,
             target,
-            resolved,
-        } => change::transfer(&repo, &pick(target)?, Way::Revert, &commits, &resolved),
+            choice,
+        } => change::transfer(&repo, &pick(target)?, Way::Revert, &commits, &choice),
         Cmd::Restore {
             paths,
             from,
@@ -641,7 +646,17 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             bad,
             run,
             warm,
-        } => bisect::bisect(&repo, &good, bad.as_deref(), &run, &warm),
+            timeout,
+        } => {
+            let args = bisect::Args {
+                good,
+                bad,
+                command: run,
+                warm,
+                limit: Duration::from_secs(timeout),
+            };
+            bisect::bisect(&repo, args)
+        }
         Cmd::Overlaps => commands::overlaps(&repo),
         Cmd::Sync { target } => commands::sync(&repo, &pick(target)?),
         Cmd::Land {
@@ -689,11 +704,18 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             into,
             message,
             at,
-            resolved,
+            choice,
             target,
         } => {
+            if !choice.is_empty() && at.is_none() {
+                return Err(Error::new(
+                    "bad_arguments",
+                    "with --resolved or --delete, say with --at which target commit you looked at; \
+                     fit conflicts --with shows it",
+                ));
+            }
             // Only files merged by hand are taken from a workspace.
-            let workspace = if target.workspace.is_some() || !resolved.is_empty() {
+            let workspace = if target.workspace.is_some() || !choice.is_empty() {
                 Some(pick(target)?)
             } else {
                 None
@@ -703,7 +725,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 into,
                 message,
                 at,
-                resolved,
+                choice,
                 workspace,
             };
             merge::merge(&repo, &cwd, args)

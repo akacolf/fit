@@ -90,6 +90,11 @@ impl Sandbox {
         self.answer(&format!("GET {path}{joint}per_page=100&page=1"), 200, items);
     }
 
+    /// What the same request gets the `time`th time.
+    fn later(&self, request: &str, time: usize, status: u16, body: Value) {
+        self.answer(&format!("{request}.{time}"), status, body);
+    }
+
     /// The requests that changed something, with what they sent.
     fn sent(&self) -> Vec<(String, String)> {
         fs::read_to_string(self.fake.join("log"))
@@ -112,6 +117,7 @@ impl Sandbox {
             .env("HUB", &self.hub)
             .env("GIT_SSH_COMMAND", format!("'{shim}/ssh'"))
             .env("GH_TOKEN", "test-token")
+            .env("FIT_CHECKS_PAUSE_MS", "50")
             .env_remove("GH_HOST");
         cmd
     }
@@ -222,6 +228,8 @@ fn a_pull_request_can_be_found_by_its_branch() {
     let at = format!("repos/o/n/commits/{sha}");
     s.list(&format!("{at}/check-runs"), json!({ "check_runs": [] }));
     s.list(&format!("{at}/status"), json!({ "statuses": [] }));
+    s.err(&["pr", "checks", "side"], "no_checks");
+    s.err(&["pr", "checks", "side", "--watch"], "no_checks");
     // The open one, although it is not the newest.
     let shown = s.fit(&["pr", "show", "side"]);
     assert_eq!(shown["pull_request"]["number"], 2);
@@ -265,9 +273,12 @@ fn merging_names_the_commit_it_is_about() {
     s.answer(
         "mergePullRequest",
         200,
-        json!({ "data": { "mergePullRequest": { "pullRequest": { "mergeCommit": { "oid": "b".repeat(40) } } } } }),
+        json!({ "data": { "mergePullRequest": { "pullRequest": { "merged": true, "mergeCommit": { "oid": "b".repeat(40) } } } } }),
     );
     s.answer("DELETE repos/o/n/git/refs/heads/topic/x", 204, Value::Null);
+    let head = json!({ "object": { "sha": "a".repeat(40) } });
+    s.answer("GET repos/o/n/git/ref/heads/topic/x", 200, head);
+    s.list("repos/o/n/pulls?state=open&base=topic%2Fx", json!([]));
     s.err(&["pr", "merge", "7", "--at", "bbbbbbbb"], "target_moved");
     assert!(s.sent().is_empty());
 
@@ -281,6 +292,7 @@ fn merging_names_the_commit_it_is_about() {
     ]);
     assert_eq!(out["commit"], "b".repeat(40));
     assert_eq!(out["branch_deleted"], true);
+    assert_eq!(out["pull_request"]["merge_commit"], out["commit"]);
     let sent = s.sent();
     assert_eq!(
         body(&sent[0])["variables"]["input"],
@@ -424,7 +436,7 @@ fn failed_checks_have_an_exit_code() {
     runs(json!([run("a", "success".into()), run("b", Value::Null)]));
     assert_eq!(s.fit(&["pr", "checks", "7"])["state"], "pending");
     s.err(
-        &["pr", "checks", "7", "--watch", "--timeout", "1"],
+        &["pr", "checks", "7", "--watch", "--timeout", "0"],
         "checks_pending",
     );
     runs(json!([run("a", "timed_out".into())]));
@@ -509,9 +521,17 @@ fn issues_are_told_apart_from_pull_requests() {
 #[test]
 fn a_release_is_published_only_with_its_files() {
     let s = Sandbox::new();
+    s.list("repos/o/n/releases", json!([]));
     s.err(&["release", "create", "v1"], "unknown_tag");
     assert!(s.sent().is_empty());
     s.answer("GET repos/o/n/git/ref/tags/v1", 200, json!({}));
+    s.list(
+        "repos/o/n/releases",
+        json!([{ "tag_name": "v1", "draft": true }]),
+    );
+    s.err(&["release", "create", "v1"], "release_exists");
+    assert!(s.sent().is_empty());
+    s.list("repos/o/n/releases", json!([]));
     let release = json!({
         "id": 9, "tag_name": "v1", "draft": true,
         "upload_url": "https://uploads.github.com/repos/o/n/releases/9/assets{?name,label}",
@@ -519,13 +539,11 @@ fn a_release_is_published_only_with_its_files() {
     s.answer("POST repos/o/n/releases", 201, release);
     fs::write(s.repo.join("fit 1.tgz"), "bytes").unwrap();
     s.err(&["release", "create", "v1", "nope.tgz"], "unknown_file");
+    s.answer("DELETE repos/o/n/releases/9", 204, Value::Null);
     let json = s.err(&["release", "create", "v1", "fit 1.tgz"], "not_found");
-    assert!(
-        json["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("as a draft")
-    );
+    let message = json["error"]["message"].as_str().unwrap();
+    assert!(message.contains("nothing was published"), "{message}");
+    assert_eq!(s.sent().last().unwrap().0, "DELETE repos_o_n_releases_9");
 
     s.answer(
         "POST repos/o/n/releases/9/assets?name=fit%201.tgz",
@@ -555,6 +573,15 @@ fn downloads_stay_in_their_directory() {
         "200\nbytes\n",
     )
     .unwrap();
+    // One that breaks off leaves nothing behind.
+    let down = s.fake.join("down GET repos_o_n_releases_assets_1");
+    fs::write(&down, "").unwrap();
+    s.err(
+        &["release", "download", "v1", "--dir", "out"],
+        "remote_failed",
+    );
+    assert_eq!(fs::read_dir(s.repo.join("out")).unwrap().count(), 0);
+    fs::remove_file(down).unwrap();
     s.fit(&["release", "download", "v1", "--dir", "out"]);
     assert_eq!(
         fs::read_to_string(s.repo.join("out/fit.txt")).unwrap(),
@@ -718,4 +745,156 @@ fn text_from_others_cannot_steer_the_terminal() {
         .unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("a]0;bc"), "{text:?}");
+}
+
+#[test]
+fn a_branch_with_later_commits_is_not_deleted() {
+    let s = Sandbox::new();
+    let mut merged = pull(7, "x");
+    merged["merged_at"] = "2026-01-01".into();
+    merged["merge_commit_sha"] = "b".repeat(40).into();
+    s.answer("GET repos/o/n/pulls/7", 200, merged);
+    s.answer("DELETE repos/o/n/git/refs/heads/x", 204, Value::Null);
+    let at = |id: &str| {
+        let head = json!({ "object": { "sha": id.repeat(40) } });
+        s.answer("GET repos/o/n/git/ref/heads/x", 200, head);
+    };
+    let merge = ["pr", "merge", "7", "--delete-branch"];
+    at("c");
+    let out = s.fit(&merge);
+    assert_eq!(
+        (&out["merged"], &out["branch_deleted"]),
+        (&true.into(), &false.into())
+    );
+    assert!(
+        out["warning"].as_str().unwrap().contains("not merged"),
+        "{out}"
+    );
+    // Nor one that another pull request is based on.
+    at("a");
+    let based = "repos/o/n/pulls?state=open&base=x";
+    s.list(based, json!([pull(8, "y")]));
+    assert!(s.fit(&merge)["warning"].as_str().unwrap().contains("#8"));
+    assert!(s.sent().is_empty());
+    s.list(based, json!([]));
+    assert_eq!(s.fit(&merge)["branch_deleted"], true);
+    assert_eq!(s.sent().len(), 1);
+}
+
+#[test]
+fn a_merge_is_only_reported_when_it_happened() {
+    let s = Sandbox::new();
+    let mut unknown = pull(7, "x");
+    unknown["mergeable_state"] = "unknown".into();
+    s.answer("GET repos/o/n/pulls/7", 200, unknown);
+    // Nothing to wait for after all, so it is merged at once.
+    let clean = "Pull request Pull request is in clean status";
+    s.answer(
+        "enablePullRequestAutoMerge",
+        200,
+        json!({ "errors": [{ "message": clean }] }),
+    );
+    let answer = |merged: bool, commit: Value| {
+        json!({ "data": { "mergePullRequest": { "pullRequest": {
+            "merged": merged, "mergeCommit": commit,
+        } } } })
+    };
+    s.answer(
+        "mergePullRequest",
+        200,
+        answer(true, json!({ "oid": "b".repeat(40) })),
+    );
+    assert_eq!(s.fit(&["pr", "merge", "7", "--auto"])["merged"], true);
+    // A merge queue takes the order, and merges later.
+    fs::remove_file(s.fake.join("log")).unwrap();
+    s.answer("mergePullRequest", 200, answer(false, Value::Null));
+    let out = s.fit(&["pr", "merge", "7", "--delete-branch"]);
+    assert_eq!(out["merged"], false);
+    assert_eq!(s.sent().len(), 1);
+}
+
+#[test]
+fn watching_waits_for_checks_that_are_still_to_come() {
+    let s = Sandbox::new();
+    s.answer("GET repos/o/n/pulls/7", 200, pull(7, "x"));
+    let commit = "a".repeat(40);
+    let page = "per_page=100&page=1";
+    let runs = format!("GET repos/o/n/commits/{commit}/check-runs?{page}");
+    let flows = format!("GET repos/o/n/actions/runs?head_sha={commit}&{page}");
+    s.list(
+        &format!("repos/o/n/commits/{commit}/status"),
+        json!({ "statuses": [] }),
+    );
+    let check = |name: &str, conclusion: Value| {
+        let status = if conclusion.is_null() {
+            "queued"
+        } else {
+            "completed"
+        };
+        json!({ "name": name, "status": status, "conclusion": conclusion })
+    };
+    let good = check("fast", "success".into());
+    let one = json!({ "check_runs": [good.clone()] });
+    s.answer(&runs, 200, json!({ "check_runs": [] })); // nothing yet
+    s.later(
+        &runs,
+        2,
+        200,
+        json!({ "check_runs": [check("fast", Value::Null)] }),
+    );
+    s.later(&runs, 3, 200, one.clone()); // passed, but a workflow is queued
+    s.later(&runs, 4, 200, one.clone()); // passed, but only just
+    s.later(
+        &runs,
+        5,
+        200,
+        json!({ "check_runs": [good, check("slow", "failure".into())] }),
+    );
+    let queued = json!([{ "name": "slow", "status": "queued" }]);
+    s.answer(&flows, 200, json!({ "workflow_runs": [] }));
+    s.later(&flows, 3, 200, json!({ "workflow_runs": queued }));
+    s.later(&flows, 4, 200, json!({ "workflow_runs": [] }));
+    s.err(&["pr", "checks", "7", "--watch"], "checks_failed");
+
+    // One that somebody has to allow first is no pass either.
+    fs::remove_file(s.fake.join("log")).unwrap();
+    s.answer(&runs, 200, one);
+    let waiting = json!([{ "name": "CI", "status": "completed", "conclusion": "action_required" }]);
+    s.answer(&flows, 200, json!({ "workflow_runs": waiting }));
+    s.err(&["pr", "checks", "7"], "checks_failed");
+}
+
+#[test]
+fn passing_trouble_is_tried_again_but_only_when_looking() {
+    let s = Sandbox::new();
+    let at = "GET repos/o/n/pulls/7/reviews?per_page=100&page=1";
+    s.answer(at, 503, json!({ "message": "busy" }));
+    s.later(at, 2, 200, json!([]));
+    let out = s.fit(&[
+        "api",
+        "GET",
+        "repos/o/n/pulls/7/reviews?per_page=100&page=1",
+    ]);
+    assert_eq!(out["response"], json!([]));
+    s.answer("POST repos/o/n/labels", 503, json!({ "message": "busy" }));
+    s.err(
+        &["api", "POST", "repos/o/n/labels", "--data", "{}"],
+        "github_failed",
+    );
+    assert_eq!(s.sent().len(), 1);
+}
+
+#[test]
+fn lists_go_on_after_the_first_page() {
+    let s = Sandbox::new();
+    let page = |from: u64, to: u64| -> Value { (from..to).map(|n| pull(n, "x")).collect() };
+    let at = |n: u64| format!("GET repos/o/n/pulls?state=open&per_page=100&page={n}");
+    s.answer(&at(1), 200, page(0, 100));
+    s.answer(&at(2), 200, page(100, 200));
+    s.answer(&at(3), 200, page(200, 203));
+    let count = |limit: &str| {
+        let out = s.fit(&["pr", "list", "-n", limit]);
+        out["pull_requests"].as_array().unwrap().len()
+    };
+    assert_eq!((count("150"), count("1000"), count("5")), (150, 203, 5));
 }

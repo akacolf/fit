@@ -188,6 +188,10 @@ fit merge search --at <target_commit> --resolved <files>
 fit sync
 ```
 
+To settle a conflict by leaving a file out, name it with `--delete`. A file in
+`--resolved` must be in the workspace, so that none disappears by accident.
+`pick` and `revert` take the same two options.
+
 After `pull_conflict`, do the same with the `remote_commit` that it gives.
 Everything else you changed in the workspace stays there, to land later. The merged
 result is not tested.
@@ -196,7 +200,7 @@ result is not tested.
 
 ```sh
 fit pr open --title "Add search" --body-file notes.md   # push, and open or update it
-fit pr checks 12 --watch                                # exits with 4 if one fails
+fit pr checks 12 --watch                                # exits with 0 only if they pass
 fit pr comments 12 --unresolved                         # what is left to do?
 fit pr comment 12 --reply-to 345 -b "Done"
 fit pr resolve 12 345
@@ -220,6 +224,11 @@ fit pull                                                # get the merged result
 - Name a pull request by its number, its URL or its branch.
 - `pr merge` only merges the commit that it looked at, so not one that was pushed in
   the same moment. To fix the commit yourself, use `--at`.
+- `pr checks` exits with 4 if a check failed, and with 1 and `no_checks` if there are
+  none: that nothing failed does not mean that something was tested. While some are
+  still running, `--watch` waits, and without it the `state` is `pending`.
+- `pr merge --delete-branch` keeps a branch that has newer commits, or that another
+  pull request is to be merged into.
 - With a remote called `upstream`, the commands are about that repository. Choose
   another one with `--repo OWNER/NAME`.
 - For GitHub Enterprise, set `GH_ENTERPRISE_TOKEN`. Other forges are not supported;
@@ -237,7 +246,8 @@ fit git reset --hard HEAD~1
 fit undo                              # or, in the main working tree: fit undo --main
 ```
 
-It saves all files first, unless the command only looks. `undo` brings back files, not
+It saves all files first, unless the command only looks. With `-C <directory>` it
+saves those there. If it cannot save them, as with `--work-tree`, it warns. `undo` brings back files, not
 branches: for those there is `fit git reflog`. Git-ignored files are not saved.
 No editor opens: give messages with `-m`. In `--json`, the output is in `stdout` and
 `stderr`.
@@ -307,6 +317,8 @@ do the same way. Set `FIT_GIT_ONLY=1` to always use git.
 
 ## Good to know
 
+- `init` refuses to commit files whose names suggest keys or passwords, such as `.env`.
+  It does not look inside files.
 - Checkpoints and saves include every file that is not git-ignored, in the main
   working tree too if you use `save` or `watch` there. Ignore your secrets.
 - Saves and checkpoints are never deleted, so `.git` grows with them.

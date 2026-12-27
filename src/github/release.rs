@@ -178,6 +178,25 @@ pub fn run(repo: Option<&Repo>, cwd: &Path, args: Release) -> Result<Report> {
             for file in &files {
                 name_of(file)?; // before anything is published
             }
+            match find(&hub, &tag) {
+                Err(e) if e.code == "not_found" => {}
+                Err(e) => return Err(e),
+                Ok(old) => {
+                    let kind = if old["draft"] == true {
+                        "draft"
+                    } else {
+                        "release"
+                    };
+                    return Err(Error::new(
+                        "release_exists",
+                        format!(
+                            "there already is a {kind} for {tag}; add files with fit release \
+                             upload, or remove it with fit release delete {tag}"
+                        ),
+                    )
+                    .with(facts(&old)));
+                }
+            }
             if target.is_none() {
                 // GitHub would create the tag, wherever the main branch is by now.
                 let path = hub.path(&format!("/git/ref/tags/{}", encoded(&tag)));
@@ -207,13 +226,17 @@ pub fn run(repo: Option<&Repo>, cwd: &Path, args: Release) -> Result<Report> {
             let mut release = hub.send("POST", &hub.path("/releases"), Some(&new))?;
             if !files.is_empty() {
                 let at = hub.path(&format!("/releases/{}", release["id"]));
-                attach(&hub, &release, &files).map_err(|e| {
-                    let message = format!(
-                        "{}; the release is there as a draft, not published",
-                        e.message
-                    );
-                    Error::new(e.code, message).with(e.details)
-                })?;
+                if let Err(e) = attach(&hub, &release, &files) {
+                    // Nobody has seen it, and it would be in the way of another try.
+                    let rest = match hub.send("DELETE", &at, None) {
+                        Ok(_) => "nothing was published".to_string(),
+                        Err(_) => format!(
+                            "it is still there as a draft; remove it with fit release delete {tag}"
+                        ),
+                    };
+                    let message = format!("{}; {rest}", e.message);
+                    return Err(Error::new(e.code, message).with(e.details));
+                }
                 release = if draft {
                     hub.get(&at)?
                 } else {
@@ -270,7 +293,11 @@ pub fn run(repo: Option<&Repo>, cwd: &Path, args: Release) -> Result<Report> {
                         format!("{} already exists", path.display()),
                     ));
                 }
-                hub.download(str_of(&asset["url"]), &path)?;
+                // Under another name until it is complete, or a file that was cut
+                // off could be taken for the real one, and be in the way next time.
+                let part = dir.join(format!(".{name}.{}.part", std::process::id()));
+                hub.download(str_of(&asset["url"]), &part)?;
+                std::fs::rename(&part, &path)?;
                 saved.push(path);
             }
             let text = format!("saved {} files in {}", saved.len(), dir.display());

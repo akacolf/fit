@@ -323,7 +323,12 @@ impl Git {
 
     /// Resolve a revision to a full commit id.
     pub fn commit_id(&self, rev: &str) -> Result<String> {
-        let spec = format!("{rev}^{{commit}}");
+        // In `:/text`, all that follows is searched for, and only commits are found.
+        let spec = if rev.starts_with(":/") {
+            rev.to_string()
+        } else {
+            format!("{rev}^{{commit}}")
+        };
         if let Some(id) = self.fast(|r| Ok(r.revparse_single(&spec)?.id().to_string())) {
             return Ok(id);
         }

@@ -2,9 +2,11 @@
 # Stands in for curl in tests/github.rs. It is a file of its own, and not written
 # by the tests, because a file that was just written can be too busy to run.
 #
+# With "$FAKE/down <name>" there, the connection breaks after half an answer.
 # Answers come from "$FAKE/<method> <path>", or for GraphQL "$FAKE/<operation>":
 # the status on the first line, then the body. If "<name>.2" exists, it is the
-# answer from the second time on. Every request is added to "$FAKE/log".
+# answer to the second time, and so on; the last one there is stays. Every request
+# is added to "$FAKE/log".
 set -eu
 out=
 while [ $# -gt 0 ]; do
@@ -34,12 +36,19 @@ if [ "$path" = graphql ]; then
 fi
 printf '%s\t%s\n' "$name" "$body" >> "$FAKE/log"
 answer="$FAKE/$name"
-if [ -e "$answer.2" ]; then
-    if [ -e "$answer.seen" ]; then answer="$answer.2"; else : > "$answer.seen"; fi
-fi
+times=$(cut -f 1 "$FAKE/log" | grep -cxF "$name")
+while [ "$times" -gt 1 ]; do
+    if [ -e "$answer.$times" ]; then answer="$answer.$times"; break; fi
+    times=$((times - 1))
+done
 if [ ! -e "$answer" ]; then
     printf '{"message":"Not Found"}\n404'
     exit
+fi
+if [ -e "$FAKE/down $name" ]; then
+    [ -z "$out" ] || echo half > "$out"
+    echo "connection reset" >&2
+    exit 56
 fi
 if [ -n "$out" ]; then
     sed 1d "$answer" > "$out"

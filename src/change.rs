@@ -4,11 +4,12 @@
 //! the result into a commit.
 
 use crate::commands::{Report, report, short};
-use crate::conflicts::{INCOMING, WORKSPACE, settle, versions};
+use crate::conflicts::{Choice, INCOMING, WORKSPACE, settle, versions};
 use crate::error::{Error, Result};
 use crate::git::{By, Git};
 use crate::repo::{Kind, Meta, Repo, Workspace};
 use serde_json::json;
+use std::path::{Component, Path};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Way {
@@ -23,12 +24,12 @@ pub fn transfer(
     ws: &Workspace,
     way: Way,
     commits: &[String],
-    resolved: &[String],
+    choice: &Choice,
 ) -> Result<Report> {
-    if commits.len() > 1 && !resolved.is_empty() {
+    if commits.len() > 1 && !choice.is_empty() {
         return Err(Error::new(
             "bad_arguments",
-            "--resolved is about a single commit; give them one by one",
+            "--resolved and --delete are about a single commit; give them one by one",
         ));
     }
     let (verb, code) = match way {
@@ -54,7 +55,7 @@ pub fn transfer(
         let ours = repo.as_change(&tree, &root)?;
         let theirs = repo.as_change(&to, &root)?;
         let merge = repo.git.merge(&ours, &theirs)?;
-        tree = match settle(repo, ws, &merge, &tree, resolved, true)? {
+        tree = match settle(repo, ws, &merge, &tree, choice, true)? {
             Ok(tree) => tree,
             Err(open) => {
                 let (mut files, _) = versions(repo, (&ours, WORKSPACE), (&theirs, INCOMING))?;
@@ -117,6 +118,26 @@ pub fn transfer(
     )
 }
 
+/// A path as git has it, from the top of the workspace. Empty for all of it.
+fn from_top(ws: &Workspace, given: &str) -> Result<String> {
+    let path = Path::new(given);
+    let inside = path.strip_prefix(&ws.path).unwrap_or(path);
+    let mut parts = Vec::new();
+    for part in inside.components() {
+        match part {
+            Component::Normal(name) => parts.push(name.to_string_lossy()),
+            Component::CurDir => {}
+            _ => {
+                return Err(Error::new(
+                    "unknown_file",
+                    format!("nothing was changed: {given} is not in the workspace"),
+                ));
+            }
+        }
+    }
+    Ok(parts.join("/"))
+}
+
 /// Give files or directories the contents they have elsewhere in history.
 pub fn restore(
     repo: &Repo,
@@ -132,7 +153,7 @@ pub fn restore(
     };
     let mut updates = Vec::new();
     for path in paths {
-        let path = path.trim_end_matches('/');
+        let path = &from_top(ws, path)?;
         let old = repo.git.files_under(&head.tree, path)?;
         let new = repo.git.files_under(&source, path)?;
         if old.is_empty() && new.is_empty() {

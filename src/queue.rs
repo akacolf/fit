@@ -673,7 +673,8 @@ fn renew(dir: &Path, now: SystemTime) -> Result<()> {
     Ok(())
 }
 
-fn remove(repo: &Repo, path: &Path) {
+/// Remove a checkout that is only used once, with its lock.
+pub fn remove(repo: &Repo, path: &Path) {
     let shown = path.to_string_lossy();
     let args = ["worktree", "remove", "--force", "--force", "--", &shown];
     if repo.git.run(&args).is_err() {

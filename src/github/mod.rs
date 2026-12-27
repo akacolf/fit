@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// Which repository on GitHub a command is about.
 #[derive(Args)]
@@ -138,6 +139,9 @@ impl Site {
         self.host == other.host && self.full().eq_ignore_ascii_case(&other.full())
     }
 }
+
+/// How often to ask at most.
+const TRIES: usize = 3;
 
 /// What a request sends.
 enum Payload<'a> {
@@ -324,12 +328,39 @@ impl Hub {
         ))
     }
 
+    /// Ask, and if that does not change anything, ask again after trouble that may
+    /// pass. curl could do this too, but then the answers of all tries would come
+    /// out as one.
     fn request(
         &self,
         method: &str,
         url: &str,
         accept: &str,
         payload: Payload,
+        save_as: Option<&Path>,
+    ) -> Result<Vec<u8>> {
+        let mut pause = Duration::from_secs(1);
+        for _ in 1..TRIES {
+            let answer = self.request_once(method, url, accept, &payload, save_as);
+            let passing = answer.as_ref().is_err_and(|e| {
+                e.code == "remote_failed"
+                    || matches!(e.details["status"].as_u64(), Some(500 | 502 | 503 | 504))
+            });
+            if method != "GET" || !passing {
+                return answer;
+            }
+            std::thread::sleep(pause);
+            pause *= 2;
+        }
+        self.request_once(method, url, accept, &payload, save_as)
+    }
+
+    fn request_once(
+        &self,
+        method: &str,
+        url: &str,
+        accept: &str,
+        payload: &Payload,
         save_as: Option<&Path>,
     ) -> Result<Vec<u8>> {
         let mut config = String::new();
@@ -368,10 +399,6 @@ impl Hub {
         if !moves_files {
             cmd.args(["--max-time", "120"]);
         }
-        if method == "GET" {
-            // Anything else might be done twice.
-            cmd.args(["--retry", "3"]);
-        }
         if let Some(path) = save_as {
             cmd.arg("--output").arg(path);
         }
@@ -390,6 +417,9 @@ impl Hub {
             .write_all(config.as_bytes());
         let out = child.wait_with_output()?;
         if !out.status.success() {
+            if let Some(path) = save_as {
+                let _ = std::fs::remove_file(path);
+            }
             return Err(Error::new(
                 "remote_failed",
                 format!(

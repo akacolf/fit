@@ -1,7 +1,7 @@
 //! Merging one branch into another, also when they conflict.
 
 use crate::commands::{Report, report, short};
-use crate::conflicts::settle;
+use crate::conflicts::{Choice, settle};
 use crate::error::{Error, Result};
 use crate::git::Git;
 use crate::remote::{branch_or_default, combine};
@@ -15,8 +15,7 @@ pub struct Args {
     pub message: Option<String>,
     /// The tip of the branch that the conflicts were looked at with.
     pub at: Option<String>,
-    /// Files to take from the workspace.
-    pub resolved: Vec<String>,
+    pub choice: Choice,
     pub workspace: Option<Workspace>,
 }
 
@@ -29,7 +28,7 @@ pub fn merge(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
     let theirs = Git::at(&repo.cwd_top).commit_id(&args.from)?;
     // The workspace first, then the repo: that is the order of locks.
     let mine = match &args.workspace {
-        Some(ws) if !args.resolved.is_empty() => {
+        Some(ws) if !args.choice.is_empty() => {
             let lock = repo.lock(&ws.name)?;
             Some((ws, repo.autosave(ws)?.0.tree, lock))
         }
@@ -69,7 +68,7 @@ pub fn merge(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
         None => format!("Merge {} into {branch}\n", args.from),
     };
     let done = combine(repo, &branch, &tip, &theirs, &message, |m| match &mine {
-        Some((ws, tree, _)) => settle(repo, ws, m, tree, &args.resolved, false),
+        Some((ws, tree, _)) => settle(repo, ws, m, tree, &args.choice, false),
         None if m.conflicts.is_empty() => Ok(Ok(m.tree.clone())),
         None => Ok(Err(m.conflicts.clone())),
     })?;

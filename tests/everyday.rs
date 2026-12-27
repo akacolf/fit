@@ -122,6 +122,10 @@ fn a_repository_can_be_started_and_cloned() {
     write(&dir.join("new"), ".gitignore", "secret\n");
     write(&dir.join("new"), "secret", "s");
     write(&dir.join("new"), "f.txt", "f");
+    write(&dir.join("new"), ".env", "KEY=1");
+    let json = fit_err(dir, &["init", "new"], "likely_secrets");
+    assert_eq!(json["error"]["details"]["files"], json!([".env"]));
+    write(&dir.join("new"), ".gitignore", "secret\n.env\n");
     let out = fit(dir, &["init", "new"]);
     assert_eq!((&out["branch"], &out["files"]), (&"main".into(), &2.into()));
     assert_eq!(fit(dir, &["init", "new"])["created"], false);
@@ -705,4 +709,226 @@ fn bisect_finds_the_commit_to_blame() {
     );
     assert_eq!(git(&s.repo, &["worktree", "list"]).lines().count(), 1);
     assert_eq!(git(&s.repo, &["for-each-ref", "refs/bisect"]), "");
+}
+
+/// `f.txt` is edited on both sides, and renamed to `g.txt` on `side`.
+fn renamed_and_edited(s: &Sandbox) {
+    let lines = |five: &str| format!("1\n2\n3\n4\n{five}\n6\n7\n8\n9\n10\n");
+    commit(&s.repo, "f.txt", &lines("5"));
+    git(&s.repo, &["checkout", "-q", "-b", "side"]);
+    git(&s.repo, &["mv", "f.txt", "g.txt"]);
+    commit(&s.repo, "g.txt", &lines("side"));
+    git(&s.repo, &["checkout", "-q", "main"]);
+    commit(&s.repo, "f.txt", &lines("main"));
+}
+
+#[test]
+fn a_file_is_only_left_out_of_a_merge_on_request() {
+    let s = Sandbox::new();
+    renamed_and_edited(&s);
+    let tip = git(&s.repo, &["rev-parse", "main"]);
+    let ws = s.spawn("one");
+    let settle = |how: &str| ["merge", "side", "--at", &tip, how, "g.txt"].map(String::from);
+    let run = |args: [String; 6]| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        raw(&ws, &args).1
+    };
+    assert_eq!(run(settle("--resolved"))["error"]["code"], "missing_file");
+    assert_eq!(git(&s.repo, &["rev-parse", "main"]), tip);
+    write(&ws, "g.txt", "both\n");
+    assert_eq!(run(settle("--resolved"))["result"], "merged");
+    assert_eq!(read(&s.repo, "g.txt"), "both\n");
+    assert!(!s.repo.join("f.txt").exists());
+
+    git(&s.repo, &["reset", "-q", "--hard", &tip]);
+    assert_eq!(run(settle("--delete"))["result"], "merged");
+    assert!(!s.repo.join("g.txt").exists() && !s.repo.join("f.txt").exists());
+    fit_err(
+        &ws,
+        &["merge", "side", "--resolved", "g.txt"],
+        "bad_arguments",
+    );
+}
+
+#[test]
+fn a_file_is_only_left_out_of_a_pick_on_request() {
+    let s = Sandbox::new();
+    git(&s.repo, &["checkout", "-q", "-b", "side"]);
+    let id = commit(&s.repo, "b.txt", "theirs\n");
+    git(&s.repo, &["checkout", "-q", "main"]);
+    let ws = s.spawn("one");
+    fs::remove_file(ws.join("b.txt")).unwrap();
+    fit_err(&ws, &["pick", &id], "pick_conflict");
+    fit_err(&ws, &["pick", &id, "--resolved", "b.txt"], "missing_file");
+    assert_eq!(
+        fit(&ws, &["pick", &id, "--delete", "b.txt"])["changed"],
+        false
+    );
+    assert!(!ws.join("b.txt").exists());
+}
+
+#[test]
+fn binary_files_and_directories_in_the_way_are_not_guessed_at() {
+    let s = Sandbox::new();
+    git(&s.repo, &["checkout", "-q", "-b", "side"]);
+    fs::write(s.repo.join("b.txt"), [0, 1, 2]).unwrap();
+    git(&s.repo, &["commit", "-qam", "binary"]);
+    git(&s.repo, &["checkout", "-q", "main"]);
+    let at = commit(&s.repo, "b.txt", "ours\n");
+    let ws = s.spawn("one");
+    let shown = fit(&ws, &["conflicts", "--with", "side"]);
+    assert_eq!(
+        (&shown["files"][0]["binary"], &shown["files"][0]["merged"]),
+        (&true.into(), &Value::Null)
+    );
+    fs::write(ws.join("b.txt"), [0, 9]).unwrap();
+    fit(&ws, &["merge", "side", "--at", &at, "--resolved", "b.txt"]);
+    assert_eq!(fs::read(s.repo.join("b.txt")).unwrap(), [0, 9]);
+
+    git(&s.repo, &["checkout", "-q", "-b", "dir"]);
+    git(&s.repo, &["rm", "-q", "a.txt"]);
+    fs::create_dir(s.repo.join("a.txt")).unwrap();
+    commit(&s.repo, "a.txt/x", "x\n");
+    git(&s.repo, &["checkout", "-q", "main"]);
+    let at = commit(&s.repo, "a.txt", "edited\n");
+    fit(&ws, &["sync"]);
+    let shown = fit(&ws, &["conflicts", "--with", "dir"]);
+    assert_eq!(shown["files"][0]["file_and_directory"], true);
+    let args = ["merge", "dir", "--at", &at, "--resolved", "a.txt"];
+    fit_err(&ws, &args, "file_and_directory");
+    assert_eq!(git(&s.repo, &["rev-parse", "main"]), at);
+}
+
+#[test]
+fn paths_to_restore_can_be_written_in_any_way() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    let full = ws.join("b.txt");
+    for path in ["./b.txt", ".", full.to_str().unwrap(), "a.txt/../b.txt"] {
+        write(&ws, "b.txt", "changed\n");
+        if path.contains("..") {
+            fit_err(&ws, &["restore", path], "unknown_file");
+        } else {
+            assert_eq!(
+                fit(&ws, &["restore", path])["files"],
+                json!(["b.txt"]),
+                "{path}"
+            );
+        }
+    }
+    // A directory where there was a file, and the reverse.
+    fit(&ws, &["restore", "."]);
+    fs::remove_file(ws.join("b.txt")).unwrap();
+    fs::create_dir(ws.join("b.txt")).unwrap();
+    write(&ws, "b.txt/x", "x\n");
+    let with_dir = fit(&ws, &["checkpoint"])["checkpoint"]["id"].clone();
+    fit(&ws, &["restore", "b.txt"]);
+    assert_eq!(read(&ws, "b.txt"), "b\n");
+    fit(
+        &ws,
+        &["restore", "b.txt/x", "--from", with_dir.as_str().unwrap()],
+    );
+    assert_eq!(read(&ws, "b.txt/x"), "x\n");
+}
+
+#[test]
+fn commits_can_be_found_by_their_message() {
+    let s = Sandbox::new();
+    git(&s.repo, &["commit", "-q", "--allow-empty", "-m", "fix: x"]);
+    let id = git(&s.repo, &["rev-parse", "HEAD"]);
+    commit(&s.repo, "c.txt", "c\n");
+    assert_eq!(
+        fit(&s.repo, &["show", "HEAD^{/fix: x}"])["commit"]["id"],
+        id
+    );
+    assert_eq!(fit(&s.repo, &["show", ":/fix"])["commit"]["id"], id);
+    assert_eq!(
+        fit(&s.repo, &["show", "HEAD^{/fix: x}:b.txt"])["content"],
+        "b\n"
+    );
+    fit_err(&s.repo, &["show", ":b.txt"], "unknown_revision");
+}
+
+#[test]
+fn a_tag_without_a_message_needs_no_signature() {
+    let s = Sandbox::new();
+    git(&s.repo, &["config", "tag.gpgSign", "true"]);
+    fit(&s.repo, &["tag", "light"]);
+    assert_eq!(fit(&s.repo, &["tag"])["tags"][0]["annotated"], false);
+}
+
+#[test]
+fn git_elsewhere_saves_what_is_there() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "a.txt", "precious\n");
+    // From the main working tree, about the workspace.
+    fit(
+        &s.repo,
+        &["git", "-C", ws.to_str().unwrap(), "reset", "--hard"],
+    );
+    fit(&ws, &["undo"]);
+    assert_eq!(read(&ws, "a.txt"), "precious\n");
+    // A working tree that fit does not know.
+    let other = s.repo.with_file_name("other");
+    git(
+        &s.repo,
+        &["worktree", "add", "-q", "--detach", other.to_str().unwrap()],
+    );
+    let out = fit(&other, &["git", "reset", "--hard"]);
+    assert_eq!(out["saved"], Value::Null);
+    assert!(out["warning"].as_str().unwrap().contains("not look after"));
+}
+
+#[test]
+fn a_shallow_clone_is_not_mistaken_for_the_whole() {
+    let s = Sandbox::new();
+    commit(&s.repo, "c.txt", "c\n");
+    let from = format!("file://{}", s.repo.display());
+    let dir = s.repo.parent().unwrap();
+    fit(dir, &["clone", &from, "copy", "--depth", "1"]);
+    let ws = fit(&dir.join("copy"), &["spawn", "one"]);
+    let ws = PathBuf::from(ws["workspace"]["path"].as_str().unwrap());
+    fit_err(&ws, &["revert", "HEAD"], "shallow_clone");
+    assert_eq!(read(&ws, "a.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+}
+
+#[test]
+fn bisect_copes_with_commands_that_misbehave() {
+    let s = Sandbox::new();
+    let good = git(&s.repo, &["rev-parse", "main"]);
+    let ids: Vec<String> = (0..6)
+        .map(|i| commit(&s.repo, "n.txt", &format!("{i}\n")))
+        .collect();
+    fs::create_dir(s.repo.join("cache")).unwrap();
+    write(&s.repo, "cache/tool", "");
+    // It changes files that git knows, leaves others, needs a warm path, and cannot
+    // tell for one of the commits.
+    let run = "test -e cache/tool || exit 126; test ! -e left || exit 126; n=$(cat n.txt || echo 0); \
+               echo x > n.txt; echo x > a.txt; touch left; test $n != 2 || exit 125; test $n -lt 4";
+    let bisect = |run: &str, more: &[&str]| {
+        let mut args = vec!["bisect", "--good", &good, "--run", run];
+        args.extend(more);
+        raw(&s.repo, &args).1
+    };
+    // As left by a fit that was killed.
+    let home = s.repo.with_file_name("proj.fit");
+    let old = home.join("_bisect-1");
+    git(
+        &s.repo,
+        &["worktree", "add", "-q", "--detach", old.to_str().unwrap()],
+    );
+    let out = bisect(run, &["--warm", "cache"]);
+    assert_eq!(out["first_bad"], ids[4], "{out}");
+    assert!(!home.exists());
+
+    let out = bisect(
+        "test ! -e n.txt || { test $(cat n.txt) -eq 5 && exit 1; exit 125; }",
+        &[],
+    );
+    assert_eq!(out["error"]["code"], "bisect_failed", "{out}");
+    let out = bisect("sleep 60", &["--timeout", "1"]);
+    assert_eq!(out["error"]["code"], "bisect_failed", "{out}");
+    assert_eq!(git(&s.repo, &["for-each-ref", "refs/bisect"]), "");
+    assert_eq!(git(&s.repo, &["worktree", "list"]).lines().count(), 1);
 }

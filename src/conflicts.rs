@@ -200,21 +200,42 @@ fn take(repo: &Repo, merged: &str, mine: &str, file: &str) -> Result<Vec<u8>> {
     Ok(update)
 }
 
-/// Settle a merge that was tried, by taking the version in the workspace's files
-/// `mine` of everything in `resolved`. What is still open is returned as an error.
-/// `own` tells that `mine` is itself a side of the merge.
+/// How conflicts were settled by hand.
+#[derive(clap::Args)]
+pub struct Choice {
+    /// Take the workspace's version of this file, which you have merged by hand
+    #[arg(long, value_name = "FILE", num_args = 1..)]
+    pub resolved: Vec<String>,
+    /// Settle the conflict in this file by leaving the file out
+    #[arg(long, value_name = "FILE", num_args = 1..)]
+    pub delete: Vec<String>,
+}
+
+impl Choice {
+    pub fn is_empty(&self) -> bool {
+        self.resolved.is_empty() && self.delete.is_empty()
+    }
+
+    fn files(&self) -> impl Iterator<Item = &String> {
+        self.resolved.iter().chain(&self.delete)
+    }
+}
+
+/// Settle a merge that was tried, taking what `choice` names from the workspace's
+/// files `mine`. What is still open is returned as an error. `own` tells that
+/// `mine` is itself a side of the merge.
 pub fn settle(
     repo: &Repo,
     ws: &Workspace,
     merge: &Merge,
     mine: &str,
-    resolved: &[String],
+    choice: &Choice,
     own: bool,
 ) -> Result<Settled<String>> {
     let open: Vec<String> = merge
         .conflicts
         .iter()
-        .filter(|f| !resolved.contains(f))
+        .filter(|f| !choice.files().any(|named| named == *f))
         .cloned()
         .collect();
     if !open.is_empty() {
@@ -223,18 +244,33 @@ pub fn settle(
     // Taking the workspace's version of any other file would undo a side of it. In
     // the workspace's own files, writing the merged version can end the conflict.
     let mistake = |f: &&String| !own && !merge.conflicts.contains(f);
-    if let Some(file) = resolved.iter().find(mistake) {
+    if let Some(file) = choice.files().find(mistake) {
         return Err(
             Error::new("not_in_conflict", format!("{file} is not in conflict"))
                 .with(json!({ "conflicts": merge.conflicts })),
         );
     }
-    if resolved.is_empty() {
+    if choice.is_empty() {
         return Ok(Ok(merge.tree.clone()));
     }
     let mut updates = Vec::new();
-    for file in resolved {
+    for file in &choice.resolved {
+        // It may be missing because the other side renamed or added it, and then
+        // nobody has decided to delete it.
+        if repo.git.entry(mine, file)?.is_none() {
+            return Err(Error::new(
+                "missing_file",
+                format!(
+                    "nothing was changed: the workspace has no {file}; write the merged version \
+                     there first, or leave the file out with --delete {file}"
+                ),
+            ));
+        }
         updates.extend(take(repo, &merge.tree, mine, file)?);
+    }
+    for file in &choice.delete {
+        let none = "0".repeat(merge.tree.len());
+        updates.extend(format!("0 {none}\t{file}\0").bytes());
     }
     Ok(Ok(repo.edit_tree(ws, &merge.tree, &updates)?))
 }

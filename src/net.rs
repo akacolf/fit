@@ -338,8 +338,8 @@ fn push_here(
         }
         (None, _) => there.find_reference(name)?.delete()?,
     }
-    hooks::run(&there, "post-receive", &[], &line)?;
-    hooks::run(&there, "post-update", &[name], "")?;
+    hooks::tell(&there, "post-receive", &[], &line);
+    hooks::tell(&there, "post-update", &[name], "");
     Ok(true)
 }
 
@@ -452,5 +452,6 @@ fn fill(url: &str, path: &Path, branch: Option<&str>, depth: i32) -> Result<()> 
     files::fill(&r, commit, &[])?;
     let new = commit.to_string();
     let nothing = "0".repeat(new.len());
-    hooks::run(&r, "post-checkout", &[&nothing, &new, "1"], "").map(drop)
+    hooks::tell(&r, "post-checkout", &[&nothing, &new, "1"], "");
+    Ok(())
 }

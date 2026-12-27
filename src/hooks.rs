@@ -43,6 +43,14 @@ pub fn run(repo: &Repository, name: &str, args: &[&str], input: &str) -> Result<
     call(repo, &hook, args, input, None, false).map(|(passed, _)| passed)
 }
 
+/// Run a hook that is only told what was done. Like git, go on if it cannot run: failing now
+/// would say that nothing was done.
+pub fn tell(repo: &Repository, name: &str, args: &[&str], input: &str) {
+    if let Err(e) = run(repo, name, args, input) {
+        eprintln!("warning: {}", e.message);
+    }
+}
+
 /// Run a hook, and also return what it said.
 pub fn ask(repo: &Repository, name: &str, args: &[&str], input: &str) -> Result<(bool, String)> {
     let Some(hook) = find(repo, name) else {
@@ -168,7 +176,7 @@ pub fn around_refs<T>(
         .map(|(name, old, new)| format!("{old} {new} {name}\n"))
         .collect();
     if !run(repo, name, &["prepared"], &lines)? {
-        run(repo, name, &["aborted"], &lines)?;
+        tell(repo, name, &["aborted"], &lines);
         return Err(Error::new(
             "hook_failed",
             "the hook reference-transaction did not allow the change",
@@ -176,6 +184,6 @@ pub fn around_refs<T>(
     }
     let done = change();
     let state = if done.is_ok() { "committed" } else { "aborted" };
-    run(repo, name, &[state], &lines)?;
+    tell(repo, name, &[state], &lines);
     done
 }

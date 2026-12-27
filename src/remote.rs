@@ -173,6 +173,23 @@ pub fn list_branches(repo: &Repo) -> Result<Report> {
 }
 
 fn tracked(repo: &Repo, remote: &str) -> Result<BTreeMap<String, String>> {
+    let found = repo.git.fast(|r| {
+        let mut all = BTreeMap::new();
+        for reference in r.references_glob(&format!("refs/remotes/{remote}/*"))? {
+            let reference = reference?;
+            let id = reference.resolve()?.target();
+            let name = reference.name()?.strip_prefix("refs/remotes/");
+            let (Some(id), Some(name)) = (id, name) else {
+                return Err(git2::Error::from_str("not an ordinary ref"));
+            };
+            all.insert(name.to_string(), id.to_string());
+        }
+        all.remove(&format!("{remote}/HEAD"));
+        Ok(all)
+    });
+    if let Some(all) = found {
+        return Ok(all);
+    }
     let out = repo.git.run(&[
         "for-each-ref",
         "--format=%(refname:strip=2)%09%(objectname)",

@@ -4,7 +4,7 @@
 //! next to the directories that lead to a chosen one, and all below that are there.
 
 use crate::error::{Error, Result};
-use git2::Repository;
+use crate::store::{self, Repository};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -132,7 +132,7 @@ impl Sparse {
 
 /// Have all directories again, without touching the files yet.
 pub fn everything(repo: &Repository) -> Result<()> {
-    let mut own = git2::Config::open(&repo.path().join("config.worktree"))?;
+    let mut own = store::Config::open(&repo.path().join("config.worktree"))?;
     own.set_bool("core.sparseCheckout", false)?;
     Ok(())
 }
@@ -142,12 +142,12 @@ pub fn choose(repo: &Repository, dirs: &[String]) -> Result<()> {
     // This setting must not reach the other working trees, so they need files of their
     // own for settings, and the ones that are only about the main one have to move there.
     let common = repo.commondir().join("config");
-    let mut shared = git2::Config::open(&common)?;
+    let mut shared = store::Config::open(&common)?;
     if !shared
         .get_bool("extensions.worktreeconfig")
         .unwrap_or(false)
     {
-        let mut main = git2::Config::open(&repo.commondir().join("config.worktree"))?;
+        let mut main = store::Config::open(&repo.commondir().join("config.worktree"))?;
         if shared.get_bool("core.bare").unwrap_or(false) {
             main.set_bool("core.bare", true)?;
             shared.remove("core.bare")?;
@@ -158,7 +158,7 @@ pub fn choose(repo: &Repository, dirs: &[String]) -> Result<()> {
         }
         shared.set_bool("extensions.worktreeConfig", true)?;
     }
-    let mut own = git2::Config::open(&repo.path().join("config.worktree"))?;
+    let mut own = store::Config::open(&repo.path().join("config.worktree"))?;
     own.set_bool("core.sparseCheckout", true)?;
     own.set_bool("core.sparseCheckoutCone", true)?;
     fs::create_dir_all(repo.path().join("info"))?;

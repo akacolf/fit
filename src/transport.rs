@@ -5,7 +5,10 @@
 
 use crate::credential::{Address, Login, logins, settings};
 use crate::git::{Git, text};
-use git2::transport::{Service, SmartSubtransport, SmartSubtransportStream, Transport};
+use crate::store::{
+    self,
+    transport::{Service, SmartSubtransport, SmartSubtransportStream, Transport},
+};
 use std::fs::{File, OpenOptions};
 use std::io::{Error as IoError, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -15,10 +18,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
 type Stream = Box<dyn SmartSubtransportStream>;
-type GitResult<T> = std::result::Result<T, git2::Error>;
+type GitResult<T> = std::result::Result<T, store::Error>;
 
-fn failed(why: impl AsRef<str>) -> git2::Error {
-    git2::Error::from_str(why.as_ref())
+fn failed(why: impl AsRef<str>) -> store::Error {
+    store::Error::from_str(why.as_ref())
 }
 
 /// Have libgit2 use these. Settings are those of the repository a remote belongs to.
@@ -30,13 +33,13 @@ pub fn register() {
         // SAFETY: only once, before any transport is made.
         unsafe {
             for prefix in ["http", "https"] {
-                let made = git2::transport::register(prefix, move |remote| {
+                let made = store::transport::register(prefix, move |remote| {
                     Transport::smart(remote, true, Http::new(dir()))
                 });
                 made.expect("the prefix is a valid text");
             }
             for prefix in ["ssh", "git+ssh", "ssh+git"] {
-                let made = git2::transport::register(prefix, move |remote| {
+                let made = store::transport::register(prefix, move |remote| {
                     Transport::smart(remote, false, Ssh::new(dir()))
                 });
                 made.expect("the prefix is a valid text");

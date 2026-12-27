@@ -1,0 +1,64 @@
+//! What fit still takes from libgit2, and the only place that names it.
+//!
+//! The rest of fit gets repositories, objects and settings from here. To do without
+//! libgit2 for one of them, put a type of our own in its place, with the same results on
+//! real repositories. The lists below are what is left.
+
+/// Functions that `git2` has no safe version of.
+pub use libgit2_sys as raw;
+
+// Objects and refs.
+pub use git2::{
+    Binding, BranchType, Commit, ObjectFormat, ObjectType, Oid, Repository, RepositoryInitOptions,
+    RepositoryOpenFlags, ResetType, Revwalk, Signature, Sort, Tree,
+};
+
+// The index and the working tree.
+pub use git2::{Index, IndexEntry, IndexTime, Status, StatusOptions};
+
+// Comparing and merging.
+pub use git2::{
+    Delta, Diff, DiffFile, DiffFindOptions, DiffFormat, DiffOptions, DiffStatsFormat,
+    MergeFileInput, MergeFileOptions, MergeOptions, merge_file,
+};
+
+// Settings and errors.
+pub use git2::{Config, ConfigLevel, Error, ErrorCode};
+
+// Remotes.
+pub use git2::{
+    AutotagOption, Direction, FetchOptions, FetchPrune, PackBuilder, PushOptions, Remote,
+    RemoteCallbacks, transport,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    fn check(dir: &Path) {
+        for file in std::fs::read_dir(dir).unwrap() {
+            let path = file.unwrap().path();
+            if path.is_dir() {
+                check(&path);
+                continue;
+            }
+            // The tests of `rules` compare it with libgit2.
+            if path.extension().is_none_or(|e| e != "rs")
+                || path.ends_with("src/store.rs")
+                || path.ends_with("src/rules.rs")
+            {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).unwrap();
+            for name in ["git2::", "libgit2_sys"] {
+                let found = content.lines().position(|line| line.contains(name));
+                assert_eq!(found, None, "{} uses {name}", path.display());
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_else_names_libgit2() {
+        check(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+    }
+}

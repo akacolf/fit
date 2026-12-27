@@ -7,6 +7,7 @@
 use crate::crash::step;
 use crate::error::{Error, Result};
 use crate::git::{By, CHECKPOINT_PREFIX, Expect, Git, Merge, SKIP_WORKTREE, oid, tree_at};
+use crate::store;
 use crate::{files, hooks, worktree};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
@@ -143,7 +144,7 @@ pub struct Repo {
 /// respect. We need it before the first file changes, but libgit2 only takes it when it
 /// writes. So we take it, and have libgit2 write a copy that then replaces the index.
 pub struct SharedIndex {
-    pub repo: git2::Repository,
+    pub repo: store::Repository,
     index: PathBuf,
     copy: PathBuf,
     lock: PathBuf,
@@ -191,7 +192,7 @@ impl SharedIndex {
             other => other?,
         }
         let format = shared.repo.object_format();
-        let mut copy = git2::Index::open_ext(&shared.copy, format)?;
+        let mut copy = store::Index::open_ext(&shared.copy, format)?;
         shared.repo.set_index(&mut copy)?;
         Ok(shared)
     }
@@ -572,7 +573,7 @@ impl Repo {
         }
         let private = private.open()?;
         let mut mine = private.index()?;
-        let absent = |e: &git2::IndexEntry| e.flags_extended & SKIP_WORKTREE != 0;
+        let absent = |e: &store::IndexEntry| e.flags_extended & SKIP_WORKTREE != 0;
         for mut entry in own.index()?.iter() {
             let path = Path::new(OsStr::from_bytes(&entry.path));
             match (absent(&entry), mine.get_path(path, 0)) {
@@ -840,7 +841,7 @@ impl Repo {
         own.set_head_detached(oid(base)?)?;
         // Fit's index knows the size and time of every file. With those, the agent's next
         // `git status` need not read the files.
-        let private = git2::Index::open_ext(&self.index_file(&ws.name), own.object_format())?;
+        let private = store::Index::open_ext(&self.index_file(&ws.name), own.object_format())?;
         files::read_tree(own, &tree_at(own, base)?, Some(&private))?;
         shared.finish()
     }

@@ -11,7 +11,7 @@
 use crate::crash::may_fail;
 use crate::error::Result;
 use crate::git::{Git, index_entry};
-use git2::{IndexEntry, Repository};
+use crate::store::{self, IndexEntry, Repository};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
@@ -69,8 +69,8 @@ impl Plan {
 }
 
 impl Source {
-    fn read(repo: &Repository, commit: &str) -> std::result::Result<Self, git2::Error> {
-        let odd = |why: &str| git2::Error::from_str(why);
+    fn read(repo: &Repository, commit: &str) -> std::result::Result<Self, store::Error> {
+        let odd = |why: &str| store::Error::from_str(why);
         let root = repo.workdir().ok_or_else(|| odd("bare"))?.to_path_buf();
         // Before reading the index: a newer one would vouch for files that this one
         // has not seen.
@@ -83,7 +83,7 @@ impl Source {
         if repo.config()?.get_bool("core.sparsecheckout") == Ok(true) {
             return Err(odd("sparse"));
         }
-        let tree = repo.find_commit(git2::Oid::from_str(commit)?)?.tree()?;
+        let tree = repo.find_commit(store::Oid::from_str(commit)?)?.tree()?;
         // Whatever differs is left to git, which here means: is not known.
         let mut differs = HashSet::new();
         for delta in repo

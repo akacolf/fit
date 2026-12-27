@@ -6,12 +6,12 @@
 
 use crate::crash::note;
 use crate::error::{Error, Result};
-use crate::{files, filter, hooks, sign};
-use git2::{
-    Binding, BranchType, Commit, Diff, DiffFindOptions, DiffFormat, DiffOptions, DiffStatsFormat,
-    Index, IndexEntry, IndexTime, MergeFileInput, MergeFileOptions, MergeOptions, ObjectFormat,
-    ObjectType, Oid, Repository, RepositoryOpenFlags, Signature, Tree,
+use crate::store::{
+    self, Binding, BranchType, Commit, Diff, DiffFindOptions, DiffFormat, DiffOptions,
+    DiffStatsFormat, Index, IndexEntry, IndexTime, MergeFileInput, MergeFileOptions, MergeOptions,
+    ObjectFormat, ObjectType, Oid, Repository, RepositoryOpenFlags, Signature, Tree,
 };
+use crate::{files, filter, hooks, sign};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, OsStr, c_char};
 use std::fs::{File, Metadata};
@@ -99,7 +99,7 @@ struct Merged {
 
 pub const SKIP_WORKTREE: u16 = 1 << 14;
 
-pub fn raw_repo(repo: &Repository) -> *mut libgit2_sys::git_repository {
+pub fn raw_repo(repo: &Repository) -> *mut store::raw::git_repository {
     repo.raw()
 }
 
@@ -165,10 +165,10 @@ impl Git {
         let repo =
             Repository::open_ext(&self.dir, RepositoryOpenFlags::FROM_ENV, none).map_err(|e| {
                 match e.code() {
-                    git2::ErrorCode::NotFound => {
+                    store::ErrorCode::NotFound => {
                         Error::new("not_a_repo", "not inside a git working tree")
                     }
-                    git2::ErrorCode::Owner => Error::new(
+                    store::ErrorCode::Owner => Error::new(
                         "unsafe_repo",
                         format!(
                             "{}; if you trust it: fit config --global safe.directory <path>",
@@ -204,7 +204,7 @@ impl Git {
     /// Like `with`, if the reason why it failed does not matter.
     pub fn fast<T>(
         &self,
-        f: impl FnOnce(&Repository) -> std::result::Result<T, git2::Error>,
+        f: impl FnOnce(&Repository) -> std::result::Result<T, store::Error>,
     ) -> Option<T> {
         self.with(|r| Ok(f(r)?)).ok()
     }
@@ -225,7 +225,7 @@ impl Git {
     }
 
     fn all_config(&self) -> Result<BTreeMap<String, String>> {
-        let read = |config: git2::Config| {
+        let read = |config: store::Config| {
             let mut all = BTreeMap::new();
             config.entries(None)?.for_each(|entry| {
                 all.insert(lossy(entry.name_bytes()), lossy(entry.value_bytes()));
@@ -360,7 +360,7 @@ impl Git {
     pub fn delete_ref(&self, name: &str, expect: Option<&str>) -> Result<()> {
         self.with(|r| {
             let mut found = match r.find_reference(name) {
-                Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(()),
+                Err(e) if e.code() == store::ErrorCode::NotFound => return Ok(()),
                 other => other?,
             };
             let old = found.target().map_or(String::new(), |id| id.to_string());
@@ -501,7 +501,7 @@ impl Git {
             let name = r.branch_upstream_name(&format!("refs/heads/{branch}"))?;
             name.as_str()
                 .map(String::from)
-                .map_err(|e| git2::Error::from_str(&e.to_string()))
+                .map_err(|e| store::Error::from_str(&e.to_string()))
         })
     }
 
@@ -518,7 +518,7 @@ impl Git {
             let found = tree_at(r, tree)?.get_path(Path::new(path.trim_end_matches('/')));
             match found {
                 Ok(e) => Ok(Some((mode(e.filemode_raw() as u32), e.id().to_string()))),
-                Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
+                Err(e) if e.code() == store::ErrorCode::NotFound => Ok(None),
                 Err(e) => Err(e.into()),
             }
         })
@@ -568,7 +568,7 @@ impl Git {
                     all.push((mode, e.id().to_string(), path.to_string()));
                     Ok(())
                 }
-                Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(()),
+                Err(e) if e.code() == store::ErrorCode::NotFound => Ok(()),
                 Err(e) => Err(e.into()),
             }
         })?;
@@ -759,7 +759,7 @@ impl Git {
     /// Where a remote is, for fetching or for pushing. `None` if there is no such remote.
     pub fn remote_url(&self, name: &str, push: bool) -> Result<Option<String>> {
         self.with(|r| match r.find_remote(name) {
-            Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
+            Err(e) if e.code() == store::ErrorCode::NotFound => Ok(None),
             Err(e) => Err(e.into()),
             Ok(remote) => {
                 let other = remote.pushurl_bytes().filter(|_| push);
@@ -771,7 +771,7 @@ impl Git {
     /// Change a setting of this repository. Without a value, remove it.
     pub fn set_config(&self, key: &str, value: Option<&str>) -> Result<()> {
         self.with(|r| {
-            let mut config = r.config()?.open_level(git2::ConfigLevel::Local)?;
+            let mut config = r.config()?.open_level(store::ConfigLevel::Local)?;
             set_config(&mut config, key, value)
         })
     }
@@ -888,10 +888,10 @@ pub fn letters(diff: &Diff) -> Result<Vec<(String, String)>> {
         .deltas()
         .filter_map(|d| {
             let letter = match d.status() {
-                git2::Delta::Added => "A",
-                git2::Delta::Deleted => "D",
-                git2::Delta::Typechange => "T",
-                git2::Delta::Renamed => "R",
+                store::Delta::Added => "A",
+                store::Delta::Deleted => "D",
+                store::Delta::Typechange => "T",
+                store::Delta::Renamed => "R",
                 _ => "M",
             };
             let path = d.new_file().path_bytes().or(d.old_file().path_bytes())?;
@@ -934,7 +934,7 @@ fn file_in(commit: &Commit, path: &str) -> Result<Option<Oid>> {
     match commit.tree()?.get_path(Path::new(path)) {
         Ok(e) if e.kind() == Some(ObjectType::Blob) => Ok(Some(e.id())),
         Ok(_) => Ok(None),
-        Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
+        Err(e) if e.code() == store::ErrorCode::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
@@ -947,7 +947,7 @@ fn old_name(r: &Repository, before: &Commit, after: &Commit, path: &str) -> Resu
     ))?;
     Ok(diff
         .deltas()
-        .filter(|d| d.status() == git2::Delta::Renamed)
+        .filter(|d| d.status() == store::Delta::Renamed)
         .find(|d| d.new_file().path_bytes() == Some(path.as_bytes()))
         .and_then(|d| Some(lossy(d.old_file().path_bytes()?))))
 }
@@ -1019,9 +1019,8 @@ struct NameEntry {
 }
 
 unsafe extern "C" {
-    fn git_index_name_entrycount(index: *mut libgit2_sys::git_index) -> usize;
-    fn git_index_name_get_byindex(index: *mut libgit2_sys::git_index, n: usize)
-    -> *const NameEntry;
+    fn git_index_name_entrycount(index: *mut store::raw::git_index) -> usize;
+    fn git_index_name_get_byindex(index: *mut store::raw::git_index, n: usize) -> *const NameEntry;
 }
 
 /// The names of files that conflict and were renamed: in the base, ours and theirs.
@@ -1164,7 +1163,7 @@ fn merge_contents(
         input
     };
     let (old, one, two) = (input(&old), input(&one), input(&two));
-    let merged = git2::merge_file(&old, &one, &two, Some(&mut options))?;
+    let merged = store::merge_file(&old, &one, &two, Some(&mut options))?;
     Ok((r.blob(merged.content())?, mode))
 }
 
@@ -1238,8 +1237,8 @@ fn with_fsync<T>(f: impl FnOnce() -> T) -> T {
         // SAFETY: the option takes one int. libgit2 is initialised, because a
         // repository is open, and the lock above keeps other threads out.
         unsafe {
-            libgit2_sys::git_libgit2_opts(
-                libgit2_sys::GIT_OPT_ENABLE_FSYNC_GITDIR as std::ffi::c_int,
+            store::raw::git_libgit2_opts(
+                store::raw::GIT_OPT_ENABLE_FSYNC_GITDIR as std::ffi::c_int,
                 on,
             )
         };
@@ -1251,9 +1250,9 @@ fn with_fsync<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Replace all values of a setting, or remove it.
-pub fn set_config(config: &mut git2::Config, key: &str, value: Option<&str>) -> Result<()> {
+pub fn set_config(config: &mut store::Config, key: &str, value: Option<&str>) -> Result<()> {
     match config.remove_multivar(key, ".*") {
-        Err(e) if e.code() == git2::ErrorCode::NotFound => {}
+        Err(e) if e.code() == store::ErrorCode::NotFound => {}
         other => other?,
     }
     if let Some(value) = value {
@@ -1264,8 +1263,8 @@ pub fn set_config(config: &mut git2::Config, key: &str, value: Option<&str>) -> 
 
 /// The settings for all repositories, from the files where git looks for them. libgit2
 /// only heeds the variables that name other files when it opens a repository.
-pub fn settings_for_all() -> Result<git2::Config> {
-    use git2::{Config, ConfigLevel};
+pub fn settings_for_all() -> Result<store::Config> {
+    use crate::store::{Config, ConfigLevel};
     let var = |name| std::env::var_os(name).map(PathBuf::from);
     let no_system = std::env::var("GIT_CONFIG_NOSYSTEM")
         .is_ok_and(|v| !matches!(v.to_lowercase().as_str(), "" | "0" | "false" | "no" | "off"));

@@ -2,10 +2,10 @@
 
 use crate::error::{Error, Result};
 use crate::git::{Git, oid};
-use crate::{files, hooks, transport};
-use git2::{
-    AutotagOption, FetchOptions, FetchPrune, Oid, PushOptions, RemoteCallbacks, Repository,
+use crate::store::{
+    self, AutotagOption, FetchOptions, FetchPrune, Oid, PushOptions, RemoteCallbacks, Repository,
 };
+use crate::{files, hooks, transport};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ pub fn fetch(git: &Git, remote: &str, refspecs: &[&str], prune: bool, depth: i32
 /// The same, also over a connection that is open already.
 fn get(
     r: &Repository,
-    remote: &mut git2::Remote,
+    remote: &mut store::Remote,
     refspecs: &[&str],
     prune: bool,
     depth: i32,
@@ -118,7 +118,7 @@ fn copy_history(from: &Path, to: &Repository, depth: i32) -> Result<()> {
     Ok(std::fs::write(file, ends)?)
 }
 
-fn store(pack: &mut git2::PackBuilder, to: &Repository) -> Result<()> {
+fn store(pack: &mut store::PackBuilder, to: &Repository) -> Result<()> {
     if pack.object_count() == 0 {
         return Ok(());
     }
@@ -209,7 +209,7 @@ pub fn push(git: &Git, remote_name: &str, change: &Change) -> Result<bool> {
                 Ok(true) => {}
                 Ok(false) => *same.borrow_mut() = true,
                 Err(e) => {
-                    let error = git2::Error::from_str(&e.message);
+                    let error = store::Error::from_str(&e.message);
                     *refused.borrow_mut() = Some(e);
                     return Err(error);
                 }
@@ -249,9 +249,9 @@ pub fn push(git: &Git, remote_name: &str, change: &Change) -> Result<bool> {
 }
 
 /// Note what a ref of a remote is now, in the refs that fetching from there updates.
-fn track(r: &Repository, remote: &git2::Remote, name: &str, new: Option<Oid>) -> Result<()> {
+fn track(r: &Repository, remote: &store::Remote, name: &str, new: Option<Oid>) -> Result<()> {
     for spec in remote.refspecs() {
-        if spec.direction() != git2::Direction::Fetch || !spec.src_matches(name) {
+        if spec.direction() != store::Direction::Fetch || !spec.src_matches(name) {
             continue;
         }
         let ours = String::from_utf8_lossy(&spec.transform(name)?).into_owned();
@@ -260,7 +260,7 @@ fn track(r: &Repository, remote: &git2::Remote, name: &str, new: Option<Oid>) ->
                 r.reference(&ours, new, true, "update by push")?;
             }
             None => match r.find_reference(&ours) {
-                Err(e) if e.code() == git2::ErrorCode::NotFound => {}
+                Err(e) if e.code() == store::ErrorCode::NotFound => {}
                 other => other?.delete()?,
             },
         }
@@ -373,7 +373,7 @@ pub fn clone(
 }
 
 fn fill(url: &str, path: &Path, branch: Option<&str>, depth: i32) -> Result<()> {
-    let mut options = git2::RepositoryInitOptions::new();
+    let mut options = store::RepositoryInitOptions::new();
     options.external_template(true).no_reinit(true);
     let r = Repository::init_opts(path, &options)?;
     r.remote("origin", url)?;
@@ -382,7 +382,7 @@ fn fill(url: &str, path: &Path, branch: Option<&str>, depth: i32) -> Result<()> 
     let mut remote = r.find_remote("origin")?;
     // It stays open for the fetch below, so that the server is asked only once.
     remote
-        .connect(git2::Direction::Fetch)
+        .connect(store::Direction::Fetch)
         .map_err(unreachable_remote)?;
     let usual = remote.default_branch().ok();
     let usual = usual.and_then(|name| name.as_str().ok().map(String::from));

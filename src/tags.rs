@@ -7,6 +7,7 @@ use crate::net;
 use crate::remote::{REMOTE_LOCK, branch_or_default, pick_remote};
 use crate::repo::Repo;
 use crate::sign;
+use crate::store;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -80,7 +81,7 @@ fn annotate(repo: &Repo, name: &str, commit: &str, message: &str) -> Result<Stri
         if sign::wanted(r, "tag.gpgsign") {
             content += &sign::sign(r, content.as_bytes(), &who)?;
         }
-        let id = r.odb()?.write(git2::ObjectType::Tag, content.as_bytes())?;
+        let id = r.odb()?.write(store::ObjectType::Tag, content.as_bytes())?;
         Ok(id.to_string())
     })
 }

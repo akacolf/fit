@@ -10,7 +10,9 @@ use crate::filter;
 use crate::git::{Git, SKIP_WORKTREE, index_entry, raw_repo};
 use crate::hooks;
 use crate::sparse::Sparse;
-use git2::{Delta, DiffOptions, Index, IndexEntry, IndexTime, ObjectType, Oid, Repository, Tree};
+use crate::store::{
+    self, Delta, DiffOptions, Index, IndexEntry, IndexTime, ObjectType, Oid, Repository, Tree,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, OpenOptions};
@@ -83,7 +85,7 @@ fn changes(repo: &Repository, from: &Tree, to: &Tree) -> Result<Vec<Change>> {
         .filter_map(|d| {
             let (old, new) = (d.old_file(), d.new_file());
             let version =
-                |f: &git2::DiffFile, there: bool| there.then(|| (f.id(), u32::from(f.mode())));
+                |f: &store::DiffFile, there: bool| there.then(|| (f.id(), u32::from(f.mode())));
             Some(Change {
                 path: new.path_bytes().or(old.path_bytes())?.to_vec(),
                 old: version(&old, d.status() != Delta::Added),
@@ -139,10 +141,10 @@ fn id_on_disk(repo: &Repository, full: &Path, path: &[u8]) -> Result<Oid> {
     }
     unsafe extern "C" {
         fn git_repository_hashfile(
-            out: *mut libgit2_sys::git_oid,
-            repo: *mut libgit2_sys::git_repository,
+            out: *mut store::raw::git_oid,
+            repo: *mut store::raw::git_repository,
             path: *const std::ffi::c_char,
-            kind: libgit2_sys::git_object_t,
+            kind: store::raw::git_object_t,
             as_path: *const std::ffi::c_char,
         ) -> std::ffi::c_int;
     }
@@ -151,18 +153,18 @@ fn id_on_disk(repo: &Repository, full: &Path, path: &[u8]) -> Result<Oid> {
     let path = CString::new(path).map_err(bad)?;
     // SAFETY: an id of all zeros is valid, and the strings outlive the call.
     unsafe {
-        let mut out: libgit2_sys::git_oid = std::mem::zeroed();
+        let mut out: store::raw::git_oid = std::mem::zeroed();
         let code = git_repository_hashfile(
             &mut out,
             raw_repo(repo),
             full.as_ptr(),
-            libgit2_sys::GIT_OBJECT_BLOB,
+            store::raw::GIT_OBJECT_BLOB,
             path.as_ptr(),
         );
         if code < 0 {
-            return Err(git2::Error::last_error(code).into());
+            return Err(store::Error::last_error(code).into());
         }
-        Ok(git2::Binding::from_raw(&out as *const _))
+        Ok(store::Binding::from_raw(&out as *const _))
     }
 }
 
@@ -560,7 +562,7 @@ pub fn add_all(repo: &Repository) -> Result<bool> {
             ));
         }
         match index.add_path(path) {
-            Err(e) if e.code() == git2::ErrorCode::NotFound && !top.join(path).exists() => {
+            Err(e) if e.code() == store::ErrorCode::NotFound && !top.join(path).exists() => {
                 // Gone since we looked, as temporary files are.
                 if index.get_path(path, 0).is_some() {
                     index.remove_path(path)?;

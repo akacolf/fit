@@ -6,6 +6,7 @@ use crate::files;
 use crate::git::{By, Expect, Git};
 use crate::net;
 use crate::repo::{Kind, Repo};
+use crate::store;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,9 +43,9 @@ pub fn init(
         );
     }
     if git.open().is_err() {
-        let mut options = git2::RepositoryInitOptions::new();
+        let mut options = store::RepositoryInitOptions::new();
         options.initial_head(branch)?.external_template(true);
-        git2::Repository::init_opts(&dir, &options)?;
+        store::Repository::init_opts(&dir, &options)?;
     }
     let repo = git.open()?;
     // Nothing of this is kept before the index is written.
@@ -179,7 +180,7 @@ pub fn config(
             crate::settings::check_key(key)?;
         }
         if global {
-            crate::git::set_config(&mut git2::Config::open(&global_config()?)?, key, value)?;
+            crate::git::set_config(&mut store::Config::open(&global_config()?)?, key, value)?;
         } else {
             git.set_config(key, value)?;
         }
@@ -192,7 +193,7 @@ pub fn config(
         );
     }
     let found = if global {
-        git2::Config::open(&global_config()?)?.get_string(key).ok()
+        store::Config::open(&global_config()?)?.get_string(key).ok()
     } else {
         git.config(key)?
     };

@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::git::text;
-use git2::Repository;
+use crate::store::Repository;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};

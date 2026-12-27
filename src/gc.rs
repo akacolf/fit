@@ -7,7 +7,7 @@ use crate::commands::{Report, report};
 use crate::error::{Error, Result};
 use crate::git::raw_repo;
 use crate::repo::Repo;
-use git2::{Oid, Repository};
+use crate::store::{self, Oid, Repository};
 use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
@@ -81,11 +81,11 @@ fn compress_refs(r: &Repository) -> bool {
     // SAFETY: the reference database is freed after its last use.
     unsafe {
         let mut db = std::ptr::null_mut();
-        if libgit2_sys::git_repository_refdb(&mut db, raw_repo(r)) < 0 {
+        if store::raw::git_repository_refdb(&mut db, raw_repo(r)) < 0 {
             return false;
         }
-        let code = libgit2_sys::git_refdb_compress(db);
-        libgit2_sys::git_refdb_free(db);
+        let code = store::raw::git_refdb_compress(db);
+        store::raw::git_refdb_free(db);
         code == 0
     }
 }

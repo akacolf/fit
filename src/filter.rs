@@ -3,8 +3,7 @@
 //! Line endings and `ident` are built in. Filters that are programs, such as Git LFS,
 //! are not, and without them their files would be stored as they are on disk.
 
-use git2::Repository;
-use libgit2_sys as raw;
+use crate::store::{self, Repository, raw};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -296,7 +295,7 @@ pub fn smudge(
     repo: &Repository,
     path: &Path,
     stored: &[u8],
-) -> std::result::Result<Option<Vec<u8>>, git2::Error> {
+) -> std::result::Result<Option<Vec<u8>>, store::Error> {
     use std::os::unix::ffi::OsStrExt;
     let path = CString::new(path.as_os_str().as_bytes())?;
     let mut list = std::ptr::null_mut();
@@ -316,7 +315,7 @@ pub fn smudge(
             0,
         );
         if code < 0 {
-            return Err(git2::Error::last_error(code));
+            return Err(store::Error::last_error(code));
         }
         if list.is_null() {
             return Ok(None);
@@ -324,7 +323,7 @@ pub fn smudge(
         let code =
             git_filter_list_apply_to_buffer(&mut out, list, stored.as_ptr().cast(), stored.len());
         let made = if code < 0 {
-            Err(git2::Error::last_error(code))
+            Err(store::Error::last_error(code))
         } else if out.size == 0 {
             Ok(Some(Vec::new()))
         } else {

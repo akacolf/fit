@@ -7,7 +7,7 @@
 
 use crate::error::Result;
 use crate::repo::Repo;
-use git2::{ObjectType, Oid};
+use crate::store::{ObjectType, Oid};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

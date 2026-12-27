@@ -16,6 +16,27 @@ pub struct SignOff {
     no_signoff: bool,
 }
 
+/// The same for `merge`, where `-s` is something else in git.
+#[derive(clap::Args, Clone, Copy)]
+pub struct SignOffMerge {
+    /// Add a line Signed-off-by to the message, if a merge commit is made
+    /// [default: the setting fit.signoff]
+    #[arg(long)]
+    signoff: bool,
+    /// Do not, whatever fit.signoff says
+    #[arg(long, conflicts_with = "signoff")]
+    no_signoff: bool,
+}
+
+impl From<SignOffMerge> for SignOff {
+    fn from(given: SignOffMerge) -> Self {
+        Self {
+            signoff: given.signoff,
+            no_signoff: given.no_signoff,
+        }
+    }
+}
+
 impl SignOff {
     /// The message, signed off if that is wanted. An empty one stays empty.
     pub fn apply(self, git: &Git, message: &str) -> Result<String> {

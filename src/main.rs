@@ -47,7 +47,7 @@ use conflicts::Choice;
 use error::{Error, Result};
 use repo::{Repo, Workspace};
 use serde_json::json;
-use signoff::SignOff;
+use signoff::{SignOff, SignOffMerge};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -428,7 +428,7 @@ enum Cmd {
         #[arg(short, long)]
         message: Option<String>,
         #[command(flatten)]
-        signoff: SignOff,
+        signoff: SignOffMerge,
         /// The target commit you merged with, as shown by `conflicts --with`
         #[arg(long, value_name = "COMMIT")]
         at: Option<String>,
@@ -1016,7 +1016,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 from,
                 into,
                 message,
-                signoff,
+                signoff: signoff.into(),
                 at,
                 choice,
                 workspace,

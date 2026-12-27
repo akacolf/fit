@@ -143,7 +143,7 @@ fit pr merge login
 
 - Options win over settings: `--verify`, `--warm` and `--author-email` replace them, and
   `--no-verify`, `--no-warm`, `--no-signoff` and `--keep-branch` turn them off for once.
-- `fit.signoff`, or `--signoff` (`-s`) for once, adds `Signed-off-by: <name> <address>` to the
+- `fit.signoff`, or `--signoff` for once, adds `Signed-off-by: <name> <address>` to the
   message, if it is not there yet. It counts for `land`, `commit`, `merge` and `init`. Hooks see
   the line. `pull` and `pr merge` do not add it.
 - `fit.warm` can have several paths, separated by commas. It also counts for the checkouts of

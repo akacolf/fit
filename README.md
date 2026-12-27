@@ -95,6 +95,10 @@ lands the rest. There is no server to run: the waiting commands do the work.
 - The checkout has only committed files and copies of the paths given to
   `spawn --warm`, taken from the main working tree. If a change adds a dependency,
   let the command install it: `--verify "npm ci && npm test"`.
+- The checkout is kept for the next landing, in `../<repo>.fit/_verify-*`, because
+  writing all files again is slow. Before every run it is cleaned and all files get a
+  new time, so build tools cannot mistake old output for current. Dropping the last
+  workspace removes it.
 - When changes were tested together, the commits in between were not tested one by
   one. Every state the branch itself pointed at was.
 - This covers landings that use `--verify`. Plain `fit land` and `git commit` still

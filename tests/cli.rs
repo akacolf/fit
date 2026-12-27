@@ -575,8 +575,8 @@ fn land_verify_tests_the_merged_result() {
     assert_eq!(queued(&s), 0);
     assert_eq!(
         git(&s.repo, &["worktree", "list"]).lines().count(),
-        3,
-        "main, one and two"
+        4,
+        "main, one, two and the checkout for tests"
     );
     assert_eq!(git(&s.repo, &["status", "--porcelain"]), "");
 }
@@ -748,7 +748,7 @@ fn a_killed_landing_does_not_block_the_queue() {
     assert_eq!(git(&s.repo, &["rev-list", "--count", "main"]), "2");
     assert_eq!(queued(&s), 0);
     let left = fs::read_dir(s.repo.with_file_name("proj.fit")).unwrap();
-    assert_eq!(left.count(), 2, "only the two workspaces");
+    assert_eq!(left.count(), 3, "two workspaces and one checkout for tests");
     fit(&one, &["land", "-m", "1", "--verify", "true"]);
 }
 
@@ -1270,4 +1270,85 @@ fn resolving_a_renamed_file_never_deletes_it() {
     fit(&two, &["land", "-m", "two"]);
     assert!(read(&s.repo, "c.txt").contains("BOTH"));
     assert!(!s.repo.join("a.txt").exists());
+}
+
+fn test_sites(s: &Sandbox) -> Vec<String> {
+    let Ok(home) = fs::read_dir(s.repo.with_file_name("proj.fit")) else {
+        return Vec::new();
+    };
+    home.map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("_verify-"))
+        .collect()
+}
+
+#[test]
+fn the_checkout_for_tests_is_reused_and_clean() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "n.txt", "n");
+    // Leaves behind a new file, an ignored one, a staged one and an edit.
+    let dirty = "echo x > new; mkdir cache; echo x > cache/x; echo x > staged; \
+                 git add staged; echo x >> a.txt";
+    let args = ["land", "-m", "n", "--verify", dirty];
+    fit_err(&ws, &args, "changed_during_verify");
+    let site = test_sites(&s);
+    assert_eq!(site.len(), 1);
+
+    let clean = "test ! -e new && test ! -e cache && test ! -e staged && test -e n.txt && \
+                 test \"$(tail -n 1 a.txt)\" = 9";
+    assert_eq!(
+        fit(&ws, &["land", "-m", "n", "--verify", clean])["landed"],
+        true
+    );
+    assert_eq!(test_sites(&s), site);
+
+    // A broken one is replaced.
+    fs::write(
+        s.repo
+            .with_file_name("proj.fit")
+            .join(&site[0])
+            .join(".git"),
+        "?",
+    )
+    .unwrap();
+    write(&ws, "m.txt", "m");
+    assert_eq!(
+        fit(&ws, &["land", "-m", "m", "--verify", clean])["landed"],
+        true
+    );
+    assert_ne!(test_sites(&s), site);
+
+    fit(&ws, &["drop"]);
+    assert!(test_sites(&s).is_empty());
+}
+
+#[test]
+fn old_build_output_never_looks_up_to_date() {
+    let s = Sandbox::new();
+    fs::create_dir(s.repo.join("cache")).unwrap();
+    write(&s.repo, "cache/built", "");
+    let out = fit(&s.repo, &["spawn", "one", "--warm", "cache"]);
+    let ws = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    // What make and cargo do: rebuild if the source is newer than the output.
+    let rebuilds = "test -z \"$(find a.txt ! -newer cache/built)\"";
+    write(&ws, "1.txt", "1");
+    fit(&ws, &["land", "-m", "1", "--verify", rebuilds]);
+    let site = test_sites(&s);
+
+    // Built again in the main tree, from files that may differ from the commit.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write(&s.repo, "cache/built", "");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write(&ws, "2.txt", "2");
+    fit(&ws, &["land", "-m", "2", "--verify", rebuilds]);
+    assert_eq!(test_sites(&s), site, "it was reused");
+}
+
+#[test]
+fn a_checkout_with_something_still_running_is_not_reused() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "n.txt", "n");
+    fit(&ws, &["land", "-m", "n", "--verify", "sleep 20 & true"]);
+    assert!(test_sites(&s).is_empty());
 }

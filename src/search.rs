@@ -2,7 +2,8 @@
 
 use crate::commands::{Report, in_parallel, report};
 use crate::error::{Error, Result};
-use crate::git::{Git, is_binary};
+use crate::files;
+use crate::git::is_binary;
 use crate::history::Pattern;
 use crate::names;
 use crate::repo::Repo;
@@ -23,9 +24,11 @@ struct Found {
 
 /// The files at `paths`: those here that are not ignored, or those of a commit.
 fn find(repo: &Repo, at: Option<&str>, paths: &[String]) -> Result<Found> {
-    let here = Git::at(&repo.cwd_top);
-    let (tree, top) = match at {
-        Some(rev) => (here.commit_id(rev)?, None),
+    let here = repo.git_here();
+    // The files of a commit are in its trees. Those here are in the index of the snapshot.
+    let (mut index, mut top) = (None, None);
+    let tree = match at {
+        Some(rev) => here.commit_id(rev)?,
         None => {
             let ws = match repo.current()? {
                 Some(ws) => Some(ws),
@@ -35,9 +38,12 @@ fn find(repo: &Repo, at: Option<&str>, paths: &[String]) -> Result<Found> {
             match ws {
                 Some(ws) => {
                     let _lock = repo.lock(&ws.name)?;
-                    (repo.snapshot(&ws)?, Some(repo.cwd_top.clone()))
+                    let (id, snapshot) = repo.snapshot_index(&ws)?;
+                    index = Some(snapshot);
+                    top = Some(repo.cwd_top.clone());
+                    id
                 }
-                None => (here.commit_id("HEAD")?, None),
+                None => here.commit_id("HEAD")?,
             }
         }
     };
@@ -53,7 +59,13 @@ fn find(repo: &Repo, at: Option<&str>, paths: &[String]) -> Result<Found> {
             "." => "",
             path => path,
         };
-        let below = here.files_under(&tree, path)?;
+        let mut below = index
+            .as_ref()
+            .map_or_else(Vec::new, |index| files::files_in(index, path));
+        // Without an index, or if it has nothing there, the tree says what to answer.
+        if below.is_empty() {
+            below = here.files_under(&tree, path)?;
+        }
         if below.is_empty() && !path.is_empty() {
             return Err(Error::new(
                 "unknown_file",
@@ -100,7 +112,8 @@ pub fn grep(repo: &Repo, args: Grep) -> Result<Report> {
                 }
                 None => repo.git.blob(id)?,
             };
-            if is_binary(&content) {
+            if is_binary(&content) || !Pattern::may_match(&args.pattern, args.ignore_case, &content)
+            {
                 continue;
             }
             for (i, line) in content.split(|b| *b == b'\n').enumerate() {

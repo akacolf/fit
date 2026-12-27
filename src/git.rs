@@ -11,10 +11,10 @@ use crate::refs::{self, Ref, Refs};
 use crate::store::{
     self, Binding, BranchType, Commit, Diff, DiffFindOptions, DiffFormat, DiffOptions,
     DiffStatsFormat, Index, IndexEntry, IndexTime, MergeFileInput, MergeFileOptions, MergeOptions,
-    ObjectFormat, ObjectType, Oid, Repository, RepositoryOpenFlags, Signature, Tree,
+    ObjectFormat, ObjectType, Oid, Repository, RepositoryOpenFlags, Signature, Tree, TreeEntry,
 };
 use crate::{files, filter, hooks, names, sign};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CStr, OsStr, c_char};
 use std::fs::{File, Metadata};
 use std::os::unix::ffi::OsStrExt;
@@ -177,6 +177,17 @@ impl Git {
             objects: OnceLock::new(),
             refs: OnceLock::new(),
         }
+    }
+
+    /// `at`, with a repository of that directory that is open already, so that it need not
+    /// be opened and its settings read once more.
+    pub fn keeping(dir: impl AsRef<Path>, open: Repository) -> Self {
+        let git = Self::at(dir);
+        git.pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(open);
+        git
     }
 
     /// Use a private index, so the agent's own staging area is never touched.
@@ -789,8 +800,24 @@ impl Git {
             for path in pathspecs(paths) {
                 options.pathspec(path)?;
             }
-            let (from, to) = (tree_at(r, from)?, tree_at(r, to)?);
-            let mut diff = r.diff_tree_to_tree(Some(&from), Some(&to), Some(&mut options))?;
+            let (mut from, mut to) = (Some(tree_at(r, from)?), Some(tree_at(r, to)?));
+            // libgit2 reads every directory of both trees, also those that are the same in
+            // both, so name the ones that differ. It then looks no further than these.
+            if paths.is_empty()
+                && let (Some(old), Some(new)) = (&from, &to)
+            {
+                let mut differ = Vec::new();
+                differing(r, Some(old), Some(new), b"", &mut differ)?;
+                if differ.is_empty() {
+                    (from, to) = (None, None); // naming nothing would mean everything
+                } else {
+                    options.disable_pathspec_match(true);
+                    for path in differ {
+                        options.pathspec(path)?;
+                    }
+                }
+            }
+            let mut diff = r.diff_tree_to_tree(from.as_ref(), to.as_ref(), Some(&mut options))?;
             if renames {
                 diff.find_similar(Some(
                     DiffFindOptions::new().renames(true).rename_limit(1000),
@@ -1048,6 +1075,56 @@ impl Git {
             }
         })
     }
+}
+
+/// The paths, below `at`, of the files that are not the same in two trees. A tree that is
+/// not there has no files. Directories that are the same in both are not read.
+///
+/// Only files are named: libgit2 loses some of what is in a directory that is named, where
+/// a file has had the same name and others sort between them, such as `a-b`.
+fn differing(
+    r: &Repository,
+    from: Option<&Tree>,
+    to: Option<&Tree>,
+    at: &[u8],
+    all: &mut Vec<Vec<u8>>,
+) -> Result<()> {
+    if from.map(Tree::id) == to.map(Tree::id) {
+        return Ok(());
+    }
+    let old: Vec<_> = from.iter().flat_map(|tree| tree.iter()).collect();
+    let mut old: HashMap<&[u8], _> = old.iter().map(|e| (e.name_bytes(), e)).collect();
+    let new: Vec<_> = to.iter().flat_map(|tree| tree.iter()).collect();
+    let is_dir = |kind| kind == Some(ObjectType::Tree);
+    let pairs = new
+        .iter()
+        .map(|new| (old.remove(new.name_bytes()), Some(new)))
+        .collect::<Vec<_>>();
+    for (was, new) in pairs
+        .into_iter()
+        .chain(old.into_values().map(|was| (Some(was), None)))
+    {
+        if let (Some(was), Some(new)) = (was, new)
+            && (was.id(), was.filemode()) == (new.id(), new.filemode())
+        {
+            continue;
+        }
+        let Some(name) = was.or(new).map(|e| e.name_bytes()) else {
+            continue;
+        };
+        let path = [at, name].concat();
+        let dir = |entry: Option<&TreeEntry>| match entry {
+            Some(entry) if is_dir(entry.kind()) => r.find_tree(entry.id()).map(Some),
+            _ => Ok(None),
+        };
+        if [was, new].iter().flatten().any(|e| !is_dir(e.kind())) {
+            all.push(path.clone());
+        }
+        let (was, new) = (dir(was)?, dir(new)?);
+        let below = [&path[..], b"/"].concat();
+        differing(r, was.as_ref(), new.as_ref(), &below, all)?;
+    }
+    Ok(())
 }
 
 /// Paths the way libgit2 wants them. None at all means everything, as `.` does.
@@ -1551,4 +1628,63 @@ fn config_key(key: &str) -> String {
 
 pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tree made from `seed`, with names that sort close to each other, so that files
+    /// and directories of one name meet.
+    fn some_tree(git: &Git, empty: &str, blobs: &[Oid], mut seed: u64) -> String {
+        let mut next = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) % n) as usize
+        };
+        let names = ["a", "a-b", "a.txt", "a0", "b", "B"];
+        let modes = ["100644", "100644", "100755", "120000"];
+        let mut changes = Vec::new();
+        for _ in 0..next(14) {
+            let path: Vec<&str> = (0..=next(3)).map(|_| names[next(6)]).collect();
+            let (mode, blob) = (modes[next(4)], blobs[next(3)]);
+            changes.extend(format!("{mode} {blob}\t{}\0", path.join("/")).bytes());
+        }
+        git.edit_tree(empty, &changes).unwrap()
+    }
+
+    #[test]
+    fn leaving_out_what_is_the_same_changes_no_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        Repository::init(dir.path()).unwrap();
+        let git = Git::at(dir.path());
+        let (empty, blobs) = git
+            .with(|r| {
+                let blobs = [
+                    r.blob(b"1\n2\n3\n")?,
+                    r.blob(b"1\n2\n4\n")?,
+                    r.blob(b"x\n")?,
+                ];
+                Ok((r.treebuilder(None)?.write()?.to_string(), blobs))
+            })
+            .unwrap();
+        // Naming the top makes `compare` look at everything.
+        let all = [".".to_string()];
+        let show = |diff: &Diff| Ok((letters(diff)?, patch(diff)?));
+        for seed in 0..400 {
+            // As on a system whose file names have no case, where `b` and `B` are one.
+            if seed == 200 {
+                git.set_config("core.ignorecase", Some("true")).unwrap();
+            }
+            let one = some_tree(&git, &empty, &blobs, seed);
+            // Mostly the same as the first, with a few things changed.
+            let other = some_tree(&git, &one, &blobs, seed + 1000);
+            for (from, to) in [(&one, &other), (&other, &one), (&one, &one)] {
+                for renames in [false, true] {
+                    let found = git.compare(from, to, &[], renames, show).unwrap();
+                    let expected = git.compare(from, to, &all, renames, show).unwrap();
+                    assert_eq!(found, expected, "seed {seed}, renames {renames}");
+                }
+            }
+        }
+    }
 }

@@ -694,6 +694,32 @@ fn anything_else_can_be_asked_for() {
 }
 
 #[test]
+fn answers_that_are_not_json_can_be_had_too() {
+    let s = Sandbox::new();
+    let answer = |name: &str, bytes: &[u8]| {
+        let all = [b"200\n", bytes].concat();
+        fs::write(s.fake.join(format!("GET {name}")), all).unwrap();
+    };
+    answer("logs", b"line 1\nline 2\n");
+    let out = s.fit(&["api", "GET", "logs"]);
+    assert_eq!(out["response"], "line 1\nline 2\n");
+
+    let zip = b"PK\x03\x04\xff\n\xfe";
+    answer("zip", zip);
+    let e = s.err(&["api", "GET", "zip"], "not_text");
+    assert!(e["error"]["message"].as_str().unwrap().contains("--output"));
+    s.fit(&["api", "GET", "zip", "--output", "x.zip"]);
+    assert_eq!(fs::read(s.repo.join("x.zip")).unwrap(), zip);
+
+    // Files that are there stay as they are, and failures leave none.
+    s.err(&["api", "GET", "logs", "-o", "x.zip"], "file_exists");
+    assert_eq!(fs::read(s.repo.join("x.zip")).unwrap(), zip);
+    let before = fs::read_dir(&s.repo).unwrap().count();
+    s.err(&["api", "GET", "nothing", "-o", "y.zip"], "not_found");
+    assert_eq!(fs::read_dir(&s.repo).unwrap().count(), before);
+}
+
+#[test]
 fn trouble_with_github_is_explained() {
     let s = Sandbox::new();
     let at = "GET repos/o/n/pulls/7";

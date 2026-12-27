@@ -148,7 +148,11 @@ pub fn bisect(repo: &Repo, args: Args) -> Result<Report> {
     let git = Git::at(&site.path);
     let mut out = git.output(&["bisect", "start", "--no-checkout", &bad, &good])?;
     let mut steps = Vec::new();
-    while !text(&out.stdout).contains("is the first bad commit") {
+    let mut tested = vec![good, bad];
+    // What git says at the end differs between versions, so go by what it does: once
+    // it knows, it leaves BISECT_HEAD at a commit that was tested. This also ends for
+    // certain, as no commit is tested twice.
+    loop {
         if !out.status.success() {
             return Err(Error::new(
                 "bisect_failed",
@@ -161,6 +165,9 @@ pub fn bisect(repo: &Repo, args: Args) -> Result<Report> {
             .with(json!({ "steps": steps })));
         }
         let commit = git.commit_id("BISECT_HEAD")?;
+        if tested.contains(&commit) {
+            break;
+        }
         let outcome = site.test(&commit, command, args.limit)?;
         let word = match verdict(&outcome) {
             Ok(Some(true)) => "good",
@@ -179,6 +186,7 @@ pub fn bisect(repo: &Repo, args: Args) -> Result<Report> {
         };
         steps.push(json!({ "commit": commit, "result": word }));
         out = git.output(&["bisect", word, &commit])?;
+        tested.push(commit);
     }
     let first = git.commit_id("refs/bisect/bad")?;
     let message = git.run(&["log", "-1", "--format=%B", &first])?;

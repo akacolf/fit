@@ -787,6 +787,17 @@ fn a_merge_is_only_reported_when_it_happened() {
     let mut unknown = pull(7, "x");
     unknown["mergeable_state"] = "unknown".into();
     s.answer("GET repos/o/n/pulls/7", 200, unknown);
+    // Checks that are not required are not waited for, nor passed over.
+    let unstable = "Pull request Pull request is in unstable status";
+    s.answer(
+        "enablePullRequestAutoMerge",
+        200,
+        json!({ "errors": [{ "message": unstable }] }),
+    );
+    let json = s.err(&["pr", "merge", "7", "--auto"], "github_refused");
+    let message = json["error"]["message"].as_str().unwrap();
+    assert!(message.contains("fit pr checks 7 --watch"), "{message}");
+    assert_eq!(s.sent().len(), 1);
     // Nothing to wait for after all, so it is merged at once.
     let clean = "Pull request Pull request is in clean status";
     s.answer(

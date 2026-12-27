@@ -1185,6 +1185,19 @@ fn merge(context: &Context, given: &str, order: Merge) -> Result<Report> {
                 // There is nothing left to wait for. GitHub works that out in the
                 // background, so we could not know.
                 Err(e) if e.message.contains("clean status") => {}
+                // Checks are running or failed, but none of them is required.
+                Err(e) if e.message.contains("unstable status") => {
+                    let base = str_of(&pull["base"]["ref"]);
+                    return Err(Error::new(
+                        e.code,
+                        format!(
+                            "#{number} was not merged: {base} requires no checks, so GitHub \
+                             would not wait for them; use fit pr checks {number} --watch, then \
+                             fit pr merge {number}"
+                        ),
+                    )
+                    .with(e.details));
+                }
                 Err(e) => return Err(e),
             }
         }

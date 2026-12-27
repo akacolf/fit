@@ -283,14 +283,28 @@ fn push_here(
     }
     let refuse = |why: &str| Err(Error::new("push_rejected", why));
     let config = there.config()?.snapshot()?;
+    // These are on unless the repository says otherwise.
+    let let_through = |key: &str| {
+        let setting = config.get_string(key);
+        matches!(setting.as_deref(), Ok("ignore" | "warn" | "false"))
+    };
     let is_current = there
         .find_reference("HEAD")
         .is_ok_and(|head| head.symbolic_target().ok().flatten() == Some(name));
-    if is_current && !there.is_bare() {
-        let setting = config.get_string("receive.denycurrentbranch");
-        if !matches!(setting.as_deref(), Ok("ignore" | "warn" | "false")) {
-            return refuse("the branch is checked out there");
-        }
+    if is_current && !there.is_bare() && !let_through("receive.denycurrentbranch") {
+        return refuse("the branch is checked out there");
+    }
+    if is_current && new.is_none() && !let_through("receive.denydeletecurrent") {
+        return refuse("it is the main branch there, which a clone checks out");
+    }
+    if let (Some(new), Some(old)) = (new, old)
+        && name.starts_with("refs/heads/")
+        && config
+            .get_bool("receive.denynonfastforwards")
+            .unwrap_or(false)
+        && !r.graph_descendant_of(new, old).unwrap_or(false)
+    {
+        return refuse("it does not allow commits to be dropped");
     }
     if new.is_none() && config.get_bool("receive.denydeletes").unwrap_or(false) {
         return refuse("it does not allow deletions");

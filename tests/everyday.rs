@@ -1382,3 +1382,34 @@ fn a_remote_branch_is_replaced_only_as_it_was_seen() {
     assert_eq!(out["replaced"], first);
     assert_eq!(git(&hub, &["rev-parse", "main"]), second);
 }
+
+#[test]
+fn a_remote_on_this_computer_has_a_say() {
+    let s = Sandbox::new();
+    let base = git(&s.repo, &["rev-parse", "main"]);
+    let first = commit(&s.repo, "a.txt", "first\n");
+    let hub = s.hub();
+    fit(&s.repo, &["push", "main", "--to", "side"]);
+    fit(&s.repo, &["reset", &base]);
+    let replace = ["push", "main", "--replacing", &first, "--to", "side"];
+    // As `git init --shared` sets it.
+    git(&hub, &["config", "receive.denyNonFastForwards", "true"]);
+    fit_err(&s.repo, &replace, "push_rejected");
+    assert_eq!(git(&hub, &["rev-parse", "side"]), first);
+    git(&hub, &["config", "receive.denyNonFastForwards", "false"]);
+    fit(&s.repo, &replace);
+    assert_eq!(git(&hub, &["rev-parse", "side"]), base);
+
+    // Without its main branch, a clone would have no files.
+    git(&s.repo, &["switch", "-q", "-c", "other"]);
+    let delete = ["branch", "main", "--delete", "--push", "--force"];
+    fit_err(&s.repo, &delete, "push_rejected");
+    assert_eq!(git(&hub, &["rev-parse", "main"]), first);
+    fit(
+        &s.repo,
+        &["branch", "side", "--delete", "--push", "--force"],
+    );
+    git(&hub, &["config", "receive.denyDeleteCurrent", "ignore"]);
+    fit(&s.repo, &delete);
+    assert_eq!(git(&hub, &["for-each-ref"]), "");
+}

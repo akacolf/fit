@@ -109,7 +109,7 @@ fn by_version(a: &str, b: &str) -> std::cmp::Ordering {
 
 pub fn change(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
     let full = format!("refs/tags/{}", args.name);
-    if args.name.starts_with('-') || !git2::Reference::is_valid_name(&full) {
+    if args.name.starts_with('-') || !crate::rules::is_ref_name(&full) {
         return Err(Error::new(
             "invalid_name",
             format!("'{}' is not a valid tag name", args.name),

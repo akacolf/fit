@@ -82,6 +82,14 @@ pub struct Stage {
     pub path: String,
 }
 
+/// A file as an index has it.
+pub struct IndexFile {
+    /// On purpose, because its directory is left out.
+    pub absent: bool,
+    /// `<mode> <id> <stage>`, as `update-index --index-info` wants it.
+    pub id: Vec<u8>,
+}
+
 /// Where a line came from.
 pub struct Blame {
     pub commit: String,
@@ -239,6 +247,42 @@ impl Git {
             args.splice(0..0, ["-c", "checkout.workers=0"]);
         }
         self.run(&args).map(drop)
+    }
+
+    /// Create a working tree with only some directories of `commit`, and the files
+    /// next to and above them.
+    pub fn add_sparse_worktree(&self, path: &str, commit: &str, only: &[String]) -> Result<()> {
+        let empty = ["worktree", "add", "--quiet", "--detach", "--no-checkout"];
+        self.run(&[&empty[..], &["--", path, commit]].concat())?;
+        let new = Git::at(self.dir.join(path));
+        let dirs: Vec<&str> = only.iter().map(String::as_str).collect();
+        let set = ["sparse-checkout", "set", "--cone", "--end-of-options"];
+        new.run(&[&set[..], &dirs].concat())
+            .and_then(|_| new.run(&["read-tree", "-m", "-u", commit]))
+            .map(drop)
+            .inspect_err(|_| {
+                let _ = self.run(&["worktree", "remove", "--force", "--", path]);
+            })
+    }
+
+    /// Every file in the index by path.
+    pub fn index_entries(&self) -> Result<HashMap<Vec<u8>, IndexFile>> {
+        let args = ["ls-files", "-t", "--stage", "-z"];
+        let out = self.output(&args)?;
+        check(&args, &out)?;
+        // "<letter> <mode> <id> <stage>\t<path>", where S stands for skip-worktree.
+        Ok(out
+            .stdout
+            .split(|b| *b == 0)
+            .filter_map(|line| {
+                let tab = line.iter().position(|b| *b == b'\t')?;
+                let file = IndexFile {
+                    absent: line[0] == b'S',
+                    id: line.get(2..tab)?.to_vec(),
+                };
+                Some((line[tab + 1..].to_vec(), file))
+            })
+            .collect())
     }
 
     /// The branch that is checked out here. `None` if HEAD is detached.

@@ -9,7 +9,7 @@ use crate::git::{Blame, By, Git};
 use crate::repo::{Checkpoint, Kind, Repo, Verify};
 use serde_json::json;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 struct Trail {
     /// The ordinary commit that brought the line in, and its landing record.
@@ -33,8 +33,11 @@ pub fn why(repo: &Repo, cwd: &Path, spot: &str) -> Result<Report> {
     if line == 0 {
         return Err(usage());
     }
-    let full = fs::canonicalize(cwd.join(file))
-        .map_err(|_| Error::new("unknown_file", format!("{file} does not exist")))?;
+    let full = match fs::canonicalize(cwd.join(file)) {
+        Ok(full) => full,
+        Err(_) => absent(repo, cwd, file)?
+            .ok_or_else(|| Error::new("unknown_file", format!("{file} does not exist")))?,
+    };
     let path = full
         .strip_prefix(&repo.cwd_top)
         .map_err(|_| {
@@ -140,6 +143,28 @@ pub fn why(repo: &Repo, cwd: &Path, spot: &str) -> Result<Report> {
         }),
         text,
     )
+}
+
+/// Where a file would be that the workspace has, but that `spawn --only` left out.
+fn absent(repo: &Repo, cwd: &Path, file: &str) -> Result<Option<PathBuf>> {
+    let Some(ws) = repo.current()?.filter(|ws| !ws.only.is_empty()) else {
+        return Ok(None);
+    };
+    let mut full = fs::canonicalize(cwd)?;
+    for part in Path::new(file).components() {
+        match part {
+            Component::ParentDir => drop(full.pop()),
+            Component::CurDir => {}
+            other => full.push(other),
+        }
+    }
+    let Ok(path) = full.strip_prefix(&repo.cwd_top) else {
+        return Ok(None);
+    };
+    let _lock = repo.lock(&ws.name)?;
+    let tree = repo.snapshot(&ws)?;
+    let known = repo.git.entry(&tree, &path.to_string_lossy())?.is_some();
+    Ok(known.then_some(full))
 }
 
 fn trace(repo: &Repo, path: &str, line: usize) -> Result<(Blame, Trail)> {

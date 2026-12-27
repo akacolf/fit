@@ -72,6 +72,9 @@ enum Cmd {
         /// Also copy this git-ignored path, such as node_modules (repeatable)
         #[arg(long, value_name = "PATH")]
         warm: Vec<PathBuf>,
+        /// Write only this directory and the files above it (repeatable)
+        #[arg(long, value_name = "DIR")]
+        only: Vec<String>,
         /// Name of the agent working here
         #[arg(long)]
         agent: Option<String>,
@@ -252,6 +255,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             from,
             path,
             warm,
+            only,
             agent,
         } => commands::spawn(
             &repo,
@@ -262,6 +266,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 from,
                 path,
                 warm,
+                only,
                 agent,
             },
         ),

@@ -22,6 +22,9 @@ pub struct Workspace {
     /// Git-ignored paths copied in from the main working tree.
     #[serde(default)]
     pub warm: Vec<PathBuf>,
+    /// The only directories that are here, or none if all of them are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<String>,
 }
 
 /// What the main working tree is called where a workspace name is needed. Real
@@ -224,6 +227,11 @@ impl Repo {
         self.state.join(format!("moving-{name}.json"))
     }
 
+    /// What `follow_sparse` last saw.
+    fn sparse_file(&self, name: &str) -> PathBuf {
+        self.state.join(format!("sparse-{name}"))
+    }
+
     fn index_file(&self, name: &str) -> PathBuf {
         self.state.join("index").join(name)
     }
@@ -274,6 +282,7 @@ impl Repo {
             target: String::new(),
             agent: None,
             warm: Vec::new(),
+            only: Vec::new(),
         };
         let _lock = self.lock(MAIN)?;
         if self.git.commit_id(&Self::ws_ref(MAIN)).is_err() {
@@ -315,6 +324,7 @@ impl Repo {
             self.state_file(name),
             self.index_file(name),
             self.move_file(name),
+            self.sparse_file(name),
         ] {
             match fs::remove_file(file) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -472,15 +482,114 @@ impl Repo {
             ));
         }
         let git = self.ws_git(ws)?;
-        git.run(&["add", "-A"])?;
+        if ws.only.is_empty() {
+            git.run(&["add", "-A"])?;
+        } else {
+            self.follow_sparse(ws, &git)?;
+            // Without --sparse, git refuses new files in the other directories.
+            git.run(&["add", "-A", "--sparse"])?;
+        }
         git.write_tree()
+    }
+
+    /// Make the private index agree with the workspace's own about which files are
+    /// absent on purpose. That changes when someone uses `git sparse-checkout`, and
+    /// git does not look at files that are marked as absent: edits to them would
+    /// be missed.
+    fn follow_sparse(&self, ws: &Workspace, private: &Git) -> Result<()> {
+        let own = Git::at(&ws.path);
+        let dir = match own.fast(|r| Ok(r.path().to_path_buf())) {
+            Some(dir) => dir,
+            None => own.run(&["rev-parse", "--absolute-git-dir"])?.into(),
+        };
+        let mut settings = Vec::new();
+        for file in ["config.worktree", "info/sparse-checkout"] {
+            settings.extend(fs::read(dir.join(file)).unwrap_or_default());
+            settings.push(0);
+        }
+        let seen = self.sparse_file(&ws.name);
+        if fs::read(&seen).is_ok_and(|old| old == settings) {
+            return Ok(());
+        }
+        let (theirs, mine) = (own.index_entries()?, private.index_entries()?);
+        let (mut here, mut gone, mut gone_as) = (Vec::new(), Vec::new(), Vec::new());
+        for (path, their) in &theirs {
+            let line = [path.as_slice(), b"\0"].concat();
+            match (their.absent, mine.get(path).map(|e| e.absent)) {
+                (false, Some(true)) => here.extend(line),
+                (true, None | Some(false)) => {
+                    // Git only removes files that are as in its index.
+                    gone_as.extend([their.id.as_slice(), b"\t", &line].concat());
+                    gone.extend(line);
+                }
+                _ => {}
+            }
+        }
+        for (args, input) in [
+            (["--no-skip-worktree", "-z", "--stdin"].as_slice(), here),
+            (&["-z", "--index-info"], gone_as),
+            (&["--skip-worktree", "-z", "--stdin"], gone),
+        ] {
+            if !input.is_empty() {
+                private.run_with(&[&["update-index"], args].concat(), &input)?;
+            }
+        }
+        fs::write(seen, settings)?;
+        Ok(())
+    }
+
+    /// Show what the workspace changed, compared to its base, in directories that it
+    /// leaves out. If that stayed hidden, a file that is absent could be another
+    /// version than the one git writes when someone brings the directory in.
+    pub fn reveal(&self, ws: &Workspace, head: &Checkpoint) -> Result<()> {
+        if ws.only.is_empty() {
+            return Ok(());
+        }
+        let (mut write, mut deleted) = (Vec::new(), Vec::new());
+        for path in self.git.changed_files(&head.meta.base, &head.tree)? {
+            if fs::symlink_metadata(ws.path.join(&path)).is_ok() {
+                continue;
+            }
+            match self.git.entry(&head.tree, &path)? {
+                Some(_) => write.extend(format!("{path}\0").bytes()),
+                None => deleted.extend(format!("{path}\0").bytes()),
+            }
+        }
+        if !write.is_empty() {
+            let args = [
+                "checkout-index",
+                "--ignore-skip-worktree-bits",
+                "--force",
+                "--index",
+                "-z",
+                "--stdin",
+            ];
+            self.ws_git(ws)?.run_with(&args, &write)?;
+        }
+        if !deleted.is_empty() {
+            let args = ["update-index", "--no-skip-worktree", "-z", "--stdin"];
+            Git::at(&ws.path).run_with(&args, &deleted)?;
+        }
+        Ok(())
     }
 
     /// Start the private index of a new workspace, whose files are `base`.
     pub fn init_index(&self, ws: &Workspace, base: &str) -> Result<()> {
         // Git has just recorded the size and time of every file it wrote. With
         // a copy of that, the first snapshot need not read them all again.
-        let index = Git::at(&ws.path).fast(|r| Ok(r.path().join("index")));
+        let own = Git::at(&ws.path);
+        let index = own.fast(|r| Ok(r.path().join("index")));
+        if !ws.only.is_empty() {
+            // Only this index knows which files are absent on purpose. With any
+            // other, they would count as deleted.
+            let from = match index {
+                Some(path) => path,
+                None => own
+                    .run(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?
+                    .into(),
+            };
+            return Ok(copy_index(&from, &self.index_file(&ws.name))?);
+        }
         if index.is_some_and(|from| copy_index(&from, &self.index_file(&ws.name)).is_ok()) {
             return Ok(());
         }
@@ -522,6 +631,7 @@ impl Repo {
         let new = self.append(ws, head, tree, meta)?;
         step("followed");
         self.set_base(ws, &new.meta.base)?;
+        self.reveal(ws, &new)?;
         fs::remove_file(file)?;
         Ok(new)
     }
@@ -542,6 +652,7 @@ impl Repo {
         }
         if head.tree == plan.tree && head.meta.base == plan.meta.base && ws.path.exists() {
             self.set_base(ws, &head.meta.base)?;
+            self.reveal(ws, &head)?;
         }
         fs::remove_file(file)?;
         Ok(())
@@ -662,7 +773,16 @@ impl Repo {
         if moved.is_none() {
             git.run(&["update-ref", "--no-deref", "HEAD", base])?;
         }
-        git.run(&["read-tree", base])?;
+        // Without --reset, git forgets the size and time of every file, and the
+        // agent's next `git status` has to read them all again.
+        git.run(&["read-tree", "--reset", base])?;
+        if !ws.only.is_empty() {
+            // Files that landed elsewhere are not here, which is not a deletion.
+            // Unless someone has since brought all of them in.
+            if git.config("core.sparseCheckout")?.as_deref() == Some("true") {
+                git.run(&["sparse-checkout", "reapply"])?;
+            }
+        }
         Ok(())
     }
 

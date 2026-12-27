@@ -575,8 +575,8 @@ fn land_verify_tests_the_merged_result() {
     assert_eq!(queued(&s), 0);
     assert_eq!(
         git(&s.repo, &["worktree", "list"]).lines().count(),
-        3,
-        "main, one and two"
+        4,
+        "main, one, two and the checkout for tests"
     );
     assert_eq!(git(&s.repo, &["status", "--porcelain"]), "");
 }
@@ -748,7 +748,7 @@ fn a_killed_landing_does_not_block_the_queue() {
     assert_eq!(git(&s.repo, &["rev-list", "--count", "main"]), "2");
     assert_eq!(queued(&s), 0);
     let left = fs::read_dir(s.repo.with_file_name("proj.fit")).unwrap();
-    assert_eq!(left.count(), 2, "only the two workspaces");
+    assert_eq!(left.count(), 3, "two workspaces and one checkout for tests");
     fit(&one, &["land", "-m", "1", "--verify", "true"]);
 }
 
@@ -1272,6 +1272,87 @@ fn resolving_a_renamed_file_never_deletes_it() {
     assert!(!s.repo.join("a.txt").exists());
 }
 
+fn test_sites(s: &Sandbox) -> Vec<String> {
+    let Ok(home) = fs::read_dir(s.repo.with_file_name("proj.fit")) else {
+        return Vec::new();
+    };
+    home.map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("_verify-"))
+        .collect()
+}
+
+#[test]
+fn the_checkout_for_tests_is_reused_and_clean() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "n.txt", "n");
+    // Leaves behind a new file, an ignored one, a staged one and an edit.
+    let dirty = "echo x > new; mkdir cache; echo x > cache/x; echo x > staged; \
+                 git add staged; echo x >> a.txt";
+    let args = ["land", "-m", "n", "--verify", dirty];
+    fit_err(&ws, &args, "changed_during_verify");
+    let site = test_sites(&s);
+    assert_eq!(site.len(), 1);
+
+    let clean = "test ! -e new && test ! -e cache && test ! -e staged && test -e n.txt && \
+                 test \"$(tail -n 1 a.txt)\" = 9";
+    assert_eq!(
+        fit(&ws, &["land", "-m", "n", "--verify", clean])["landed"],
+        true
+    );
+    assert_eq!(test_sites(&s), site);
+
+    // A broken one is replaced.
+    fs::write(
+        s.repo
+            .with_file_name("proj.fit")
+            .join(&site[0])
+            .join(".git"),
+        "?",
+    )
+    .unwrap();
+    write(&ws, "m.txt", "m");
+    assert_eq!(
+        fit(&ws, &["land", "-m", "m", "--verify", clean])["landed"],
+        true
+    );
+    assert_ne!(test_sites(&s), site);
+
+    fit(&ws, &["drop"]);
+    assert!(test_sites(&s).is_empty());
+}
+
+#[test]
+fn old_build_output_never_looks_up_to_date() {
+    let s = Sandbox::new();
+    fs::create_dir(s.repo.join("cache")).unwrap();
+    write(&s.repo, "cache/built", "");
+    let out = fit(&s.repo, &["spawn", "one", "--warm", "cache"]);
+    let ws = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    // What make and cargo do: rebuild if the source is newer than the output.
+    let rebuilds = "test -z \"$(find a.txt ! -newer cache/built)\"";
+    write(&ws, "1.txt", "1");
+    fit(&ws, &["land", "-m", "1", "--verify", rebuilds]);
+    let site = test_sites(&s);
+
+    // Built again in the main tree, from files that may differ from the commit.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write(&s.repo, "cache/built", "");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write(&ws, "2.txt", "2");
+    fit(&ws, &["land", "-m", "2", "--verify", rebuilds]);
+    assert_eq!(test_sites(&s), site, "it was reused");
+}
+
+#[test]
+fn a_checkout_with_something_still_running_is_not_reused() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "n.txt", "n");
+    fit(&ws, &["land", "-m", "n", "--verify", "sleep 20 & true"]);
+    assert!(test_sites(&s).is_empty());
+}
+
 // --- branches and remotes
 
 impl Sandbox {
@@ -1353,6 +1434,48 @@ fn a_new_branch_in_a_workspace_starts_at_its_target() {
 }
 
 #[test]
+fn a_branch_is_deleted_only_if_nothing_is_lost() {
+    let s = Sandbox::new();
+    fit_err(&s.repo, &["branch", "main", "--delete"], "branch_in_use");
+    fit_err(&s.repo, &["branch", "nope", "--delete"], "unknown_branch");
+    fit(&s.repo, &["branch", "side"]);
+    let out = fit(&s.repo, &["spawn", "one", "--onto", "side"]);
+    let ws = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    write(&ws, "n.txt", "n");
+    let tip = fit(&ws, &["land", "-m", "n"])["commit"].clone();
+    let json = fit_err(&s.repo, &["branch", "side", "--delete"], "branch_in_use");
+    assert_eq!(
+        json["error"]["details"]["workspaces"],
+        serde_json::json!(["one"])
+    );
+
+    fit(&s.repo, &["drop", "-w", "one"]);
+    let json = fit_err(
+        &s.repo,
+        &["branch", "side", "--delete"],
+        "branch_not_merged",
+    );
+    assert_eq!(json["error"]["details"]["commit"], tip);
+    assert_eq!(git(&s.repo, &["rev-parse", "side"]), tip);
+
+    git(&s.repo, &["merge", "-q", "--no-ff", "--no-edit", "side"]);
+    assert_eq!(fit(&s.repo, &["branch", "side", "--delete"])["commit"], tip);
+    assert_eq!(git(&s.repo, &["branch", "--list", "side"]), "");
+}
+
+#[test]
+fn a_pushed_branch_can_be_deleted_here() {
+    let (s, hub, _) = Sandbox::shared();
+    git(&s.repo, &["checkout", "-q", "-b", "side"]);
+    let tip = commit(&s.repo, "n.txt", "n");
+    git(&s.repo, &["checkout", "-q", "main"]);
+    fit(&s.repo, &["push", "side"]);
+    fit(&s.repo, &["branch", "side", "--delete"]);
+    assert_eq!(git(&hub, &["rev-parse", "side"]), tip);
+    assert_eq!(fit(&s.repo, &["pull", "side"])["commit"], tip);
+}
+
+#[test]
 fn push_goes_to_the_same_name_whatever_the_upstream() {
     let (s, hub, _) = Sandbox::shared();
     let before = git(&hub, &["rev-parse", "main"]);
@@ -1394,6 +1517,40 @@ fn pull_gets_what_push_was_missing_whatever_the_upstream() {
 }
 
 #[test]
+fn push_can_go_to_another_name() {
+    let (s, hub, other) = Sandbox::shared();
+    let before = git(&hub, &["rev-parse", "main"]);
+    let tip = commit(&s.repo, "t.txt", "t");
+    let out = fit(&s.repo, &["push", "--to", "topic"]);
+    assert_eq!(
+        (&out["branch"], &out["to"]),
+        (&"main".into(), &"topic".into())
+    );
+    assert_eq!(git(&hub, &["rev-parse", "topic"]), tip);
+    assert_eq!(git(&hub, &["rev-parse", "main"]), before);
+    assert_eq!(fit(&s.repo, &["push", "--to", "topic"])["pushed"], false);
+    fit_err(&s.repo, &["push", "--to", "bad..name"], "invalid_name");
+
+    // A branch without an upstream does not get one from this.
+    fit(&s.repo, &["branch", "side"]);
+    fit(&s.repo, &["push", "side", "--to", "topic"]);
+    assert_eq!(
+        fit(&s.repo, &["branch"])["branches"][1]["upstream"],
+        Value::Null
+    );
+
+    // It never forces, and does not suggest a pull, which would not help.
+    git(&other, &["fetch", "-q"]);
+    git(&other, &["checkout", "-q", "topic"]);
+    let theirs = commit(&other, "o.txt", "o");
+    git(&other, &["push", "-q", "origin", "topic"]);
+    let json = fit_err(&s.repo, &["push", "--to", "topic"], "behind_remote");
+    let message = json["error"]["message"].as_str().unwrap();
+    assert!(!message.contains("fit pull"), "{message}");
+    assert_eq!(git(&hub, &["rev-parse", "topic"]), theirs);
+}
+
+#[test]
 fn pull_fast_forwards_the_branch_and_its_checkout() {
     let (s, _, other) = Sandbox::shared();
     let ws = s.spawn("one");
@@ -1416,6 +1573,28 @@ fn pull_fast_forwards_the_branch_and_its_checkout() {
     assert_eq!(read(&ws, "theirs.txt"), "t");
     assert_eq!(fit(&ws, &["pull"])["result"], "up_to_date");
     assert_eq!(git(&s.repo, &["for-each-ref", "refs/fit/fetch"]), "");
+}
+
+#[test]
+fn fetch_can_forget_branches_deleted_on_the_remote() {
+    let (s, hub, _) = Sandbox::shared();
+    fit(&s.repo, &["branch", "done"]);
+    let tip = fit(&s.repo, &["push", "done"])["commit"].clone();
+    git(&hub, &["branch", "-D", "done"]);
+
+    // Only when asked: that ref may be the last one to hold those commits.
+    assert_eq!(fit(&s.repo, &["fetch"])["removed"], serde_json::json!([]));
+    assert_eq!(fit(&s.repo, &["branch"])["branches"][0]["behind"], 0);
+
+    let out = fit(&s.repo, &["fetch", "--prune"]);
+    assert_eq!(
+        out["removed"],
+        serde_json::json!([{ "branch": "origin/done", "commit": tip }])
+    );
+    assert_eq!(out["updated"], serde_json::json!([]));
+    let row = &fit(&s.repo, &["branch"])["branches"][0];
+    assert_eq!((&row["name"], &row["commit"]), (&"done".into(), &tip));
+    assert_eq!(row["behind"], Value::Null);
 }
 
 #[test]
@@ -1529,6 +1708,30 @@ fn remotes_are_chosen_with_care() {
     assert_eq!(git(&fork, &["rev-parse", "main"]), new);
     assert_eq!(git(&hub, &["rev-parse", "main"]), before);
     assert_eq!(fit(&s.repo, &["pull"])["remote"], "origin");
+}
+
+#[test]
+fn settings_are_read_the_way_git_does() {
+    let (s, _, _) = Sandbox::shared();
+    let fork = s.repo.with_file_name("fork.git");
+    git(&s.repo, &["init", "-q", "--bare", fork.to_str().unwrap()]);
+    git(&s.repo, &["remote", "add", "Fork", fork.to_str().unwrap()]);
+    // Names of branches and remotes keep their case and dots, and the last value
+    // counts, also if it comes from an included file.
+    git(&s.repo, &["checkout", "-q", "-b", "Fix.V1"]);
+    git(&s.repo, &["config", "branch.Fix.V1.pushRemote", "origin"]);
+    assert_eq!(fit(&s.repo, &["push"])["remote"], "origin");
+    let more = s.repo.with_file_name("more.config");
+    fs::write(&more, "[branch \"Fix.V1\"]\n\tPUSHREMOTE = Fork\n").unwrap();
+    git(&s.repo, &["config", "include.path", more.to_str().unwrap()]);
+    let pushed = fit(&s.repo, &["push"]);
+    assert_eq!(
+        (&pushed["branch"], &pushed["remote"]),
+        (&"Fix.V1".into(), &"Fork".into())
+    );
+
+    git(&s.repo, &["checkout", "-q", "--detach"]);
+    fit_err(&s.repo, &["push"], "no_branch");
 }
 
 #[test]

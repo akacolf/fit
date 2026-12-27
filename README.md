@@ -31,8 +31,7 @@ Needs git 2.38 or newer. macOS, and Linux with glibc 2.35 or newer, such as Ubun
 curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | sh
 ```
 
-This checks the download's SHA-256 and puts `fit` in `~/.local/bin`. Run it again to
-update. To choose a version or another directory, set `FIT_VERSION` or
+This checks the download's SHA-256 and puts `fit` in `~/.local/bin`. To choose a version or another directory, set `FIT_VERSION` or
 `FIT_INSTALL_DIR` for `sh`:
 
 ```sh
@@ -46,6 +45,17 @@ or newer and a C compiler:
 ```sh
 cargo install --git https://github.com/akacolf/fit
 ```
+
+### Update
+
+```sh
+fit update           # replace fit with the latest release
+fit update --check   # only say whether there is one
+```
+
+fit 0.3.0 and older do not have this command: run the install command again. fit
+never looks for updates by itself. If you installed it with cargo, `fit update`
+shows the cargo command to run instead.
 
 ## Use
 
@@ -85,6 +95,7 @@ fit drop                              # remove the workspace, keep its history
 | `pull [<branch>]` | Bring a remote's new commits into a branch, merging if both sides moved. |
 | `push [<branch>]` | Send a branch's landed commits to the remote. Never forces. |
 | `drop` | Remove a workspace. Its checkpoints stay available. |
+| `update` | Replace fit with the latest release. `--check` only looks. |
 
 ## Landing without breaking the branch
 
@@ -99,6 +110,10 @@ lands the rest. There is no server to run: the waiting commands do the work.
 - The checkout has only committed files and copies of the paths given to
   `spawn --warm`, taken from the main working tree. If a change adds a dependency,
   let the command install it: `--verify "npm ci && npm test"`.
+- The checkout is kept for the next landing, in `../<repo>.fit/_verify-*`, because
+  writing all files again is slow. Before every run it is cleaned and all files get a
+  new time, so build tools cannot mistake old output for current. Dropping the last
+  workspace removes it.
 - When changes were tested together, the commits in between were not tested one by
   one. Every state the branch itself pointed at was.
 - This covers landings that use `--verify`. Plain `fit land` and `git commit` still
@@ -114,14 +129,16 @@ lands the rest. There is no server to run: the waiting commands do the work.
 fit branch search                     # new branch, from the one you are on
 fit spawn index --onto search         # work that lands on it
 fit push search                       # send it, ready for a pull request
+fit push main --to add-search         # or offer what landed on main as a branch
 fit pull                              # get what others pushed to your branch
+fit branch search --delete            # once it is merged
 ```
 
 In a workspace, `push`, `pull` and `branch` are about the branch it lands on.
 Elsewhere, they are about the one that is checked out.
 
-- `push` sends only what has landed. It always goes to the branch of the same name,
-  and says so if the workspace you are in has more to land. If the remote has
+- `push` sends only what has landed. It goes to the branch of the same name unless
+  you give another one with `--to`, which leaves the upstream alone. It says so if the workspace you are in has more to land. If the remote has
   commits you lack, it stops with `behind_remote`: run `fit pull`, then push again.
 - `pull` moves the branch, not your workspaces: run `fit sync` in those afterwards.
   If both sides have new commits, it makes a merge commit, so landed commits keep
@@ -130,8 +147,14 @@ Elsewhere, they are about the one that is checked out.
 - If the two sides conflict, `pull` changes nothing, exits with 3 and the code
   `pull_conflict`, and says which `git merge` to run. `fit conflicts` is not for this.
 - `pull <branch>` also gets a branch that only the remote has.
+- `fetch --prune` forgets branches that were deleted on the remote, and prints the
+  commit each one was at. Your own branches stay, and `branch` shows whose remote
+  branch is gone.
 - For ssh, use an agent or a key without a passphrase, and connect to a new host
   once by hand: fit fails instead of asking.
+- `branch <name> --delete` only deletes your copy, not the one on the remote. It
+  refuses if the branch is in use, or if no other branch has all its commits. After
+  a squash or rebase merge that is the case, because those make new commits.
 
 ## Never losing work
 

@@ -199,7 +199,7 @@ fn serve(repo: &Repo) -> Result<()> {
     let tip = repo.branch_tip(&request.ws.target)?;
     let mut round = Round {
         repo,
-        site: TestSite::create(repo, &tip)?,
+        site: TestSite::open(repo, &tip)?,
         request,
         known: HashMap::new(),
     };
@@ -333,12 +333,14 @@ impl Round<'_> {
         let commit = self.repo.as_change(tree, tip)?;
         self.site.check_out(&commit, &self.request.ws.warm)?;
         let command = &self.request.command;
+        let quiet = std::mem::replace(&mut self.site.quiet, false);
         let outcome = run_logged(
             &self.site.path,
             command,
             Duration::from_secs(self.request.timeout_secs),
             &self.repo.state.join("verify.log"),
         )?;
+        self.site.quiet = quiet && outcome.quiet;
         let changed = self.site.changed_files(&commit)?;
         let verdict = judge(command, &outcome, changed, tip);
         self.known.insert(tree.to_string(), verdict.clone());
@@ -413,28 +415,75 @@ fn judge(
     Ok(())
 }
 
-/// A throwaway checkout to run tests in, next to the workspaces.
+/// A checkout to run tests in, next to the workspaces. Writing all files of a
+/// big repository takes long, so it is kept for the next landing.
+///
+/// Only an idle one is reused: `idle_file` names it once its tests are known to
+/// be over, and is deleted before it is used again. If fit is killed there is no
+/// such file, and the tests may still be running in there, so it is replaced.
 struct TestSite<'a> {
     repo: &'a Repo,
     path: PathBuf,
+    /// Something was tested here before.
+    used: bool,
+    /// Every command that ran here is over, along with all it started.
+    quiet: bool,
 }
 
 const SITE_PREFIX: &str = "_verify-";
 
+fn idle_file(repo: &Repo) -> PathBuf {
+    repo.state.join("verify-site")
+}
+
+/// Take the idle checkout, if there is one, so that nobody else will use it.
+fn take_idle(repo: &Repo) -> Option<PathBuf> {
+    let file = idle_file(repo);
+    let name = fs::read_to_string(&file).ok()?;
+    fs::remove_file(&file).ok()?;
+    let path = repo.workspace_home().join(&name);
+    (name.starts_with(SITE_PREFIX) && !name.contains('/') && path.join(".git").exists())
+        .then_some(path)
+}
+
+/// Remove the idle checkout. Does nothing during a landing.
+pub fn tidy(repo: &Repo) {
+    if let Ok(Some(_turn)) = repo.try_lock("_queue")
+        && let Some(path) = take_idle(repo)
+    {
+        remove(repo, &path);
+    }
+}
+
 impl<'a> TestSite<'a> {
+    fn open(repo: &'a Repo, commit: &str) -> Result<Self> {
+        match take_idle(repo) {
+            Some(path) => Ok(Self {
+                repo,
+                path,
+                used: true,
+                quiet: true,
+            }),
+            None => Self::create(repo, commit),
+        }
+    }
+
     fn create(repo: &'a Repo, commit: &str) -> Result<Self> {
         let home = repo.workspace_home();
         fs::create_dir_all(&home)?;
         let _lock = repo.lock_repo()?;
         // We hold the queue lock, so any that exist were left by a killed fit.
-        // Not reusing them matters: its tests may still be running in there.
         for entry in fs::read_dir(&home)? {
             let entry = entry?;
             if entry.file_name().to_string_lossy().starts_with(SITE_PREFIX) {
                 remove(repo, &entry.path());
             }
         }
-        let path = home.join(format!("{SITE_PREFIX}{}", std::process::id()));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        // Never the same path twice: old tests may still be writing to it.
+        let path = home.join(format!("{SITE_PREFIX}{}-{now}", std::process::id()));
         let shown = path.to_string_lossy();
         let args = [
             "worktree", "add", "--quiet", "--detach", "--", &shown, commit,
@@ -443,14 +492,25 @@ impl<'a> TestSite<'a> {
             remove(repo, &path);
             return Err(e);
         }
-        Ok(Self { repo, path })
+        Ok(Self {
+            repo,
+            path,
+            used: false,
+            quiet: true,
+        })
     }
 
     /// Hold exactly the files of `commit` plus fresh copies of warm paths.
-    fn check_out(&self, commit: &str, warm: &[PathBuf]) -> Result<()> {
-        let git = Git::at(&self.path);
-        git.run(&["checkout", "--quiet", "--force", "--detach", commit])?;
-        git.run(&["clean", "-ffdxq"])?;
+    fn check_out(&mut self, commit: &str, warm: &[PathBuf]) -> Result<()> {
+        if self.used && self.reset(commit).is_err() {
+            // Whatever is wrong with it, a new one will do.
+            let new = Self::create(self.repo, commit)?;
+            *self = new;
+        }
+        if !self.used {
+            self.reset(commit)?;
+        }
+        self.used = true;
         for path in warm {
             // It may be gone from the main tree, or no longer be ignored.
             if check_warm(self.repo, path).is_ok() {
@@ -460,9 +520,25 @@ impl<'a> TestSite<'a> {
         Ok(())
     }
 
+    fn reset(&self, commit: &str) -> Result<()> {
+        let git = Git::at(&self.path);
+        git.run(&["checkout", "--quiet", "--force", "--detach", commit])?;
+        git.run(&["clean", "-ffdxq"])?;
+        if self.used {
+            // Git leaves files alone that stay the same. Build tools compare
+            // times, and would take what was built from other versions of these
+            // files, in a warm path or a shared cache, for up to date.
+            renew(&self.path, SystemTime::now())?;
+        }
+        Ok(())
+    }
+
     /// Tracked files that differ from `commit`.
     fn changed_files(&self, commit: &str) -> Result<Vec<String>> {
         let out = Git::at(&self.path).run(&[
+            // Compare contents, not times, whatever the user's settings.
+            "-c",
+            "diff.autoRefreshIndex=true",
             "diff",
             "--name-only",
             "--no-renames",
@@ -480,11 +556,37 @@ impl<'a> TestSite<'a> {
 
 impl Drop for TestSite<'_> {
     fn drop(&mut self) {
+        // Build output can be big, and the next tests may not use it anyway.
+        let tidy = || Git::at(&self.path).run(&["clean", "-ffdxq"]).is_ok();
+        if self.quiet
+            && tidy()
+            && let Some(name) = self.path.file_name()
+            && fs::write(idle_file(self.repo), name.as_encoded_bytes()).is_ok()
+        {
+            return;
+        }
         let _lock = self.repo.lock_repo();
         remove(self.repo, &self.path);
         // Only works if there are no workspaces in it.
         let _ = fs::remove_dir(self.repo.workspace_home());
     }
+}
+
+/// Set the time of every file in `dir`, except git's own.
+fn renew(dir: &Path, now: SystemTime) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        if kind.is_dir() {
+            renew(&entry.path(), now)?;
+        } else if kind.is_file() {
+            File::open(entry.path())?.set_modified(now)?;
+        }
+    }
+    Ok(())
 }
 
 fn remove(repo: &Repo, path: &Path) {

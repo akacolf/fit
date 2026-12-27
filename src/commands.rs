@@ -905,6 +905,9 @@ pub fn drop_workspace(repo: &Repo, ws: &Workspace) -> Result<Report> {
     repo.git
         .run(&["update-ref", "-d", &Repo::ws_ref(&ws.name), &head.id])?;
     repo.forget(&ws.name)?;
+    if repo.workspaces()?.is_empty() {
+        queue::tidy(repo);
+    }
 
     report(
         json!({ "dropped": ws.name, "head": head.id, "ref": kept }),

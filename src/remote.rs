@@ -43,12 +43,6 @@ fn check_branch_name(repo: &Repo, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn config(repo: &Repo, key: &str) -> Result<Option<String>> {
-    let out = repo.git.output(&["config", "--get", key])?;
-    let value = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
-    Ok((out.status.success() && !value.is_empty()).then_some(value))
-}
-
 /// The remote to use: the one asked for, else the first of `keys` that is
 /// configured, else the only one there is, else `origin`.
 fn pick_remote(repo: &Repo, asked: Option<String>, keys: &[String]) -> Result<String> {
@@ -71,7 +65,11 @@ fn pick_remote(repo: &Repo, asked: Option<String>, keys: &[String]) -> Result<St
     }
     for key in keys {
         // Git also allows a URL here, or `.` for this repository.
-        if let Some(name) = config(repo, key)?.filter(|n| known.contains(&n.as_str())) {
+        if let Some(name) = repo
+            .git
+            .config(key)?
+            .filter(|n| known.contains(&n.as_str()))
+        {
             return Ok(name);
         }
     }
@@ -88,7 +86,7 @@ fn pick_remote(repo: &Repo, asked: Option<String>, keys: &[String]) -> Result<St
 /// Remember where a branch came from or went to, unless git already knows.
 fn set_upstream(repo: &Repo, branch: &str, remote: &str) -> Result<()> {
     let key = format!("branch.{branch}.remote");
-    if config(repo, &key)?.is_none() {
+    if repo.git.config(&key)?.is_none() {
         let theirs = format!("refs/heads/{branch}");
         repo.git
             .run(&["config", &format!("branch.{branch}.merge"), &theirs])?;
@@ -118,6 +116,54 @@ pub fn create_branch(repo: &Repo, cwd: &Path, name: &str, from: Option<String>) 
             "created {name} at {}\n  to work on it: fit spawn <workspace> --onto {name}",
             short(&start)
         ),
+    )
+}
+
+/// Delete a local branch that nothing needs any more. Its commits must be on
+/// another branch, here or as last seen on a remote.
+pub fn delete_branch(repo: &Repo, name: &str) -> Result<Report> {
+    check_branch_name(repo, name)?;
+    let _lock = repo.lock_repo()?;
+    let tip = repo
+        .branch_tip(name)
+        .map_err(|_| Error::new("unknown_branch", format!("there is no branch '{name}'")))?;
+    let landing: Vec<String> = repo
+        .workspaces()?
+        .into_iter()
+        .filter(|w| w.target == name)
+        .map(|w| w.name)
+        .collect();
+    let checkout = repo.checkout_of(name)?;
+    if checkout.is_some() || !landing.is_empty() {
+        let why = match &checkout {
+            Some(dir) => format!("is checked out at {}", dir.display()),
+            None => format!("is where these workspaces land: {}", landing.join(", ")),
+        };
+        return Err(Error::new("branch_in_use", format!("'{name}' {why}"))
+            .with(json!({ "checked_out_at": checkout, "workspaces": landing })));
+    }
+    let own = format!("refs/heads/{name}");
+    let holders = repo.git.run(&[
+        "for-each-ref",
+        "--format=%(refname)",
+        &format!("--contains={tip}"),
+        "refs/heads/",
+        "refs/remotes/",
+    ])?;
+    if !holders.lines().any(|holder| holder != own) {
+        return Err(Error::new(
+            "branch_not_merged",
+            format!(
+                "nothing was deleted: no other branch has the commits of '{name}' \
+                 (to delete it anyway: git branch -D {name})"
+            ),
+        )
+        .with(json!({ "commit": tip })));
+    }
+    repo.git.run(&["branch", "-D", "--quiet", "--", name])?;
+    report(
+        json!({ "branch": name, "commit": tip, "deleted": true }),
+        format!("deleted {name} (was {})", short(&tip)),
     )
 }
 
@@ -175,6 +221,23 @@ pub fn list_branches(repo: &Repo) -> Result<Report> {
 }
 
 fn tracked(repo: &Repo, remote: &str) -> Result<BTreeMap<String, String>> {
+    let found = repo.git.fast(|r| {
+        let mut all = BTreeMap::new();
+        for reference in r.references_glob(&format!("refs/remotes/{remote}/*"))? {
+            let reference = reference?;
+            let id = reference.resolve()?.target();
+            let name = reference.name()?.strip_prefix("refs/remotes/");
+            let (Some(id), Some(name)) = (id, name) else {
+                return Err(git2::Error::from_str("not an ordinary ref"));
+            };
+            all.insert(name.to_string(), id.to_string());
+        }
+        all.remove(&format!("{remote}/HEAD"));
+        Ok(all)
+    });
+    if let Some(all) = found {
+        return Ok(all);
+    }
     let out = repo.git.run(&[
         "for-each-ref",
         "--format=%(refname:strip=2)%09%(objectname)",
@@ -188,12 +251,16 @@ fn tracked(repo: &Repo, remote: &str) -> Result<BTreeMap<String, String>> {
         .collect())
 }
 
-pub fn fetch(repo: &Repo, remote: Option<String>) -> Result<Report> {
+pub fn fetch(repo: &Repo, remote: Option<String>, prune: bool) -> Result<Report> {
     let remote = pick_remote(repo, remote, &[])?;
     let _lock = repo.lock(REMOTE_LOCK)?;
     let before = tracked(repo, &remote)?;
-    repo.git
-        .remote(&["fetch", "--quiet", "--no-write-fetch-head", "--", &remote])?;
+    let mut args = vec!["fetch", "--quiet", "--no-write-fetch-head"];
+    if prune {
+        args.push("--prune");
+    }
+    args.extend(["--", &remote]);
+    repo.git.remote(&args)?;
     let after = tracked(repo, &remote)?;
 
     let mut text = String::new();
@@ -209,10 +276,19 @@ pub fn fetch(repo: &Repo, remote: Option<String>) -> Result<Report> {
             updated.push(json!({ "branch": name, "from": old, "to": id }));
         }
     }
-    if updated.is_empty() {
+    // Also without `prune`, because git can be configured to always do it.
+    let mut removed = Vec::new();
+    for (name, id) in before.iter().filter(|(name, _)| !after.contains_key(*name)) {
+        text += &format!("{name}  deleted there (was {})\n", short(id));
+        removed.push(json!({ "branch": name, "commit": id }));
+    }
+    if text.is_empty() {
         text = format!("nothing new on {remote}");
     }
-    report(json!({ "remote": remote, "updated": updated }), text)
+    report(
+        json!({ "remote": remote, "updated": updated, "removed": removed }),
+        text,
+    )
 }
 
 pub fn pull(
@@ -226,8 +302,8 @@ pub fn pull(
     let upstream_key = format!("branch.{branch}.remote");
     let remote = pick_remote(repo, remote, std::slice::from_ref(&upstream_key))?;
     let mut upstream = None;
-    if config(repo, &upstream_key)?.as_ref() == Some(&remote) {
-        upstream = config(repo, &format!("branch.{branch}.merge"))?;
+    if repo.git.config(&upstream_key)?.as_ref() == Some(&remote) {
+        upstream = repo.git.config(&format!("branch.{branch}.merge"))?;
     }
 
     // The same name first, because that is where `push` sends it. The upstream can
@@ -350,7 +426,10 @@ fn fetch_one(repo: &Repo, remote: &str, theirs: &str, name: &str) -> Result<Stri
             }
         })?;
     let id = repo.git.commit_id(&temporary);
-    repo.git.run(&["update-ref", "-d", &temporary])?;
+    let deleted = repo.git.fast(|r| r.find_reference(&temporary)?.delete());
+    if deleted.is_none() {
+        repo.git.run(&["update-ref", "-d", &temporary])?;
+    }
     id
 }
 
@@ -358,6 +437,7 @@ pub fn push(
     repo: &Repo,
     cwd: &Path,
     branch: Option<String>,
+    to: Option<String>,
     remote: Option<String>,
 ) -> Result<Report> {
     let branch = branch_or_default(repo, cwd, branch)?;
@@ -371,10 +451,13 @@ pub fn push(
     ];
     let remote = pick_remote(repo, remote, &keys)?;
 
-    // Always to the same name. The upstream can be another branch, such as the
-    // main one that this branch started from. And push the commit, not the
-    // branch, which may move meanwhile: then we know what was sent.
-    let theirs = format!("refs/heads/{branch}");
+    // To the same name unless told otherwise. The upstream can be another branch,
+    // such as the main one that this branch started from. And push the commit, not
+    // the branch, which may move meanwhile: then we know what was sent.
+    let to = to.unwrap_or_else(|| branch.clone());
+    check_branch_name(repo, &to)?;
+    let renamed = to != branch;
+    let theirs = format!("refs/heads/{to}");
     let lock = repo.lock(REMOTE_LOCK)?;
     let args = [
         "push",
@@ -394,13 +477,19 @@ pub fn push(
     });
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim_end().to_string();
-        let details = json!({ "branch": branch, "remote": remote, "output": stderr });
+        let details = json!({ "branch": branch, "to": to, "remote": remote, "output": stderr });
+        // `pull` gets the branch's upstream, which is not where this was going.
+        let advice = if renamed {
+            format!("choose another name, or push {to} itself")
+        } else {
+            format!("run fit pull {branch}")
+        };
         return Err(match status {
             Some(("!", why)) if why.contains("(fetch first)") || why.contains("(non-fast-forward)") => {
                 Error::new(
                     "behind_remote",
                     format!(
-                        "nothing was pushed: {remote} has commits that {branch} lacks; run fit pull {branch}"
+                        "nothing was pushed: {to} on {remote} has commits that {branch} lacks; {advice}"
                     ),
                 )
             }
@@ -412,11 +501,16 @@ pub fn push(
         }
         .with(details));
     }
-    set_upstream(repo, &branch, &remote)?;
+    if !renamed {
+        set_upstream(repo, &branch, &remote)?;
+    }
     drop(lock);
 
     let pushed = status.is_none_or(|(flag, _)| flag != "=");
-    let mut text = if pushed {
+    let mut text = if renamed {
+        let done = if pushed { "pushed" } else { "already there:" };
+        format!("{done} {branch} as {to} on {remote} at {}", short(&tip))
+    } else if pushed {
         format!("pushed {branch} to {remote} at {}", short(&tip))
     } else {
         format!("{remote} already has {branch} at {}", short(&tip))
@@ -433,6 +527,7 @@ pub fn push(
         json!({
             "pushed": pushed,
             "branch": branch,
+            "to": to,
             "remote": remote,
             "commit": tip,
             "unlanded_files": unlanded,

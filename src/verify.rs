@@ -17,6 +17,8 @@ pub struct Outcome {
     pub timed_out: bool,
     /// The end of what the command printed.
     pub output: String,
+    /// Nothing the command started is still running, as far as we can tell.
+    pub quiet: bool,
 }
 
 fn shell(dir: &Path, command: &str) -> Command {
@@ -48,6 +50,8 @@ pub fn run_shown(dir: &Path, command: &str) -> Result<i32> {
 /// Run a command, collecting its output in the file `log`.
 pub fn run_logged(dir: &Path, command: &str, limit: Duration, log: &Path) -> Result<Outcome> {
     let file = File::create(log)?;
+    // Everything the command starts inherits the log, and the lock with it.
+    file.lock()?;
     let mut child = shell(dir, command)
         .stdout(Stdio::from(file.try_clone()?))
         .stderr(Stdio::from(file))
@@ -66,11 +70,13 @@ pub fn run_logged(dir: &Path, command: &str, limit: Duration, log: &Path) -> Res
         pause = (pause * 2).min(Duration::from_millis(100));
     };
     let output = tail(log)?;
+    let quiet = !timed_out && File::open(log)?.try_lock().is_ok();
     let _ = fs::remove_file(log);
     Ok(Outcome {
         exit_code: code(status),
         timed_out,
         output,
+        quiet,
     })
 }
 

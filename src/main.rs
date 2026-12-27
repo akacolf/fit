@@ -5,6 +5,7 @@ mod git;
 mod queue;
 mod remote;
 mod repo;
+mod update;
 mod verify;
 mod watch;
 mod why;
@@ -181,12 +182,18 @@ enum Cmd {
         /// Where it starts [default: the branch you are on or land on]
         #[arg(long, value_name = "COMMIT", requires = "name")]
         from: Option<String>,
+        /// Delete it here, if another branch has all its commits
+        #[arg(long, requires = "name", conflicts_with = "from")]
+        delete: bool,
     },
     /// See what is new on a remote, without changing your branches
     Fetch {
         /// [default: the only remote, or origin]
         #[arg(long)]
         remote: Option<String>,
+        /// Forget the remote's branches that were deleted there
+        #[arg(long)]
+        prune: bool,
     },
     /// Bring a remote's new commits into a branch, merging if both sides moved
     Pull {
@@ -200,6 +207,9 @@ enum Cmd {
     Push {
         /// [default: the branch you are on or land on]
         branch: Option<String>,
+        /// Name of the branch on the remote [default: the same name]
+        #[arg(long, value_name = "NAME")]
+        to: Option<String>,
         /// [default: the branch's own remote, the only remote, or origin]
         #[arg(long)]
         remote: Option<String>,
@@ -209,9 +219,18 @@ enum Cmd {
         #[command(flatten)]
         target: Target,
     },
+    /// Replace fit itself with the latest release
+    Update {
+        /// Only say whether there is a newer release
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 fn run(command: Cmd, as_json: bool) -> Result<Report> {
+    if let Cmd::Update { check } = command {
+        return update::update(check); // works outside a repository too
+    }
     let cwd = std::env::current_dir()?;
     let repo = Repo::discover(&cwd)?;
     let pick = |t: Target| repo.select(t.workspace.as_deref());
@@ -295,14 +314,16 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 timeout_secs: verify_timeout,
             },
         ),
-        Cmd::Branch { name, from } => match name {
+        Cmd::Branch { name, from, delete } => match name {
+            Some(name) if delete => remote::delete_branch(&repo, &name),
             Some(name) => remote::create_branch(&repo, &cwd, &name, from),
             None => remote::list_branches(&repo),
         },
-        Cmd::Fetch { remote } => remote::fetch(&repo, remote),
+        Cmd::Fetch { remote, prune } => remote::fetch(&repo, remote, prune),
         Cmd::Pull { branch, remote } => remote::pull(&repo, &cwd, branch, remote),
-        Cmd::Push { branch, remote } => remote::push(&repo, &cwd, branch, remote),
+        Cmd::Push { branch, to, remote } => remote::push(&repo, &cwd, branch, to, remote),
         Cmd::Drop { target } => commands::drop_workspace(&repo, &pick(target)?),
+        Cmd::Update { .. } => unreachable!("handled above"),
     }
 }
 

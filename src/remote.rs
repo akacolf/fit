@@ -43,12 +43,6 @@ fn check_branch_name(repo: &Repo, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn config(repo: &Repo, key: &str) -> Result<Option<String>> {
-    let out = repo.git.output(&["config", "--get", key])?;
-    let value = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
-    Ok((out.status.success() && !value.is_empty()).then_some(value))
-}
-
 /// The remote to use: the one asked for, else the first of `keys` that is
 /// configured, else the only one there is, else `origin`.
 fn pick_remote(repo: &Repo, asked: Option<String>, keys: &[String]) -> Result<String> {
@@ -71,7 +65,11 @@ fn pick_remote(repo: &Repo, asked: Option<String>, keys: &[String]) -> Result<St
     }
     for key in keys {
         // Git also allows a URL here, or `.` for this repository.
-        if let Some(name) = config(repo, key)?.filter(|n| known.contains(&n.as_str())) {
+        if let Some(name) = repo
+            .git
+            .config(key)?
+            .filter(|n| known.contains(&n.as_str()))
+        {
             return Ok(name);
         }
     }
@@ -88,7 +86,7 @@ fn pick_remote(repo: &Repo, asked: Option<String>, keys: &[String]) -> Result<St
 /// Remember where a branch came from or went to, unless git already knows.
 fn set_upstream(repo: &Repo, branch: &str, remote: &str) -> Result<()> {
     let key = format!("branch.{branch}.remote");
-    if config(repo, &key)?.is_none() {
+    if repo.git.config(&key)?.is_none() {
         let theirs = format!("refs/heads/{branch}");
         repo.git
             .run(&["config", &format!("branch.{branch}.merge"), &theirs])?;
@@ -223,6 +221,23 @@ pub fn list_branches(repo: &Repo) -> Result<Report> {
 }
 
 fn tracked(repo: &Repo, remote: &str) -> Result<BTreeMap<String, String>> {
+    let found = repo.git.fast(|r| {
+        let mut all = BTreeMap::new();
+        for reference in r.references_glob(&format!("refs/remotes/{remote}/*"))? {
+            let reference = reference?;
+            let id = reference.resolve()?.target();
+            let name = reference.name()?.strip_prefix("refs/remotes/");
+            let (Some(id), Some(name)) = (id, name) else {
+                return Err(git2::Error::from_str("not an ordinary ref"));
+            };
+            all.insert(name.to_string(), id.to_string());
+        }
+        all.remove(&format!("{remote}/HEAD"));
+        Ok(all)
+    });
+    if let Some(all) = found {
+        return Ok(all);
+    }
     let out = repo.git.run(&[
         "for-each-ref",
         "--format=%(refname:strip=2)%09%(objectname)",
@@ -287,8 +302,8 @@ pub fn pull(
     let upstream_key = format!("branch.{branch}.remote");
     let remote = pick_remote(repo, remote, std::slice::from_ref(&upstream_key))?;
     let mut upstream = None;
-    if config(repo, &upstream_key)?.as_ref() == Some(&remote) {
-        upstream = config(repo, &format!("branch.{branch}.merge"))?;
+    if repo.git.config(&upstream_key)?.as_ref() == Some(&remote) {
+        upstream = repo.git.config(&format!("branch.{branch}.merge"))?;
     }
 
     // The same name first, because that is where `push` sends it. The upstream can
@@ -411,7 +426,10 @@ fn fetch_one(repo: &Repo, remote: &str, theirs: &str, name: &str) -> Result<Stri
             }
         })?;
     let id = repo.git.commit_id(&temporary);
-    repo.git.run(&["update-ref", "-d", &temporary])?;
+    let deleted = repo.git.fast(|r| r.find_reference(&temporary)?.delete());
+    if deleted.is_none() {
+        repo.git.run(&["update-ref", "-d", &temporary])?;
+    }
     id
 }
 

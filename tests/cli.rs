@@ -1711,6 +1711,30 @@ fn remotes_are_chosen_with_care() {
 }
 
 #[test]
+fn settings_are_read_the_way_git_does() {
+    let (s, _, _) = Sandbox::shared();
+    let fork = s.repo.with_file_name("fork.git");
+    git(&s.repo, &["init", "-q", "--bare", fork.to_str().unwrap()]);
+    git(&s.repo, &["remote", "add", "Fork", fork.to_str().unwrap()]);
+    // Names of branches and remotes keep their case and dots, and the last value
+    // counts, also if it comes from an included file.
+    git(&s.repo, &["checkout", "-q", "-b", "Fix.V1"]);
+    git(&s.repo, &["config", "branch.Fix.V1.pushRemote", "origin"]);
+    assert_eq!(fit(&s.repo, &["push"])["remote"], "origin");
+    let more = s.repo.with_file_name("more.config");
+    fs::write(&more, "[branch \"Fix.V1\"]\n\tPUSHREMOTE = Fork\n").unwrap();
+    git(&s.repo, &["config", "include.path", more.to_str().unwrap()]);
+    let pushed = fit(&s.repo, &["push"]);
+    assert_eq!(
+        (&pushed["branch"], &pushed["remote"]),
+        (&"Fix.V1".into(), &"Fork".into())
+    );
+
+    git(&s.repo, &["checkout", "-q", "--detach"]);
+    fit_err(&s.repo, &["push"], "no_branch");
+}
+
+#[test]
 fn a_push_refused_by_a_hook_says_so() {
     use std::os::unix::fs::PermissionsExt;
     let (s, hub, _) = Sandbox::shared();

@@ -7,7 +7,7 @@
 
 use crate::error::{Error, Result};
 use git2::{DiffOptions, ObjectType, Oid, Repository, Signature};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -50,6 +50,8 @@ pub struct Git {
     guard: Option<File>,
     /// Opened on first use; `None` if this repository needs the git command.
     lib: OnceLock<Option<Mutex<Repository>>>,
+    /// Read on first use, see `config`.
+    config: OnceLock<HashMap<String, String>>,
 }
 
 /// What a ref must hold for an update to go ahead.
@@ -118,6 +120,7 @@ impl Git {
             index: None,
             guard: None,
             lib: OnceLock::new(),
+            config: OnceLock::new(),
         }
     }
 
@@ -188,6 +191,48 @@ impl Git {
         feed(self.command(args), args, input)
     }
 
+    /// A setting, if it has a value. All of them are read at once, the first time,
+    /// and by git: libgit2 does not know every way to configure it.
+    pub fn config(&self, key: &str) -> Result<Option<String>> {
+        let all = match self.config.get() {
+            Some(all) => all,
+            None => {
+                let args = ["config", "--list", "-z"];
+                let out = self.output(&args)?;
+                check(&args, &out)?;
+                // "<key>\n<value>", where the last one of a key counts.
+                let read = split_nul(&out.stdout)
+                    .iter()
+                    .filter_map(|entry| entry.split_once('\n'))
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect();
+                self.config.get_or_init(|| read)
+            }
+        };
+        Ok(all
+            .get(&config_key(key))
+            .filter(|value| !value.is_empty())
+            .cloned())
+    }
+
+    /// The branch that is checked out here. `None` if HEAD is detached.
+    pub fn current_branch(&self) -> Option<String> {
+        let found = self.fast(|r| {
+            let head = r.find_reference("HEAD")?;
+            // Let git deal with names that are unusual in any way.
+            head.symbolic_target()
+                .ok()
+                .flatten()
+                .and_then(|name| name.strip_prefix("refs/heads/"))
+                .map(String::from)
+                .ok_or_else(|| git2::Error::from_str("not on a branch"))
+        });
+        found.or_else(|| {
+            self.run(&["symbolic-ref", "--short", "--quiet", "HEAD"])
+                .ok()
+        })
+    }
+
     /// Like `output`, for commands that talk to a remote.
     pub fn remote_output(&self, args: &[&str]) -> Result<Output> {
         let mut cmd = self.command(args);
@@ -196,7 +241,7 @@ impl Git {
         let chosen = ["GIT_SSH_COMMAND", "GIT_SSH"]
             .iter()
             .any(|var| std::env::var_os(var).is_some())
-            || self.succeeds(&["config", "--get", "core.sshCommand"])?;
+            || self.config("core.sshCommand")?.is_some();
         if !chosen {
             cmd.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
         }
@@ -650,6 +695,20 @@ fn feed(mut cmd: Command, args: &[&str], input: &[u8]) -> Result<String> {
     let out = child.wait_with_output()?;
     check(args, &out)?;
     Ok(text(&out.stdout))
+}
+
+/// How git lists a setting: only the part between the first and the last dot,
+/// such as a branch name, keeps its case.
+fn config_key(key: &str) -> String {
+    match (key.find('.'), key.rfind('.')) {
+        (Some(first), Some(last)) => format!(
+            "{}{}{}",
+            key[..first].to_lowercase(),
+            &key[first..last],
+            key[last..].to_lowercase()
+        ),
+        _ => key.to_lowercase(),
+    }
 }
 
 /// Where a file and a directory have the same name, git calls the file

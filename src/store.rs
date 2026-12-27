@@ -35,13 +35,18 @@ pub use git2::{
 mod tests {
     use std::path::Path;
 
-    #[test]
-    fn nothing_else_names_libgit2() {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for file in std::fs::read_dir(src).unwrap() {
+    fn check(dir: &Path) {
+        for file in std::fs::read_dir(dir).unwrap() {
             let path = file.unwrap().path();
+            if path.is_dir() {
+                check(&path);
+                continue;
+            }
             // The tests of `rules` compare it with libgit2.
-            if path.ends_with("store.rs") || path.ends_with("rules.rs") {
+            if path.extension().is_none_or(|e| e != "rs")
+                || path.ends_with("src/store.rs")
+                || path.ends_with("src/rules.rs")
+            {
                 continue;
             }
             let content = std::fs::read_to_string(&path).unwrap();
@@ -50,5 +55,10 @@ mod tests {
                 assert_eq!(found, None, "{} uses {name}", path.display());
             }
         }
+    }
+
+    #[test]
+    fn nothing_else_names_libgit2() {
+        check(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
     }
 }

@@ -141,7 +141,7 @@ pub fn spawn(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
     }
     let path_arg = path.to_string_lossy().into_owned();
     if only.is_empty() {
-        repo.git.add_worktree(&path_arg, &base)?;
+        repo.git.add_worktree(&path_arg, &base, &repo.root)?;
     } else {
         repo.git.add_sparse_worktree(&path_arg, &base, &only)?;
     }

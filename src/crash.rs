@@ -8,3 +8,12 @@ pub fn step(name: &str) {
         std::process::exit(137);
     }
 }
+
+/// A place where something may go wrong that tests cannot bring about otherwise.
+/// `FIT_FAIL_AT=<name>` makes it fail in a debug build.
+pub fn may_fail(name: &str) -> std::io::Result<()> {
+    if cfg!(debug_assertions) && std::env::var_os("FIT_FAIL_AT").is_some_and(|at| at == name) {
+        return Err(std::io::Error::other(format!("{name} failed on purpose")));
+    }
+    Ok(())
+}

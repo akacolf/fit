@@ -7,6 +7,7 @@
 use crate::crash::note;
 use crate::error::{Error, Result};
 use crate::objects::{self, Item, Object, Objects};
+use crate::refs::{self, Ref, Refs};
 use crate::store::{
     self, Binding, BranchType, Commit, Diff, DiffFindOptions, DiffFormat, DiffOptions,
     DiffStatsFormat, Index, IndexEntry, IndexTime, MergeFileInput, MergeFileOptions, MergeOptions,
@@ -32,6 +33,8 @@ pub struct Git {
     pool: Mutex<Vec<Repository>>,
     /// `None` if libgit2 is to read them all.
     objects: OnceLock<Option<Objects>>,
+    /// `None` if libgit2 is to read them all.
+    refs: OnceLock<Option<Refs>>,
 }
 
 /// With more packs than this, libgit2 reads the objects. It lists all packs whenever it
@@ -148,6 +151,7 @@ impl Git {
             guard: None,
             pool: Mutex::new(Vec::new()),
             objects: OnceLock::new(),
+            refs: OnceLock::new(),
         }
     }
 
@@ -258,8 +262,32 @@ impl Git {
 
     // --- refs and commits
 
+    /// Our reader of refs. Where it has no answer, libgit2 is asked.
+    fn known_refs(&self) -> Option<&Refs> {
+        if self.refs.get().is_none() {
+            let found = self.with(|r| {
+                // With a namespace, refs are in another place.
+                let usual = std::env::var_os("GIT_NAMESPACE").is_none();
+                let refs = usual.then(|| Refs::at(r.path(), r.commondir(), r.object_format()));
+                Ok(refs.flatten())
+            });
+            // What is wrong with the repository is for the caller to find out.
+            let _ = self.refs.set(found.ok()?);
+        }
+        self.refs.get()?.as_ref()
+    }
+
+    fn revision(&self, rev: &str) -> Option<Oid> {
+        self.known_refs()?.find(rev, &|id| self.object(id).ok())
+    }
+
     /// The branch that is checked out here. `None` if HEAD is detached.
     pub fn current_branch(&self) -> Option<String> {
+        match self.known_refs().and_then(|refs| refs.read("HEAD")) {
+            Some(Ref::To(name)) => return name.strip_prefix("refs/heads/").map(String::from),
+            Some(Ref::Id(_)) => return None,
+            _ => {}
+        }
         self.fast(|r| {
             let head = r.find_reference("HEAD")?;
             Ok(head
@@ -277,16 +305,19 @@ impl Git {
         } else {
             format!("{rev}^{{commit}}")
         };
+        if let Some(id) = self.revision(&spec) {
+            return Ok(id.to_string());
+        }
         self.fast(|r| Ok(r.revparse_single(&spec)?.id().to_string()))
             .ok_or_else(|| Error::new("unknown_revision", format!("no such commit: {rev}")))
     }
 
     pub fn tree_of(&self, commit: &str) -> Result<String> {
-        self.with(|r| {
-            Ok(r.revparse_single(&format!("{commit}^{{tree}}"))?
-                .id()
-                .to_string())
-        })
+        let spec = format!("{commit}^{{tree}}");
+        if let Some(id) = self.revision(&spec) {
+            return Ok(id.to_string());
+        }
+        self.with(|r| Ok(r.revparse_single(&spec)?.id().to_string()))
     }
 
     /// Up to `limit` commits from `rev` back along first parents.
@@ -447,6 +478,19 @@ impl Git {
         Ok(text(objects::message(&content)))
     }
 
+    /// The message of an annotated tag, given by the full name of its ref. `None` if the
+    /// ref leads to something else.
+    pub fn tag_message(&self, name: &str) -> Result<Option<String>> {
+        if let Some(Ref::Id(id)) = self.known_refs().and_then(|refs| refs.read(name)) {
+            let (kind, content) = self.object(id)?;
+            return Ok((kind == ObjectType::Tag).then(|| text(objects::tag_message(&content))));
+        }
+        self.with(|r| {
+            let tag = r.find_reference(name)?.peel_to_tag().ok();
+            Ok(tag.map(|tag| text(tag.message_bytes().unwrap_or_default())))
+        })
+    }
+
     /// `Name <email>` of the author of a commit.
     pub fn author(&self, commit: &str) -> Result<String> {
         self.with(|r| Ok(shown(&r.find_commit(oid(commit)?)?.author())))
@@ -461,6 +505,19 @@ impl Git {
 
     /// The refs below `prefix`, by the rest of their names, that lead to a commit.
     pub fn refs(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        if let Some(found) = self.known_refs().and_then(|refs| refs.below(prefix)) {
+            let read = |id| self.object(id).ok();
+            let mut all: Vec<_> = found
+                .into_iter()
+                .filter_map(|(name, id)| {
+                    // Left behind by a clone, a ref can lead nowhere.
+                    let (id, _) = refs::peel(id, read(id)?, Some(ObjectType::Commit), &read)?;
+                    Some((name.strip_prefix(prefix)?.to_string(), id.to_string()))
+                })
+                .collect();
+            all.sort();
+            return Ok(all);
+        }
         self.with(|r| {
             let mut all = Vec::new();
             for found in r.references_glob(&format!("{prefix}*"))? {

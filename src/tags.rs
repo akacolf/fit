@@ -2,7 +2,7 @@
 
 use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
-use crate::git::{Expect, Git, text};
+use crate::git::{Expect, Git};
 use crate::net;
 use crate::remote::{REMOTE_LOCK, branch_or_default, pick_remote};
 use crate::repo::Repo;
@@ -21,29 +21,18 @@ pub struct Args {
 }
 
 pub fn list(repo: &Repo) -> Result<Report> {
-    let mut all = repo.git.with(|r| {
-        let mut all = Vec::new();
-        for (name, commit) in repo.git.refs("refs/tags/")? {
-            // An annotated tag is an object of its own that points to the commit.
-            let subject = r
-                .find_reference(&format!("refs/tags/{name}"))?
-                .peel_to_tag()
-                .ok()
-                .map(|tag| {
-                    let message = text(tag.message_bytes().unwrap_or_default());
-                    message.lines().next().unwrap_or_default().to_string()
-                });
-            let shown = match &subject {
-                Some(subject) => subject.clone(),
-                None => {
-                    let message = repo.git.message(&commit)?;
-                    message.lines().next().unwrap_or_default().to_string()
-                }
-            };
-            all.push((name, commit, subject, shown));
-        }
-        Ok(all)
-    })?;
+    let mut all = Vec::new();
+    for (name, commit) in repo.git.refs("refs/tags/")? {
+        let first = |text: String| text.lines().next().unwrap_or_default().to_string();
+        // An annotated tag is an object of its own that points to the commit.
+        let subject = repo.git.tag_message(&format!("refs/tags/{name}"))?;
+        let subject = subject.map(first);
+        let shown = match &subject {
+            Some(subject) => subject.clone(),
+            None => first(repo.git.message(&commit)?),
+        };
+        all.push((name, commit, subject, shown));
+    }
     all.sort_by(|a, b| by_version(&b.0, &a.0));
     let mut shown = String::new();
     let rows: Vec<Value> = all

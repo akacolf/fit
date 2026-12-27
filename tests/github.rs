@@ -257,6 +257,9 @@ fn a_pull_request_can_be_found_by_its_branch() {
     let shown = s.fit(&["pr", "show", "side"]);
     assert_eq!(shown["pull_request"]["number"], 2);
     assert_eq!(shown["pull_request"]["checks_state"], "none");
+    // Who knows `gh` types this.
+    let viewed = s.fit(&["pr", "view", "side"]);
+    assert_eq!(viewed["pull_request"], shown["pull_request"]);
     let url = "https://github.com/O/N/pull/2/files";
     assert_eq!(s.fit(&["pr", "show", url])["pull_request"]["number"], 2);
     s.err(

@@ -34,6 +34,7 @@ enum Cmd {
         limit: usize,
     },
     /// Show an issue and its comments
+    #[command(visible_alias = "view")]
     Show { issue: String },
     /// Open an issue
     Open {

@@ -24,6 +24,7 @@ enum Cmd {
         limit: usize,
     },
     /// Show a release and its files
+    #[command(visible_alias = "view")]
     Show {
         /// [default: the latest]
         tag: Option<String>,

@@ -32,6 +32,7 @@ enum Cmd {
         limit: usize,
     },
     /// Show a run, its jobs, and the end of the log of those that failed
+    #[command(visible_alias = "view")]
     Show {
         run: u64,
         /// Show whole logs, of all jobs

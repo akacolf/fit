@@ -116,7 +116,7 @@ pub fn start(repo: &Repo, cwd: &Path, from: Option<String>, mut args: Spawn) -> 
     let mut done = spawn_locked(repo, cwd, args).inspect_err(|_| {
         // Leave nothing half-made here either.
         let branch = format!("refs/heads/{name}");
-        let _ = repo.git.run(&["update-ref", "-d", &branch, &tip]);
+        let _ = repo.git.delete_ref(&branch, Some(&tip));
     })?;
     done.json["branch_created"] = true.into();
     Ok(done)

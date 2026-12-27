@@ -252,13 +252,18 @@ impl Git {
     }
 
     fn all_config(&self) -> Result<BTreeMap<String, String>> {
-        let mut all = self.with(|r| {
+        let read = |config: git2::Config| {
             let mut all = BTreeMap::new();
-            r.config()?.snapshot()?.entries(None)?.for_each(|entry| {
+            config.entries(None)?.for_each(|entry| {
                 all.insert(lossy(entry.name_bytes()), lossy(entry.value_bytes()));
             })?;
             Ok(all)
-        })?;
+        };
+        let mut all = match self.with(|r| read(r.config()?.snapshot()?)) {
+            // Those for all repositories count everywhere.
+            Err(e) if e.code == "not_a_repo" => read(git2::Config::open_default()?.snapshot()?)?,
+            other => other?,
+        };
         all.extend(config_from_env());
         Ok(all)
     }
@@ -917,13 +922,7 @@ impl Git {
         let chosen = ["GIT_SSH_COMMAND", "GIT_SSH"]
             .iter()
             .any(|var| std::env::var_os(var).is_some())
-            || match self.config("core.sshCommand") {
-                // Cloning happens outside of a repository.
-                Err(e) if e.code == "not_a_repo" => git2::Config::open_default()?
-                    .get_string("core.sshCommand")
-                    .is_ok(),
-                other => other?.is_some(),
-            };
+            || self.config("core.sshCommand")?.is_some();
         if !chosen {
             cmd.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
         }

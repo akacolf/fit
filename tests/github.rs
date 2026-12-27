@@ -779,6 +779,18 @@ fn how_to_merge_can_be_a_setting() {
     assert!(!deleted(&["--repo", "o/n"]), "it is about this repository");
     assert!(!deleted(&["--auto"]), "as with the option");
 
+    // Outside a repository, settings for all of them still count.
+    let global = s.fake.join("gitconfig");
+    fs::write(&global, "[fit]\n\tauthorEmail = e@f\n").unwrap();
+    let out = s
+        .command(&["pr", "merge", "7", "--repo", "o/n"])
+        .current_dir(&s.fake)
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(email(), "e@f");
+
     // Nothing is merged if it is not clear what to do then.
     let before = s.sent().len();
     s.fit(&["config", "fit.deleteBranch", "maybe"]);

@@ -429,8 +429,8 @@ What gets in my way:
 - **I know git by heart, and not fit.** I reach for git out of habit, and have to read
   `--help` where I would just have typed. Put the rules in your `CLAUDE.md` or `AGENTS.md`,
   or your agent will do the same.
-- **`land` skips `pre-commit` and `commit-msg` hooks, and does not say so.** If a project
-  looks for secrets there, that check is gone. Put it in `--verify`, or run it before you push.
+- **`land` skips `pre-commit` and `commit-msg` hooks in 0.7.0, and does not say so.** I found
+  out in a project that looks for private data there. Later versions run them.
 - **Some errors point the wrong way.** `fit diff` in the main working tree asks for
   `--workspace`, when `--main` is what I need.
 - **Small things are missing**, such as signing off a commit (I write the line myself) and
@@ -474,7 +474,9 @@ credential helpers keep. fit never starts git.
 - Prompts and checkpoints stay local: a normal `git push` does not send
   `refs/fit/`, but `git push --mirror` does.
 - Git-ignored files are not checkpointed, and `drop` deletes them.
-- `land` does not run `pre-commit` or `commit-msg` hooks. Use `--verify`.
+- `land` runs the hooks `pre-commit`, `prepare-commit-msg` and `commit-msg` in the workspace,
+  on the workspace's own changes. If one changes files, they are looked at again and land that
+  way. `--no-hooks` skips them. 0.7.0 and older never ran them. `checkpoint` does not either.
 - `--warm` shares disk blocks on filesystems that can (APFS, Btrfs, XFS) and
   makes a full copy elsewhere.
 - Changes inside submodules are not captured, and `land --verify` does not fetch

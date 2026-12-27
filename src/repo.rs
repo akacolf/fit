@@ -539,6 +539,14 @@ impl Repo {
         Ok(tree.to_string())
     }
 
+    /// A copy of the private index, for hooks to look at and change. It holds what the last
+    /// snapshot found, so the workspace must have been locked since. Remove it afterwards.
+    pub fn index_for_hooks(&self, ws: &Workspace) -> Result<PathBuf> {
+        let copy = Git::at(&ws.path).open()?.path().join("index.fit-hooks");
+        copy_index(&self.index_file(&ws.name), &copy)?;
+        Ok(copy)
+    }
+
     /// Tells one state of the private index file from another.
     fn index_stamp(&self, name: &str) -> String {
         fs::metadata(self.index_file(name)).map_or(String::new(), |m| {

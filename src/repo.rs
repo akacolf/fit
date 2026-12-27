@@ -311,9 +311,7 @@ impl Repo {
         if let Some(ws) = self.current()? {
             return Ok(Some(ws.target));
         }
-        Ok(Git::at(cwd)
-            .run(&["symbolic-ref", "--short", "--quiet", "HEAD"])
-            .ok())
+        Ok(Git::at(cwd).current_branch())
     }
 
     pub fn branch_tip(&self, branch: &str) -> Result<String> {

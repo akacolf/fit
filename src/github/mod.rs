@@ -598,11 +598,23 @@ fn find_token(host: &str) -> Result<Option<String>> {
     Ok(crate::credential::password(&git, host).filter(|token| usable(token)))
 }
 
+/// How long to wait before looking again. Tests are less patient.
+fn pause() -> Duration {
+    let chosen = std::env::var("FIT_CHECKS_PAUSE_MS").ok();
+    let chosen = chosen.filter(|_| cfg!(debug_assertions));
+    let ms = chosen.and_then(|ms| ms.parse().ok());
+    ms.map_or(Duration::from_secs(10), Duration::from_millis)
+}
+
 /// Other people wrote most of this. Keep it from steering the terminal.
+fn harmless_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
 fn harmless(mut report: Report) -> Report {
-    report
-        .text
-        .retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    report.text = harmless_text(&report.text);
     report
 }
 

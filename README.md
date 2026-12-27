@@ -310,7 +310,7 @@ fit pull                                                # get the merged result
 | `pr` | `list`, `open`, `show`, `diff`, `get` as a local branch, `comments`, `comment`, `resolve`, `review`, `checks`, `edit`, `ready`, `merge`, `close`, `reopen` |
 | `issue` | `list`, `show`, `open`, `edit`, `comment`, `close`, `reopen` |
 | `release` | `list`, `show`, `create`, `upload`, `download`, `delete` |
-| `run` | `list`, `show` with the logs of failed jobs, `rerun`, `cancel` |
+| `run` | `list`, `show` with the logs of failed jobs, `watch`, `rerun`, `cancel` |
 | `repo` | `show`, `create`, `fork` |
 | `api <method> <path>` | Anything else, as in `fit api GET repos/{owner}/{repo}/labels` |
 
@@ -324,6 +324,9 @@ fit pull                                                # get the merged result
 - `pr checks` exits with 4 if a check failed, and with 1 and `no_checks` if there are
   none: that nothing failed does not mean that something was tested. While some are
   still running, `--watch` waits, and without it the `state` is `pending`.
+- `run watch <run>` waits for one run, such as that of a release, and then shows it. It exits
+  with 4 and `run_failed` unless the run succeeded, and with 1 and `run_pending` if it is not
+  over after `--timeout` seconds, 1800 by default.
 - `pr merge --delete-branch` keeps a branch that has newer commits, or that another
   pull request is to be merged into.
 - With a remote called `upstream`, the commands are about that repository. Choose

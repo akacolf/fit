@@ -653,6 +653,52 @@ fn a_run_shows_the_end_of_failed_logs() {
 }
 
 #[test]
+fn a_run_can_be_waited_for() {
+    let s = Sandbox::new();
+    let at = "GET repos/o/n/actions/runs/3";
+    let run = |status: &str, conclusion: Value| json!({ "id": 3, "name": "Release", "status": status, "conclusion": conclusion });
+    s.answer(at, 200, run("queued", Value::Null));
+    s.err(&["run", "watch", "3", "--timeout", "0"], "run_pending");
+
+    let jobs = |conclusion: &str| {
+        s.list(
+            "repos/o/n/actions/runs/3/jobs",
+            json!({ "jobs": [
+                { "id": 1, "name": "build", "status": "completed", "conclusion": conclusion },
+            ] }),
+        );
+    };
+    let restart = || fs::remove_file(s.fake.join("log")).unwrap();
+    restart();
+    s.later(at, 2, 200, run("in_progress", Value::Null));
+    s.later(at, 3, 200, run("completed", "success".into()));
+    jobs("success");
+    let out = s.fit(&["run", "watch", "3"]);
+    assert_eq!(out["run"]["conclusion"], "success");
+    assert_eq!(out["run"]["jobs"][0]["name"], "build");
+
+    // The log says why it failed, but cannot steer the terminal.
+    restart();
+    s.later(at, 3, 200, run("completed", "failure".into()));
+    jobs("failure");
+    fs::write(
+        s.fake.join("GET repos_o_n_actions_jobs_1_logs"),
+        "200\nno \x1b[31mspace\n",
+    )
+    .unwrap();
+    let (code, json) = s.raw(&["run", "watch", "3"]);
+    assert_eq!((code, &json["error"]["code"]), (4, &"run_failed".into()));
+    let message = json["error"]["message"].as_str().unwrap();
+    assert!(message.contains("no [31mspace"), "{message:?}");
+
+    // One that somebody stopped did not succeed either.
+    s.answer(at, 200, run("completed", "cancelled".into()));
+    restart();
+    jobs("cancelled");
+    s.err(&["run", "watch", "3"], "run_failed");
+}
+
+#[test]
 fn a_repository_is_created_private_and_becomes_origin() {
     let s = Sandbox::new();
     s.answer(

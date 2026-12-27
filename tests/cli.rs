@@ -730,11 +730,35 @@ fn a_command_cannot_outrun_its_time_limit() {
         let _ = fs::remove_file(&beat);
         let e = fit_err(&ws, &args, "verify_failed");
         assert_eq!(e["error"]["details"]["timed_out"], true);
+        assert_eq!(e["error"]["details"]["left_running"], false);
         let before = beats();
         assert!(before < 200, "it was still going");
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert_eq!(beats(), before, "something is still running");
     }
+}
+
+#[test]
+fn what_outlives_the_time_limit_is_reported() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "n.txt", "n");
+    // Its parent is gone when the time is up, so nothing tells where it came from.
+    let command = "(sleep 8 &); sleep 60";
+    let args = [
+        "land",
+        "-m",
+        "n",
+        "--verify",
+        command,
+        "--verify-timeout",
+        "1",
+    ];
+    let e = fit_err(&ws, &args, "verify_failed");
+    assert_eq!(e["error"]["details"]["timed_out"], true);
+    assert_eq!(e["error"]["details"]["left_running"], true);
+    let message = e["error"]["message"].as_str().unwrap();
+    assert!(message.ends_with("is still running"), "{message}");
 }
 
 #[test]

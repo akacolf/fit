@@ -387,6 +387,10 @@ impl Round<'_> {
 
     fn run(&mut self, tip: &str, tree: &str) -> Result<std::result::Result<(), Error>> {
         let commit = self.repo.as_change(tree, tip)?;
+        if self.site.left_running {
+            // It could change files during the next tests.
+            self.site = TestSite::open(self.repo, tip)?;
+        }
         self.site.check_out(&commit, &self.request.ws.warm)?;
         step("checked-out");
         let command = &self.request.command;
@@ -398,6 +402,7 @@ impl Round<'_> {
             &self.repo.state.join("logs"),
         )?;
         self.site.quiet = quiet && outcome.quiet;
+        self.site.left_running = outcome.left_running;
         let changed = self.site.changed_files(&commit)?;
         Ok(judge(command, &outcome, changed, tip))
     }
@@ -448,6 +453,7 @@ fn judge(
         "command": command,
         "exit_code": outcome.exit_code,
         "timed_out": outcome.timed_out,
+        "left_running": outcome.left_running,
         "output": outcome.output,
         "log": outcome.log,
         "target_commit": tip,
@@ -455,7 +461,7 @@ fn judge(
     });
     if outcome.exit_code != 0 || outcome.timed_out {
         let how = if outcome.timed_out {
-            "took too long".to_string()
+            format!("took too long{}", outcome.leftovers())
         } else {
             format!("exited with {}", outcome.exit_code)
         };
@@ -493,6 +499,8 @@ pub struct TestSite<'a> {
     cloned: bool,
     /// Every command that ran here is over, along with all it started.
     pub quiet: bool,
+    /// Something that ran here could not be stopped.
+    left_running: bool,
     _in_use: Lock,
 }
 
@@ -542,6 +550,7 @@ impl<'a> TestSite<'a> {
                 used: true,
                 cloned: false,
                 quiet: true,
+                left_running: false,
                 _in_use: in_use,
             }),
             None => Self::create(repo, commit),
@@ -584,6 +593,7 @@ impl<'a> TestSite<'a> {
             used: false,
             cloned,
             quiet: true,
+            left_running: false,
             _in_use: in_use,
         })
     }

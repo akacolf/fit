@@ -159,7 +159,7 @@ pub fn check(repo: &Repo, args: &Check) -> Result<Report> {
     let Failure { outcome, changed } = failure;
     let mut code = "verify_failed";
     let how = if outcome.timed_out {
-        "takes too long".to_string()
+        format!("takes too long{}", outcome.leftovers())
     } else if outcome.exit_code != 0 {
         format!("exits with {}", outcome.exit_code)
     } else {
@@ -206,6 +206,7 @@ pub fn check(repo: &Repo, args: &Check) -> Result<Report> {
         "command": args.command,
         "exit_code": outcome.exit_code,
         "timed_out": outcome.timed_out,
+        "left_running": outcome.left_running,
         "files": changed,
         "output": outcome.output,
         "log": outcome.log,

@@ -62,12 +62,17 @@ impl<'a> Site<'a> {
             return Err(Error::new(
                 "bisect_failed",
                 format!(
-                    "`{command}` took over {} seconds on {}; allow more with --timeout",
+                    "`{command}` took over {} seconds on {}{}; allow more with --timeout",
                     limit.as_secs(),
-                    short(commit)
+                    short(commit),
+                    outcome.leftovers()
                 ),
             )
-            .with(json!({ "commit": commit, "output": outcome.output })));
+            .with(json!({
+                "commit": commit,
+                "output": outcome.output,
+                "left_running": outcome.left_running,
+            })));
         }
         Ok(outcome)
     }

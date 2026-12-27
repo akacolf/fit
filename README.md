@@ -144,7 +144,9 @@ the same time, so they should not need the same port or database.
 - When the command fails, fit returns the last 4000 characters it printed and the path of a file
   with all of it, in `.git/fit/logs`. The 50 newest are kept.
 - A command that runs for over 30 minutes is stopped and counts as failed. Change
-  that with `--verify-timeout`.
+  that with `--verify-timeout`. Everything it started is stopped too. If something
+  cannot be, such as a program of another user, the message says so, `left_running`
+  is true, and fit does not use that checkout again.
 
 ## Big repositories
 

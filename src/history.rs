@@ -213,6 +213,25 @@ impl Pattern {
         }
     }
 
+    /// Whether `text`, taken as `extended` takes it, finds nothing but itself. No line of a
+    /// file that lacks those bytes can then match, which is much faster to see at once.
+    pub fn may_match(text: &str, ignore_case: bool, file: &[u8]) -> bool {
+        let special = |c: char| r".[]\()*+?{}|^$".contains(c);
+        if ignore_case || text.is_empty() || text.contains(special) {
+            return true;
+        }
+        // SAFETY: both are read for the lengths that are given.
+        !unsafe {
+            libc::memmem(
+                file.as_ptr().cast(),
+                file.len(),
+                text.as_ptr().cast(),
+                text.len(),
+            )
+        }
+        .is_null()
+    }
+
     pub fn matches(&self, line: &[u8]) -> bool {
         let Ok(line) = CString::new(line) else {
             return false; // binary

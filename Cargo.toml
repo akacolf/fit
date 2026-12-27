@@ -23,3 +23,10 @@ serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"
+
+# Agents start fit all the time. This makes the binary smaller and a little quicker to
+# start, for about a minute more to build. Panics still unwind, which removes lock files
+# and keeps their exit code.
+[profile.release]
+lto = "fat"
+codegen-units = 1

@@ -136,6 +136,8 @@ pub struct Repo {
     pub git: Git,
     /// Top level of the working tree the command was run from.
     pub cwd_top: PathBuf,
+    /// Git there, if that is not the main working tree.
+    elsewhere: Option<Git>,
 }
 
 /// The index of a working tree that others use too, for us to change.
@@ -225,26 +227,37 @@ pub struct Lock(#[allow(dead_code)] File);
 
 impl Repo {
     pub fn discover(cwd: &Path) -> Result<Self> {
-        let (top, common, root) = Git::at(cwd).with(|r| {
-            let not_a_repo = || Error::new("not_a_repo", "not inside a git working tree");
-            let top = fs::canonicalize(r.workdir().ok_or_else(not_a_repo)?)?;
-            // Inside .git there is no working tree.
-            if fs::canonicalize(cwd)?.starts_with(fs::canonicalize(r.path())?) {
-                return Err(not_a_repo());
-            }
-            let common = fs::canonicalize(r.commondir())?;
-            Ok((top, common, fs::canonicalize(worktree::main_of(r)?)?))
-        })?;
+        let r = Git::at(cwd).open()?;
+        let not_a_repo = || Error::new("not_a_repo", "not inside a git working tree");
+        let top = fs::canonicalize(r.workdir().ok_or_else(not_a_repo)?)?;
+        // Inside .git there is no working tree.
+        if fs::canonicalize(cwd)?.starts_with(fs::canonicalize(r.path())?) {
+            return Err(not_a_repo());
+        }
+        let common = fs::canonicalize(r.commondir())?;
+        let root = fs::canonicalize(worktree::main_of(&r)?)?;
         let state = common.join("fit");
         for dir in ["workspaces", "index", "locks", "guards", "queue"] {
             fs::create_dir_all(state.join(dir))?;
         }
+        // The repository that was opened to find all this serves for what follows.
+        let (git, elsewhere) = if top == root {
+            (Git::keeping(&root, r), None)
+        } else {
+            (Git::at(&root), Some(Git::keeping(&top, r)))
+        };
         Ok(Self {
-            git: Git::at(&root),
+            git,
             root,
             state,
             cwd_top: top,
+            elsewhere,
         })
+    }
+
+    /// Git in the working tree the command was run from.
+    pub fn here(&self) -> &Git {
+        self.elsewhere.as_ref().unwrap_or(&self.git)
     }
 
     // --- locks. Order: workspace first, then repo.
@@ -412,6 +425,10 @@ impl Repo {
         if let Some(ws) = self.current()? {
             return Ok(Some(ws.target));
         }
+        // Within the working tree that `here` has open, there is no need to open it again.
+        if cwd.starts_with(&self.cwd_top) {
+            return Ok(self.here().current_branch());
+        }
         Ok(Git::at(cwd).current_branch())
     }
 
@@ -516,6 +533,12 @@ impl Repo {
 
     /// Record the workspace's files, including untracked ones, as a git tree.
     pub fn snapshot(&self, ws: &Workspace) -> Result<String> {
+        Ok(self.snapshot_index(ws)?.0)
+    }
+
+    /// `snapshot`, along with the index that holds the files of that tree. Going through it
+    /// is much faster than reading the tree again.
+    pub fn snapshot_index(&self, ws: &Workspace) -> Result<(String, store::Index)> {
         if !ws.path.exists() {
             return Err(Error::new(
                 "workspace_missing",
@@ -537,7 +560,7 @@ impl Repo {
             index.write()?;
             fs::write(stored, self.index_stamp(&ws.name))?;
         }
-        Ok(tree.to_string())
+        Ok((tree.to_string(), index))
     }
 
     /// A copy of the private index, for hooks to look at and change. It holds what the last

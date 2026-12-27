@@ -1,5 +1,6 @@
 mod bisect;
 mod change;
+mod check;
 mod clone;
 mod commands;
 mod conflicts;
@@ -21,6 +22,7 @@ mod watch;
 mod why;
 
 use change::Way;
+use check::Check;
 use clap::{Args, Parser, Subcommand};
 use commands::{CheckpointArgs, Land, Report, Spawn};
 use conflicts::Choice;
@@ -301,6 +303,26 @@ enum Cmd {
         verify_timeout: u64,
         /// If --verify fails, run it up to this many times more before refusing
         #[arg(long, value_name = "TIMES", default_value_t = 0, requires = "verify")]
+        reruns: u32,
+    },
+    /// Test a branch as it is, and find the commit that broke it
+    Check {
+        /// [default: the branch you are on or land on]
+        branch: Option<String>,
+        /// The command that must pass
+        #[arg(long, value_name = "COMMAND")]
+        verify: String,
+        /// A commit that passes [default: the newest that did in an earlier check]
+        #[arg(long, value_name = "COMMIT")]
+        good: Option<String>,
+        /// Also copy this git-ignored path into the checkout (repeatable)
+        #[arg(long, value_name = "PATH")]
+        warm: Vec<PathBuf>,
+        /// Seconds before a run is stopped and counts as failed
+        #[arg(long, value_name = "SECONDS", default_value_t = 1800)]
+        verify_timeout: u64,
+        /// If a commit fails, test it up to this many times more to be sure
+        #[arg(long, value_name = "TIMES", default_value_t = 0)]
         reruns: u32,
     },
     /// Create a branch, or list all branches
@@ -679,6 +701,24 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 message,
                 verified,
                 verify,
+                timeout_secs: verify_timeout,
+                reruns,
+            },
+        ),
+        Cmd::Check {
+            branch,
+            verify,
+            good,
+            warm,
+            verify_timeout,
+            reruns,
+        } => check::check(
+            &repo,
+            &Check {
+                branch: remote::branch_or_default(&repo, &cwd, branch)?,
+                command: verify,
+                good,
+                warm,
                 timeout_secs: verify_timeout,
                 reruns,
             },

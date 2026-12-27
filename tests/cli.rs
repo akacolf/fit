@@ -2593,3 +2593,139 @@ fn cloned_workspaces_hold_exactly_the_commit() {
     assert!(!cloned);
     exact(&two);
 }
+
+// --- testing a branch after landing
+
+#[test]
+fn check_finds_the_landing_that_broke_the_branch() {
+    let s = Sandbox::new();
+    let runs = s.repo.with_file_name("runs");
+    let command = format!("echo run >> '{}'; test ! -e bad.txt", runs.display());
+    let check = ["check", "main", "--verify", &command];
+    let out = fit(&s.repo, &check);
+    assert_eq!(out["passed"], true);
+    // Nothing new, so nothing to run.
+    assert_eq!(fit(&s.repo, &check)["runs"], 0);
+
+    let ws = fit(&s.repo, &["spawn", "one", "--agent", "bob"]);
+    let ws = PathBuf::from(ws["workspace"]["path"].as_str().unwrap());
+    let mut landed = Vec::new();
+    for i in 0..10 {
+        let file = if i == 6 {
+            "bad.txt".into()
+        } else {
+            format!("{i}.txt")
+        };
+        write(&ws, &file, "x");
+        let out = fit(&ws, &["land", "-m", &format!("change {i}")]);
+        landed.push(out["commit"].as_str().unwrap().to_string());
+    }
+    fs::remove_file(&runs).unwrap();
+    // From inside a workspace, it is about the branch that it lands on.
+    let e = fit_err(&ws, &["check", "--verify", &command], "verify_failed");
+    let details = &e["error"]["details"];
+    assert_eq!(details["culprit"]["commit"], landed[6]);
+    assert_eq!(details["culprit"]["message"], "change 6");
+    assert_eq!(details["culprit"]["workspace"], "one");
+    assert_eq!(details["culprit"]["agent"], "bob");
+    assert_eq!(details["last_good"], landed[5]);
+    let count = fs::read_to_string(&runs).unwrap().lines().count();
+    assert_eq!(details["runs"], count);
+    assert!(count <= 5, "{count} runs for 10 commits");
+
+    // Nothing was changed, and once it is repaired it passes.
+    assert_eq!(git(&s.repo, &["rev-parse", "main"]), landed[9]);
+    assert_eq!(git(&s.repo, &["status", "--porcelain"]), "");
+    fs::remove_file(ws.join("bad.txt")).unwrap();
+    fit(&ws, &["land", "-m", "repair"]);
+    assert_eq!(fit(&s.repo, &check)["passed"], true);
+}
+
+#[test]
+fn check_says_what_it_does_not_know() {
+    let s = Sandbox::new();
+    let first = git(&s.repo, &["rev-parse", "main"]);
+    let ws = s.spawn("one");
+    write(&ws, "bad.txt", "x");
+    let landed = fit(&ws, &["land", "-m", "bad"])["commit"].clone();
+    let command = "test ! -e bad.txt";
+    let e = fit_err(&s.repo, &["check", "--verify", command], "verify_failed");
+    assert_eq!(e["error"]["details"]["culprit"], Value::Null);
+    let args = ["check", "--verify", command, "--good", &first];
+    let e = fit_err(&s.repo, &args, "verify_failed");
+    assert_eq!(e["error"]["details"]["culprit"]["commit"], landed);
+
+    // A commit from elsewhere is no help, and neither is one that was reset away.
+    git(&s.repo, &["checkout", "-q", "--orphan", "other"]);
+    git(&s.repo, &["commit", "-q", "-m", "other"]);
+    let args = ["check", "main", "--verify", command, "--good", "other"];
+    fit_err(&s.repo, &args, "not_an_ancestor");
+}
+
+#[test]
+fn landings_go_on_during_a_check() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    let (begun, go) = (s.repo.with_file_name("begun"), s.repo.with_file_name("go"));
+    let command = format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done",
+        begun.display(),
+        go.display()
+    );
+    let tip = git(&s.repo, &["rev-parse", "main"]);
+    let check = start(&s.repo, &["check", "--verify", &command]);
+    wait_until("the check has begun", || begun.exists());
+    write(&ws, "n.txt", "n");
+    fit(&ws, &["land", "-m", "n", "--verify", "test -e n.txt"]);
+    fs::write(&go, "").unwrap();
+    let (code, json) = finish(check);
+    assert_eq!(code, 0, "{json}");
+    assert_eq!(json["commit"], tip);
+}
+
+#[test]
+fn check_does_not_accept_a_command_that_repairs_files() {
+    let s = Sandbox::new();
+    let first = git(&s.repo, &["rev-parse", "main"]);
+    write(&s.repo, "b.txt", "bad\n");
+    git(&s.repo, &["commit", "-qam", "by hand"]);
+    let bad = git(&s.repo, &["rev-parse", "main"]);
+    write(&s.repo, "c.txt", "c");
+    git(&s.repo, &["add", "c.txt"]);
+    git(&s.repo, &["commit", "-qm", "harmless"]);
+
+    let repairs = "test \"$(cat b.txt)\" = b || echo b > b.txt";
+    let args = [
+        "check", "--verify", repairs, "--good", &first, "--reruns", "2",
+    ];
+    let e = fit_err(&s.repo, &args, "changed_during_verify");
+    let details = &e["error"]["details"];
+    assert_eq!(details["files"], serde_json::json!(["b.txt"]));
+    // It was not landed with fit, so only the commit is known.
+    assert_eq!(details["culprit"]["commit"], bad);
+    assert_eq!(details["culprit"]["workspace"], Value::Null);
+    assert_eq!(details["runs"], 2);
+    // It did not count as passing, so it fails again.
+    fit_err(&s.repo, &args, "changed_during_verify");
+}
+
+#[test]
+fn check_can_run_a_flaky_command_again_and_stops_one_that_hangs() {
+    let s = Sandbox::new();
+    let command = flaky(&s, 2);
+    let args = ["check", "--verify", &command, "--reruns", "2"];
+    assert_eq!(fit(&s.repo, &args)["runs"], 3);
+
+    let args = [
+        "check",
+        "--verify",
+        "sleep 60",
+        "--verify-timeout",
+        "1",
+        "--reruns",
+        "2",
+    ];
+    let e = fit_err(&s.repo, &args, "verify_failed");
+    assert_eq!(e["error"]["details"]["timed_out"], true);
+    assert_eq!(e["error"]["details"]["runs"], 1);
+}

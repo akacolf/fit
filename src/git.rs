@@ -535,6 +535,14 @@ impl Git {
             .collect())
     }
 
+    /// The commits that `tip` has and `base` does not, oldest first, taking each
+    /// merge as a whole.
+    pub fn landed_since(&self, base: &str, tip: &str) -> Result<Vec<String>> {
+        let range = format!("{base}..{tip}");
+        let list = self.run(&["rev-list", "--first-parent", "--reverse", &range])?;
+        Ok(list.lines().map(String::from).collect())
+    }
+
     pub fn is_ancestor(&self, ancestor: &str, of: &str) -> Result<bool> {
         if ancestor == of {
             return Ok(true);

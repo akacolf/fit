@@ -927,6 +927,76 @@ fn hooks_have_a_say_in_commits() {
 }
 
 #[test]
+fn hooks_have_a_say_in_landings() {
+    for verify in [&[][..], &["--verify", "true"]] {
+        let s = Sandbox::new();
+        let ws = s.spawn("one");
+        let land = |more: &[&'static str]| [&["land", "-m", "x"], verify, more].concat();
+        let before = git(&s.repo, &["rev-parse", "main"]);
+
+        // It sees new files as staged, and nothing of what others landed.
+        commit(&s.repo, "other.txt", "secret\n");
+        let moved = git(&s.repo, &["rev-parse", "main"]);
+        assert_ne!(before, moved);
+        hook(
+            &s.repo,
+            "pre-commit",
+            "git diff --cached --name-only >&2; ! git diff --cached | grep -q secret",
+        );
+        write(&ws, "new.txt", "secret\n");
+        let out = fit_err(&ws, &land(&[]), "hook_failed");
+        let said = out["error"]["message"].as_str().unwrap();
+        assert!(said.contains("nothing was landed"), "{said}");
+        assert!(said.ends_with("\nnew.txt"), "{said}");
+        assert_eq!(git(&s.repo, &["rev-parse", "main"]), moved);
+        assert_eq!(read(&ws, "new.txt"), "secret\n");
+        // The agent's own staging area is as it was.
+        assert_eq!(git(&ws, &["diff", "--cached", "--name-only"]), "");
+        write(&ws, "new.txt", "fine\n");
+        fit(&ws, &land(&[]));
+
+        // One that formats, and one that adds to the message.
+        hook(
+            &s.repo,
+            "pre-commit",
+            "echo formatted > a.txt; git add a.txt",
+        );
+        hook(&s.repo, "commit-msg", "echo 'Ticket: 7' >> \"$1\"");
+        write(&ws, "a.txt", "new\n");
+        fit(&ws, &land(&[]));
+        assert_eq!(git(&s.repo, &["show", "main:a.txt"]), "formatted");
+        assert_eq!(git(&s.repo, &["log", "-1", "--format=%B"]), "x\nTicket: 7");
+        assert_eq!(read(&ws, "a.txt"), "formatted\n");
+
+        // One that never agrees with itself.
+        hook(&s.repo, "pre-commit", "echo more >> a.txt");
+        write(&ws, "b.txt", "new\n");
+        let out = fit_err(&ws, &land(&[]), "changed_during_hooks");
+        assert_eq!(out["error"]["details"]["files"], json!(["a.txt"]));
+        fit(&ws, &land(&["--no-hooks"]));
+        assert_eq!(git(&s.repo, &["log", "-1", "--format=%B"]), "x");
+
+        // Without changes there is nothing to ask about.
+        hook(&s.repo, "pre-commit", "exit 1");
+        assert_eq!(fit(&ws, &land(&[]))["landed"], false);
+    }
+}
+
+#[test]
+fn landing_finds_hooks_that_only_the_main_working_tree_has() {
+    let s = Sandbox::new();
+    git(&s.repo, &["config", "core.hooksPath", "cache/hooks"]);
+    hook(&s.repo, "pre-commit", "pwd >&2; exit 1");
+    fs::create_dir(s.repo.join("cache")).unwrap();
+    fs::rename(s.repo.join(".git/hooks"), s.repo.join("cache/hooks")).unwrap();
+    let ws = s.spawn("one");
+    write(&ws, "a.txt", "new\n");
+    let out = fit_err(&ws, &["land", "-m", "x"], "hook_failed");
+    let said = out["error"]["message"].as_str().unwrap();
+    assert!(said.trim_end().ends_with("/one"), "{said}");
+}
+
+#[test]
 fn a_branch_can_go_back_and_return() {
     let s = Sandbox::new();
     let old = git(&s.repo, &["rev-parse", "main"]);

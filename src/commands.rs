@@ -1,6 +1,7 @@
 use crate::crash::step;
 use crate::error::{Error, Result};
-use crate::git::{By, Expect};
+use crate::git::{By, Expect, Git};
+use crate::hooks;
 use crate::known::Known;
 use crate::queue::{self, Answer, Request};
 use crate::remote;
@@ -747,6 +748,8 @@ pub fn move_to(
 
 pub struct Land {
     pub message: String,
+    /// Run the hooks that git runs before a commit.
+    pub hooks: bool,
     pub verified: bool,
     pub verify: Option<String>,
     pub timeout_secs: u64,
@@ -764,16 +767,97 @@ pub fn land(repo: &Repo, ws: &Workspace, args: Land) -> Result<Report> {
     if args.message.trim().is_empty() {
         return Err(Error::new("empty_message", "the commit message is empty"));
     }
-    let message = format!("{}\n", args.message.trim_end());
+    let mut message = format!("{}\n", args.message.trim_end());
+    let mut checked = None;
+    if args.hooks
+        && let Some((said, tree)) = ask_hooks(repo, ws, &message)?
+    {
+        message = format!("{}\n", said.trim_end());
+        checked = Some(tree);
+        if message.trim().is_empty() {
+            return Err(Error::new("empty_message", "a hook emptied the message"));
+        }
+    }
+    let checked = checked.as_deref();
     let landed = match args.verify {
         Some(command) => {
             let limits = (args.timeout_secs, args.reruns);
-            land_tested(repo, ws, message, command, limits)
+            land_tested(repo, ws, message, command, limits, checked)
         }
-        None => land_now(repo, ws, &message, args.verified),
+        None => land_now(repo, ws, &message, args.verified, checked),
     }?;
     crate::gc::if_needed(repo);
     Ok(landed)
+}
+
+/// Have the hooks for a new commit look at the workspace's changes. Returns the message and
+/// the files they agreed to, or nothing if there are no hooks or no changes.
+///
+/// They run in the workspace, where the tools they need are, and not on the merged result:
+/// what others landed is not for them to judge.
+fn ask_hooks(repo: &Repo, ws: &Workspace, message: &str) -> Result<Option<(String, String)>> {
+    let here = Git::at(&ws.path).open()?;
+    let any = hooks::Proposal {
+        verb: "landed",
+        index: None,
+        main: &repo.root,
+    };
+    if !any.has_hooks(&here) {
+        return Ok(None);
+    }
+    let mut before = None;
+    // One that formats files changes them the first time, and agrees the second time.
+    for _ in 0..2 {
+        let (tree, index) = {
+            // Released while they run, as they may use fit themselves.
+            let _lock = repo.lock(&ws.name)?;
+            let head = repo.autosave(ws)?.0;
+            if head.tree == repo.git.tree_of(&head.meta.base)? {
+                return Ok(None);
+            }
+            (head.tree, repo.index_for_hooks(ws)?)
+        };
+        let proposal = hooks::Proposal {
+            index: Some(&index),
+            ..any
+        };
+        let answer = proposal.check(&here, message);
+        let _ = std::fs::remove_file(&index);
+        let answer = answer?;
+        let _lock = repo.lock(&ws.name)?;
+        let now = repo.autosave(ws)?.0.tree;
+        if now == tree {
+            return Ok(Some((answer, tree)));
+        }
+        before = Some((tree, now));
+    }
+    let (old, new) = before.expect("it ran at least once");
+    let files = repo.git.changes(&old, &new)?;
+    Err(edited_since(files.into_iter().map(|(_, path)| path)))
+}
+
+fn edited_since(files: impl Iterator<Item = String>) -> Error {
+    let files: Vec<String> = files.collect();
+    Error::new(
+        "changed_during_hooks",
+        format!(
+            "nothing was landed: files changed while the commit hooks looked at them: {}; land \
+             again, or if a hook changes them every time, add --no-hooks",
+            files.join(", ")
+        ),
+    )
+    .with(json!({ "files": files }))
+}
+
+/// Refuse files that the hooks have not seen.
+fn still_checked(repo: &Repo, head: &Checkpoint, checked: Option<&str>) -> Result<()> {
+    match checked {
+        Some(tree) if tree != head.tree => {
+            let files = repo.git.changes(tree, &head.tree)?;
+            Err(edited_since(files.into_iter().map(|(_, path)| path)))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn land_tested(
@@ -782,6 +866,7 @@ fn land_tested(
     message: String,
     command: String,
     (timeout_secs, reruns): (u64, u32),
+    checked: Option<&str>,
 ) -> Result<Report> {
     let head = {
         // Released before the tests, so the agent can go on working.
@@ -791,6 +876,7 @@ fn land_tested(
     if head.tree == repo.git.tree_of(&head.meta.base)? {
         return nothing_to_land(ws);
     }
+    still_checked(repo, &head, checked)?;
     let answer = queue::submit(
         repo,
         &Request {
@@ -915,7 +1001,13 @@ fn landed(
     )
 }
 
-fn land_now(repo: &Repo, ws: &Workspace, message: &str, verified: bool) -> Result<Report> {
+fn land_now(
+    repo: &Repo,
+    ws: &Workspace,
+    message: &str,
+    verified: bool,
+    checked: Option<&str>,
+) -> Result<Report> {
     let _ws_lock = repo.lock(&ws.name)?;
     let _repo_lock = repo.lock_repo()?;
 
@@ -925,6 +1017,7 @@ fn land_now(repo: &Repo, ws: &Workspace, message: &str, verified: bool) -> Resul
     if head.tree == repo.git.tree_of(base)? {
         return nothing_to_land(ws);
     }
+    still_checked(repo, &head, checked)?;
 
     let mut proof = None;
     if verified {

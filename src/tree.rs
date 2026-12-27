@@ -75,29 +75,12 @@ pub fn commit(repo: &Repo, message: &str, allow_secrets: bool) -> Result<Report>
     shared.repo.index()?.write()?;
     shared.finish()?;
     let r = here.open()?;
-    let refused = |hook: &str, said: String| {
-        Error::new(
-            "hook_failed",
-            format!("nothing was committed: the {hook} hook refused it\n{said}"),
-        )
+    let proposal = hooks::Proposal {
+        verb: "committed",
+        index: None,
+        main: dir,
     };
-    let (passed, said) = hooks::ask(&r, "pre-commit", &[], "")?;
-    if !passed {
-        return Err(refused("pre-commit", said));
-    }
-    let file = r.path().join("COMMIT_EDITMSG");
-    fs::write(&file, format!("{}\n", message.trim_end()))?;
-    let name = file.to_string_lossy().into_owned();
-    for (hook, args) in [
-        ("prepare-commit-msg", &[name.as_str(), "message"][..]),
-        ("commit-msg", &[name.as_str()][..]),
-    ] {
-        let (passed, said) = hooks::ask(&r, hook, args, "")?;
-        if !passed {
-            return Err(refused(hook, said));
-        }
-    }
-    let message = text(&fs::read(&file)?);
+    let message = proposal.check(&r, message)?;
     let mut index = r.index()?;
     index.read(true)?;
     let tree = index.write_tree_to(&r)?.to_string();

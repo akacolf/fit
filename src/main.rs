@@ -354,6 +354,9 @@ enum Cmd {
         /// Land without a test, whatever fit.verify says
         #[arg(long, conflicts_with_all = ["verify", "verified"])]
         no_verify: bool,
+        /// Skip the hooks pre-commit, prepare-commit-msg and commit-msg
+        #[arg(long)]
+        no_hooks: bool,
         /// Seconds before the test is stopped and counts as failed [default: 1800]
         #[arg(long, value_name = "SECONDS", conflicts_with_all = ["verified", "no_verify"])]
         verify_timeout: Option<u64>,
@@ -887,6 +890,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             verified,
             verify,
             no_verify,
+            no_hooks,
             verify_timeout,
             reruns,
         } => {
@@ -903,6 +907,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             }
             let args = Land {
                 message,
+                hooks: !no_hooks,
                 verified,
                 verify,
                 timeout_secs: verify_timeout.unwrap_or(1800),

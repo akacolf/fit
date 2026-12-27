@@ -1,5 +1,6 @@
 mod bisect;
 mod change;
+mod clone;
 mod commands;
 mod conflicts;
 mod crash;

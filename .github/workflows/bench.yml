@@ -1,0 +1,40 @@
+name: Benchmark
+
+# Compares fit in a big repository with a released version. Started by hand, and not a
+# check that has to pass: runners differ too much from run to run for limits.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BEFORE: v0.4.0
+  FILES: "10000"
+
+jobs:
+  scale:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BEFORE }}
+          path: before
+      - run: rustup update stable && rustup default stable
+      - run: cargo build --release --locked
+      - run: cargo build --release --locked
+        working-directory: before
+      # In turns, so that a slow spell of the machine does not hit only one of them.
+      - run: |
+          for round in 1 2; do
+            echo "== $BEFORE, round $round"
+            python3 bench/bench.py scale --files "$FILES" --fit before/target/release/fit
+            echo "== this branch, round $round"
+            python3 bench/bench.py scale --files "$FILES" --fit target/release/fit
+          done

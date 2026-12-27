@@ -5,14 +5,19 @@
 //! might do differently, goes to the git command, which stays the authority:
 //! every in-process call falls back to it on any error.
 
+use crate::clone;
 use crate::error::{Error, Result};
-use git2::{DiffOptions, ObjectType, Oid, Repository, Signature};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::File;
+use git2::{DiffOptions, IndexEntry, IndexTime, ObjectType, Oid, Repository, Signature};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fs::{File, Metadata};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 /// The git to run. On macOS, `/usr/bin/git` is a launcher that looks up the real
 /// binary on every call and can double the cost, so do that lookup just once.
@@ -236,9 +241,67 @@ impl Git {
         })
     }
 
-    /// Create a working tree with the files of `commit`.
-    pub fn add_worktree(&self, path: &str, commit: &str) -> Result<()> {
-        let mut args = vec!["worktree", "add", "--quiet", "--detach", "--", path, commit];
+    /// Set the time of all files in the index, and note the new times there for those
+    /// that did not change since git last looked. `false` if that is not possible
+    /// in-process; some files may have the new time then.
+    pub fn renew_files(&self, now: SystemTime) -> Result<bool> {
+        // A file as new as the index may have changed right after git looked, without
+        // getting another time. Git reads those again, and notes what it finds.
+        if self.fast(|r| Ok(!recent(r, &r.index()?)?.is_empty())) == Some(true) {
+            // Clocks of file systems can be this coarse.
+            std::thread::sleep(Duration::from_millis(10));
+            // It fails if a file did change, which is not a problem here.
+            self.output(&["update-index", "-q", "--refresh"])?;
+        }
+        let done = self.fast(|r| {
+            let mut index = r.index()?;
+            let recent = recent(r, &index)?;
+            let top = r
+                .workdir()
+                .ok_or_else(|| git2::Error::from_str("no working tree"))?;
+            let files: Vec<_> = index
+                .iter()
+                .filter(|e| matches!(e.mode, 0o100644 | 0o100755))
+                .collect();
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let renewed = std::thread::scope(|scope| {
+                let workers: Vec<_> = files
+                    .chunks(files.len().div_ceil(threads).max(1))
+                    .map(|part| scope.spawn(|| renew_entries(top, part, now)))
+                    .collect();
+                workers
+                    .into_iter()
+                    .map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                    .collect::<std::io::Result<Vec<_>>>()
+            })
+            .map_err(|e| git2::Error::from_str(&e.to_string()))?;
+            for entry in renewed.iter().flatten() {
+                if !recent.contains(&entry.path) {
+                    index.add(entry)?;
+                }
+            }
+            index.write()
+        });
+        Ok(done.is_some())
+    }
+
+    /// Create a working tree with the files of `commit`. `from` is one that may have
+    /// many of them already.
+    pub fn add_worktree(&self, path: &str, commit: &str, from: &Path) -> Result<()> {
+        if let Some(plan) = clone::Plan::new(from, commit) {
+            let empty = ["worktree", "add", "--quiet", "--detach", "--no-checkout"];
+            self.run(&[&empty[..], &["--", path, commit]].concat())?;
+            if plan.fill(&self.dir.join(path), commit).is_ok() {
+                return Ok(());
+            }
+            self.run(&["worktree", "remove", "--force", "--", path])?;
+        }
+        let whole = ["worktree", "add", "--quiet", "--detach", "--"];
+        self.run_parallel(&[&whole[..], &[path, commit]].concat())
+    }
+
+    /// Run a git command that writes many files.
+    pub fn run_parallel(&self, args: &[&str]) -> Result<()> {
         // By default git writes one file at a time. Zero means one worker per
         // core; git still uses a single one if there are few files.
         let key = "checkout.workers";
@@ -246,10 +309,33 @@ impl Git {
             Some(chosen) => chosen,
             None => self.config(key)?.is_some(),
         };
-        if !chosen {
-            args.splice(0..0, ["-c", "checkout.workers=0"]);
+        let workers: &[&str] = if chosen {
+            &[]
+        } else {
+            &["-c", "checkout.workers=0"]
+        };
+        self.run(&[workers, args].concat()).map(drop)
+    }
+
+    /// Run the hook that `git worktree add` runs when it has written the files.
+    pub fn after_checkout(&self, commit: &str) -> Result<()> {
+        let name = "post-checkout";
+        if self.fast(|r| Ok(has_hook(r, &r.config()?, name))) == Some(false) {
+            return Ok(());
         }
-        self.run(&args).map(drop)
+        let nothing = "0".repeat(commit.len());
+        // Like there, a hook that fails does not undo the checkout.
+        self.output(&[
+            "hook",
+            "run",
+            "--ignore-missing",
+            name,
+            "--",
+            &nothing,
+            commit,
+            "1",
+        ])
+        .map(drop)
     }
 
     /// Create a working tree with only some directories of `commit`, and the files
@@ -816,11 +902,7 @@ fn open_in_process(dir: &Path) -> Option<Repository> {
         }
     }
     // libgit2 runs no hooks; this one is told about every ref update.
-    let hooks = match config.get_path("core.hookspath") {
-        Ok(path) => repo.workdir().unwrap_or(repo.path()).join(path),
-        Err(_) => repo.commondir().join("hooks"),
-    };
-    if hooks.join("reference-transaction").exists() {
+    if has_hook(&repo, &config, "reference-transaction") {
         return None;
     }
     if repo
@@ -832,6 +914,84 @@ fn open_in_process(dir: &Path) -> Option<Repository> {
         return None;
     }
     Some(repo)
+}
+
+pub fn renew_file(path: &Path, now: SystemTime) -> std::io::Result<Metadata> {
+    let file = File::open(path)?;
+    file.set_modified(now)?;
+    file.metadata()
+}
+
+/// An index entry with the size and times of a file, as git would write it.
+pub fn index_entry(entry: &IndexEntry, found: &Metadata) -> IndexEntry {
+    // Git, too, keeps only the lower 32 bits of all of these.
+    let time = |secs: i64, nanos: i64| IndexTime::new(secs as i32, nanos as u32);
+    IndexEntry {
+        ctime: time(found.ctime(), found.ctime_nsec()),
+        mtime: time(found.mtime(), found.mtime_nsec()),
+        dev: found.dev() as u32,
+        ino: found.ino() as u32,
+        mode: entry.mode,
+        uid: found.uid(),
+        gid: found.gid(),
+        file_size: found.len() as u32,
+        id: entry.id,
+        flags: entry.flags,
+        flags_extended: entry.flags_extended,
+        path: entry.path.clone(),
+    }
+}
+
+/// The files in the index that changed at the same time as it, or later.
+fn recent(
+    repo: &Repository,
+    index: &git2::Index,
+) -> std::result::Result<HashSet<Vec<u8>>, git2::Error> {
+    let written = std::fs::metadata(repo.path().join("index"))
+        .map_err(|e| git2::Error::from_str(&e.to_string()))?;
+    let written = (written.mtime() as i32, written.mtime_nsec() as u32);
+    Ok(index
+        .iter()
+        .filter(|e| (e.mtime.seconds(), e.mtime.nanoseconds()) >= written)
+        .map(|e| e.path)
+        .collect())
+}
+
+/// Give files a new time. Returns the index entries, as git would write them, of
+/// those that were as the index says. Git has to read the others, which something
+/// else changed, such as a hook.
+fn renew_entries(
+    top: &Path,
+    entries: &[IndexEntry],
+    now: SystemTime,
+) -> std::io::Result<Vec<IndexEntry>> {
+    entries
+        .iter()
+        .map(|e| {
+            let path = top.join(OsStr::from_bytes(&e.path));
+            let before = match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() => meta,
+                _ => return Ok(None), // deleted or replaced: git will see that
+            };
+            let found = renew_file(&path, now)?;
+            let known = index_entry(e, &before);
+            let same = known.mtime == e.mtime
+                && known.ctime == e.ctime
+                && known.ino == e.ino
+                && known.file_size == e.file_size
+                && (e.mode == 0o100755) == (before.mode() & 0o100 != 0);
+            Ok(same.then(|| index_entry(e, &found)))
+        })
+        .filter_map(std::io::Result::transpose)
+        .collect()
+}
+
+fn has_hook(repo: &Repository, config: &git2::Config, name: &str) -> bool {
+    let hooks = match config.get_path("core.hookspath") {
+        Ok(path) => repo.workdir().unwrap_or(repo.path()).join(path),
+        Err(_) => repo.commondir().join("hooks"),
+    };
+    hooks.join(name).exists()
 }
 
 /// Flush refs to disk before they take effect, so that a power cut cannot leave

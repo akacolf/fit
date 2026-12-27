@@ -335,6 +335,13 @@ Workspaces are git worktrees. Checkpoints are ordinary git commits under
 Conflicts are found with `git merge-tree`, without touching any files. `overlaps`
 remembers what it merged, and next time only merges what has changed.
 
+On macOS, a new workspace of a big repository is made by cloning directories of the
+main working tree that hold exactly the files of the commit, which shares disk blocks
+and is several times faster than writing them. Git writes the rest, and everything if
+the repository uses submodules or sparse checkout, or if `.gitattributes` changed. Cloned
+files keep the times they have there. `land --verify` always
+gives the files it tests a new time.
+
 Starting git processes is slow, so fit does small jobs itself with
 [libgit2](https://libgit2.org) and falls back to git for anything libgit2 cannot
 do the same way. Set `FIT_GIT_ONLY=1` to always use git.

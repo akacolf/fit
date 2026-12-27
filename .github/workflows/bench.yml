@@ -1,9 +1,19 @@
 name: Benchmark
 
-# Compares fit in a big repository with a released version. Started by hand, and not a
-# check that has to pass: runners differ too much from run to run for limits.
+# Started by hand, and not a check that has to pass: runners differ too much from run to
+# run for limits.
+#   scale: compares fit in a big repository with a released version.
+#   land:  compares a released fit with git and Jujutsu when many agents land at once.
 on:
   workflow_dispatch:
+    inputs:
+      what:
+        type: choice
+        options: [scale, land]
+        default: scale
+      fit:
+        description: "land: the released version of fit to measure"
+        default: "0.9.0"
 
 permissions:
   contents: read
@@ -13,7 +23,49 @@ env:
   FILES: "10000"
 
 jobs:
+  land:
+    if: inputs.what == 'land'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        bad: [0, 2]
+        # Each round is a fresh machine. On it, all strategies run one after another.
+        round: [1, 2, 3, 4, 5]
+        include:
+          - os: ubuntu-latest
+            jj: x86_64-unknown-linux-musl
+            sha256: 8b9f6a597d9c06a6e12cc4462438ce0b19c8bf493344423f8d66a099601ffd2e
+          - os: macos-latest
+            jj: aarch64-apple-darwin
+            sha256: b07c08bb399066b4997322f368a2b55c0cac904e20027a2cd8ba0dbbcca65ede
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      BENCH_RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      FIT_VERSION: ${{ inputs.fit }}
+      NAME: ${{ matrix.os }}-bad${{ matrix.bad }}-${{ matrix.round }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the released fit, as users do
+        run: sh install.sh
+      - name: Install Jujutsu
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/jj.tar.gz" "https://github.com/jj-vcs/jj/releases/download/v0.48.0/jj-v0.48.0-${{ matrix.jj }}.tar.gz"
+          echo "${{ matrix.sha256 }}  $RUNNER_TEMP/jj.tar.gz" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/jj" && tar -xzf "$RUNNER_TEMP/jj.tar.gz" -C "$RUNNER_TEMP/jj"
+      - name: Measure
+        run: |
+          python3 bench/bench.py land --agents ${{ matrix.bad == 0 && '1 20' || '20' }} --bad ${{ matrix.bad }} \
+            --fit "$HOME/.local/bin/fit" --jj "$RUNNER_TEMP/jj/jj" --json "$NAME.json"
+          cat "$NAME.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ env.NAME }}.json
+
   scale:
+    if: inputs.what == 'scale'
     strategy:
       fail-fast: false
       matrix:

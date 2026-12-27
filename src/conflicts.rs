@@ -4,10 +4,11 @@
 //! versions the agent looked at. Work landed after that is not covered by the
 //! resolution, and is merged by the next `sync` or `land` like any other.
 
-use crate::commands::{Report, conflict, move_to, report, short};
+use crate::commands::{Report, conflict, move_to, report, see_conflicts, short};
 use crate::error::{Error, Result};
 use crate::git::{Git, Merge, Stage};
 use crate::limit;
+use crate::names::Name;
 use crate::repo::{Repo, Workspace};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -85,7 +86,8 @@ pub fn show(
             format!("no conflicts between {} and {rev}", ws.target)
         } else {
             format!(
-                "\nwrite the merged versions into the workspace, then: fit merge {} --at {} --resolved <files>",
+                "\nwrite the merged versions into the workspace, then: fit merge{} {} --at {} --resolved <files>",
+                repo.flag(ws),
                 short(&theirs),
                 short(&tip)
             )
@@ -106,7 +108,8 @@ pub fn show(
         format!("no conflicts with {}", ws.target)
     } else {
         format!(
-            "\nedit these files in the workspace, then: fit resolve --at {} <files>",
+            "\nedit these files in the workspace, then: fit resolve{} --at {} <files>",
+            repo.flag(ws),
             short(&tip)
         )
     };
@@ -249,10 +252,10 @@ fn take(repo: &Repo, merged: &str, mine: &str, file: &str) -> Result<Vec<u8>> {
 #[derive(clap::Args)]
 pub struct Choice {
     /// Take the workspace's version of this file, which you have merged by hand
-    #[arg(long, value_name = "FILE", num_args = 1..)]
+    #[arg(long, value_name = "FILE", num_args = 1.., value_parser = Name)]
     pub resolved: Vec<String>,
     /// Settle the conflict in this file by leaving the file out
-    #[arg(long, value_name = "FILE", num_args = 1..)]
+    #[arg(long, value_name = "FILE", num_args = 1.., value_parser = Name)]
     pub delete: Vec<String>,
 }
 
@@ -329,9 +332,10 @@ pub fn resolve(repo: &Repo, ws: &Workspace, at: &str, files: &[String]) -> Resul
         return Err(Error::new(
             "wrong_target_commit",
             format!(
-                "{} is not between this workspace's base and {}; use target_commit from `fit conflicts`",
+                "{} is not between this workspace's base and {}; use target_commit from `fit conflicts{}`",
                 short(&at),
-                ws.target
+                ws.target,
+                repo.flag(ws)
             ),
         )
         .with(json!({ "target_commit": tip })));
@@ -360,7 +364,8 @@ pub fn resolve(repo: &Repo, ws: &Workspace, at: &str, files: &[String]) -> Resul
         .cloned()
         .collect();
     if !open.is_empty() {
-        return Err(conflict("nothing was changed: there are still", open, &at));
+        let found = conflict("nothing was changed: there are still", open, &at);
+        return Err(see_conflicts(repo, ws, found));
     }
 
     // Take the workspace's version of the named files, or their absence.
@@ -398,7 +403,11 @@ pub fn resolve(repo: &Repo, ws: &Workspace, at: &str, files: &[String]) -> Resul
     let behind = repo.git.count_ahead(&at, &tip)?;
     let mut text = format!("resolved; now based on {}", short(&at));
     if behind > 0 {
-        text += &format!("\n{} has moved on since: run fit sync", ws.target);
+        text += &format!(
+            "\n{} has moved on since: run fit sync{}",
+            ws.target,
+            repo.flag(ws)
+        );
     }
     report(
         json!({ "base": at, "head": new.id, "resolved": files, "behind": behind }),

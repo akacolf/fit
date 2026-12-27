@@ -4,6 +4,7 @@ use crate::commands::{Report, in_parallel, report};
 use crate::error::{Error, Result};
 use crate::git::{Git, is_binary};
 use crate::history::Pattern;
+use crate::names;
 use crate::repo::Repo;
 use serde_json::{Value, json};
 use std::fs;
@@ -94,7 +95,9 @@ pub fn grep(repo: &Repo, args: Grep) -> Result<Report> {
         for (id, path) in *part {
             let content = match &found.top {
                 // Absent on purpose, or a link to nowhere: then take what is saved.
-                Some(top) => fs::read(top.join(path)).or_else(|_| repo.git.blob(id))?,
+                Some(top) => {
+                    fs::read(top.join(names::path(path))).or_else(|_| repo.git.blob(id))?
+                }
                 None => repo.git.blob(id)?,
             };
             if is_binary(&content) {

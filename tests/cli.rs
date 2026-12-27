@@ -295,6 +295,34 @@ fn land_refuses_to_overwrite_local_edits() {
 }
 
 #[test]
+fn landing_never_reaches_through_a_link() {
+    let s = Sandbox::new();
+    fs::create_dir(s.repo.join("lib")).unwrap();
+    for file in ["lib/gone.txt", "lib/new.txt"] {
+        write(&s.repo, file, "old\n");
+    }
+    git(&s.repo, &["add", "."]);
+    git(&s.repo, &["commit", "-q", "-m", "lib"]);
+    let ws = s.spawn("one");
+
+    // Someone moves the directory away and puts a link in its place.
+    let away = s.repo.with_file_name("away");
+    fs::rename(s.repo.join("lib"), &away).unwrap();
+    std::os::unix::fs::symlink(&away, s.repo.join("lib")).unwrap();
+    for change in ["delete", "write"] {
+        match change {
+            "delete" => fs::remove_file(ws.join("lib/gone.txt")).unwrap(),
+            _ => write(&ws, "lib/new.txt", "new\n"),
+        }
+        fit_err(&ws, &["land", "-m", change], "target_busy");
+        assert!(s.repo.join("lib").is_symlink());
+        assert_eq!(read(&away, "gone.txt"), "old\n");
+        assert_eq!(read(&away, "new.txt"), "old\n");
+        fit(&ws, &["undo"]);
+    }
+}
+
+#[test]
 fn land_works_when_the_target_is_not_checked_out() {
     let s = Sandbox::new();
     git(&s.repo, &["branch", "side"]);
@@ -602,6 +630,47 @@ fn filters_of_the_repository_are_used() {
     git(&s.repo, &["config", "filter.swap.clean", "false"]);
     write(&ws, "x.swap", "secret\n");
     assert_ne!(fit_raw(&ws, &["checkpoint"]).0, 0);
+}
+
+#[test]
+fn files_are_put_back_if_not_all_can_be_written() {
+    let s = Sandbox::new();
+    for (key, value) in [("clean", "cat"), ("smudge", "cat"), ("required", "true")] {
+        git(&s.repo, &["config", &format!("filter.big.{key}"), value]);
+    }
+    write(&s.repo, ".gitattributes", "*.big filter=big\n");
+    write(&s.repo, "old.big", "old\n");
+    git(&s.repo, &["add", "."]);
+    git(&s.repo, &["commit", "-q", "-m", "filtered"]);
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    write(&one, "a.txt", "changed\n");
+    fs::remove_file(one.join("b.txt")).unwrap();
+    write(&one, "new.txt", "new\n");
+    write(&one, "old.big", "changed\n");
+    write(&one, "z.big", "new\n");
+    let before = read(&s.repo, "a.txt");
+
+    // Such as Git LFS when its server cannot be reached.
+    git(&s.repo, &["config", "filter.big.smudge", "false"]);
+    let same = |dir: &Path| {
+        assert_eq!(read(dir, "a.txt"), before);
+        assert_eq!(read(dir, "b.txt"), "b\n");
+        assert_eq!(read(dir, "old.big"), "old\n");
+        assert!(!dir.join("new.txt").exists() && !dir.join("z.big").exists());
+    };
+    fit_err(&one, &["land", "-m", "x"], "target_busy");
+    same(&s.repo);
+    assert_eq!(git(&s.repo, &["status", "--porcelain"]), "");
+    git(&s.repo, &["config", "filter.big.smudge", "cat"]);
+    fit(&one, &["land", "-m", "x"]);
+    assert_eq!(read(&s.repo, "z.big"), "new\n");
+
+    git(&s.repo, &["config", "filter.big.smudge", "false"]);
+    fit_err(&two, &["sync"], "workspace_busy");
+    same(&two);
+    git(&s.repo, &["config", "filter.big.smudge", "cat"]);
+    fit(&two, &["sync"]);
+    assert_eq!(read(&two, "a.txt"), "changed\n");
 }
 
 #[test]
@@ -1711,7 +1780,7 @@ fn undoing_a_sync_during_a_landing_never_reverts_others() {
         let id = mine["checkpoint"]["id"].as_str().unwrap();
         fit(&one, &["undo", "--to", id]);
     });
-    assert!(out["warning"].as_str().unwrap().contains("run sync"));
+    assert!(out["warning"].as_str().unwrap().contains("run fit sync"));
     write(&one, "next.txt", "n");
     fit(&one, &["land", "-m", "next"]);
     for file in ["mine.txt", "theirs.txt", "more.txt", "next.txt"] {
@@ -1728,7 +1797,7 @@ fn a_new_workspace_of_the_same_name_is_left_alone() {
         fit(&ws, &["drop"]);
         s.spawn("one");
     });
-    assert!(out["warning"].as_str().unwrap().contains("run sync"));
+    assert!(out["warning"].as_str().unwrap().contains("run fit sync"));
     write(&ws, "new.txt", "n");
     fit(&ws, &["land", "-m", "new"]);
     assert!(s.repo.join("old.txt").exists() && s.repo.join("new.txt").exists());
@@ -1744,7 +1813,7 @@ fn syncing_during_a_landing_is_fine() {
         fit(&two, &["land", "-m", "theirs"]);
         fit(&one, &["sync"]);
     });
-    assert!(out["warning"].as_str().unwrap().contains("run sync"));
+    assert!(out["warning"].as_str().unwrap().contains("run fit sync"));
     fit(&one, &["sync"]);
     assert_eq!(fit(&one, &["land", "-m", "again"])["landed"], false);
     assert_eq!(read(&s.repo, "theirs.txt"), "t");

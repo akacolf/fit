@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::filter;
 use crate::git::{Git, SKIP_WORKTREE, index_entry, raw_repo};
 use crate::hooks;
+use crate::names;
 use crate::sparse::Sparse;
 use crate::store::{
     self, Delta, DiffOptions, Index, IndexEntry, IndexTime, ObjectType, Oid, Repository, Tree,
@@ -62,10 +63,7 @@ fn as_path(path: &[u8]) -> &Path {
 fn busy(path: &[u8], why: &str) -> Error {
     Error::new(
         "workspace_busy",
-        format!(
-            "nothing was changed: {} {why}",
-            String::from_utf8_lossy(path)
-        ),
+        format!("nothing was changed: {} {why}", names::shown(path)),
     )
 }
 
@@ -95,8 +93,19 @@ fn changes(repo: &Repository, from: &Tree, to: &Tree) -> Result<Vec<Change>> {
         .collect())
 }
 
+/// Whether a link stands where a directory above this file has to be. What is behind it is
+/// not in the working tree, and not ours to change.
+fn behind_link(top: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .any(|dir| dir != Path::new("") && top.join(dir).is_symlink())
+}
+
 /// Whether the file on disk still is what the index says.
 fn unchanged(repo: &Repository, top: &Path, entry: &IndexEntry, stamp: (i32, u32)) -> Result<bool> {
+    if behind_link(top, as_path(&entry.path)) {
+        return Ok(false);
+    }
     let path = top.join(as_path(&entry.path));
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
@@ -246,6 +255,7 @@ pub fn switch(repo: &Repository, from: &Tree, to: &Tree) -> Result<()> {
         .collect();
 
     let (mut remove, mut write, mut note) = (Vec::new(), Vec::new(), Vec::new());
+    let mut before = Before::default();
     for change in &all {
         let path = &change.path;
         let known = index.get_path(as_path(path), 0);
@@ -267,6 +277,9 @@ pub fn switch(repo: &Repository, from: &Tree, to: &Tree) -> Result<()> {
             if (there || change.new.is_some()) && !unchanged(repo, &top, entry, stamp)? {
                 return Err(busy(path, "has edits that are not saved"));
             }
+            if there {
+                before.there.extend(index.get_path(as_path(path), 0));
+            }
         }
         let Some((id, mode)) = change.new else {
             remove.push((path.clone(), absent));
@@ -284,24 +297,70 @@ pub fn switch(repo: &Repository, from: &Tree, to: &Tree) -> Result<()> {
         }
         if known.is_none() {
             check_free(repo, &top, path, id, &going, &folded)?;
+            // Else it has the same contents already.
+            if !fs::symlink_metadata(top.join(as_path(path))).is_ok_and(|m| !m.is_dir()) {
+                before.free.push(path.clone());
+            }
         }
         write.push(entry);
     }
     check_names(repo, write.iter().chain(&note))?;
 
     // From here on, files change.
-    for (path, absent) in &remove {
-        if !absent {
-            remove_file(&top, as_path(path))?;
+    let mut gone = remove.iter().filter(|(_, absent)| !absent);
+    let changed = gone
+        .try_for_each(|(path, _)| remove_file(&top, as_path(path)))
+        .and_then(|()| write_all(repo, &top, write));
+    let written = match changed {
+        Ok(written) => written,
+        Err(mut e) => {
+            // Otherwise what is half done would pass for edits, and be in the way next time.
+            if let Err(why) = put_back(repo, &top, &mut index, stamp, before) {
+                e.message += &format!("; and not all files could be put back: {}", why.message);
+            }
+            return Err(e);
         }
+    };
+    for (path, _) in &remove {
         index.remove(as_path(path), 0)?;
     }
-    for entry in note.iter().chain(&write_all(repo, &top, write)?) {
+    for entry in note.iter().chain(&written) {
         index.add(entry)?;
     }
     index.write_tree_to(repo)?; // which the index then keeps
     index.write()?;
     Ok(())
+}
+
+/// What `switch` found where it is going to change files.
+#[derive(Default)]
+struct Before {
+    there: Vec<IndexEntry>,
+    /// Paths where there was nothing.
+    free: Vec<Vec<u8>>,
+}
+
+/// Take back what `switch` did to files before something went wrong.
+fn put_back(
+    repo: &Repository,
+    top: &Path,
+    index: &mut Index,
+    stamp: (i32, u32),
+    before: Before,
+) -> Result<()> {
+    for path in &before.free {
+        remove_file(top, as_path(path))?;
+    }
+    let mut lost = Vec::new();
+    for entry in before.there {
+        if !unchanged(repo, top, &entry, stamp)? {
+            lost.push(new_entry(entry.path, entry.id, entry.mode));
+        }
+    }
+    for entry in write_all(repo, top, lost)? {
+        index.add(&entry)?;
+    }
+    Ok(index.write()?)
 }
 
 /// Whether a new file can be put at `path` without overwriting anything.
@@ -367,7 +426,7 @@ fn check_names<'a>(repo: &Repository, all: impl Iterator<Item = &'a IndexEntry>)
 }
 
 /// Remove a file, and the directories that are empty then.
-fn remove_file(top: &Path, path: &Path) -> Result<()> {
+pub fn remove_file(top: &Path, path: &Path) -> Result<()> {
     let full = top.join(path);
     match fs::symlink_metadata(&full) {
         // A submodule. Git leaves its files, too.
@@ -465,18 +524,23 @@ fn write_one(repo: &Repository, top: &Path, entry: &IndexEntry) -> Result<IndexE
         fs::create_dir_all(&full)?;
         return Ok(new_entry(entry.path.clone(), entry.id, entry.mode));
     }
+    let blob = repo.find_blob(entry.id)?;
+    // Before the old file goes, as a filter can fail.
+    let made = if entry.mode == LINK {
+        None
+    } else {
+        filter::smudge(repo, path, blob.content())?
+    };
     match fs::symlink_metadata(&full) {
         // Only empty directories can be left by now.
         Ok(meta) if meta.is_dir() => remove_empty(&full)?,
         Ok(_) => fs::remove_file(&full)?,
         Err(_) => {}
     }
-    let blob = repo.find_blob(entry.id)?;
     if entry.mode == LINK {
         std::os::unix::fs::symlink(OsStr::from_bytes(blob.content()), &full)?;
         return Ok(index_entry(entry, &fs::symlink_metadata(&full)?));
     }
-    let made = filter::smudge(repo, path, blob.content())?;
     // `create_new` also refuses to follow a link that someone puts there now.
     let mut file = OpenOptions::new()
         .write(true)
@@ -575,16 +639,16 @@ pub fn add_all(repo: &Repository) -> Result<bool> {
 }
 
 /// Make a working tree hold exactly the files of `commit`, whatever was done to them, and
-/// check it out there. Also removes untracked files, and with `ignored` those that are
-/// ignored.
-pub fn reset(repo: &Repository, commit: Oid, ignored: bool) -> Result<()> {
+/// check it out there. Also removes untracked files other than those in `keep`, and with
+/// `ignored` those that are ignored.
+pub fn reset(repo: &Repository, commit: Oid, ignored: bool, keep: &[PathBuf]) -> Result<()> {
     let top = top_of(repo)?;
     let old = repo.head().and_then(|h| h.peel_to_commit());
     let old = old.map_or("0".repeat(commit.to_string().len()), |c| c.id().to_string());
     let mut index = repo.index()?;
     index.read(false)?;
     index.read_tree(&repo.find_commit(commit)?.tree()?)?;
-    clean(repo, &index, ignored)?;
+    clean(repo, &index, ignored, keep)?;
     let mut options = DiffOptions::new();
     options.include_typechange(true);
     let mut wrong = Vec::new();
@@ -602,11 +666,12 @@ pub fn reset(repo: &Repository, commit: Oid, ignored: bool) -> Result<()> {
     }
     repo.set_head_detached(commit)?;
     index.write()?;
-    hooks::run(repo, "post-checkout", &[&old, &commit.to_string(), "1"], "").map(drop)
+    hooks::tell(repo, "post-checkout", &[&old, &commit.to_string(), "1"], "");
+    Ok(())
 }
 
-/// Remove what is not in the index.
-pub fn clean(repo: &Repository, index: &Index, ignored: bool) -> Result<()> {
+/// Remove what is not in the index, nor at one of the paths in `keep`.
+pub fn clean(repo: &Repository, index: &Index, ignored: bool, keep: &[PathBuf]) -> Result<()> {
     let mut files = HashSet::new();
     let mut dirs = HashSet::new();
     for entry in index.iter() {
@@ -624,6 +689,7 @@ pub fn clean(repo: &Repository, index: &Index, ignored: bool) -> Result<()> {
         dir: &Path,
         (files, dirs): (&HashSet<PathBuf>, &HashSet<PathBuf>),
         ignored: bool,
+        keep: &[PathBuf],
     ) -> Result<()> {
         for found in fs::read_dir(top.join(dir))? {
             let found = found?;
@@ -634,10 +700,10 @@ pub fn clean(repo: &Repository, index: &Index, ignored: bool) -> Result<()> {
             }
             let is_dir = found.file_type()?.is_dir();
             if is_dir && dirs.contains(&path) {
-                go(repo, top, &path, (files, dirs), ignored)?;
+                go(repo, top, &path, (files, dirs), ignored, keep)?;
                 continue;
             }
-            if !ignored && repo.is_path_ignored(&path)? {
+            if keep.contains(&path) || (!ignored && repo.is_path_ignored(&path)?) {
                 continue;
             }
             if !is_dir {
@@ -646,7 +712,7 @@ pub fn clean(repo: &Repository, index: &Index, ignored: bool) -> Result<()> {
                 fs::remove_dir_all(found.path())?;
             } else {
                 // Something in it may be ignored.
-                go(repo, top, &path, (files, dirs), ignored)?;
+                go(repo, top, &path, (files, dirs), ignored, keep)?;
                 let _ = fs::remove_dir(found.path());
             }
         }
@@ -658,6 +724,7 @@ pub fn clean(repo: &Repository, index: &Index, ignored: bool) -> Result<()> {
         Path::new(""),
         (&files, &dirs),
         ignored,
+        keep,
     )
 }
 
@@ -692,13 +759,13 @@ pub fn fill(repo: &Repository, commit: Oid, known: &[IndexEntry]) -> Result<()> 
 }
 
 /// Write files of the index that are absent on purpose, and note that they are here.
-pub fn bring(repo: &Repository, paths: &[String]) -> Result<()> {
+pub fn bring(repo: &Repository, paths: &[impl AsRef<Path>]) -> Result<()> {
     let top = top_of(repo)?;
     let mut index = repo.index()?;
     index.read(false)?;
     let wanted: Vec<_> = paths
         .iter()
-        .filter_map(|p| index.get_path(Path::new(p), 0))
+        .filter_map(|p| index.get_path(p.as_ref(), 0))
         .map(|e| new_entry(e.path, e.id, e.mode))
         .collect();
     for entry in write_all(repo, &top, wanted)? {

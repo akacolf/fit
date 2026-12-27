@@ -194,6 +194,29 @@ fn a_pull_request_is_opened_once_and_then_updated() {
 }
 
 #[test]
+fn a_pull_request_into_another_branch_is_updated_too() {
+    let s = Sandbox::new();
+    s.commit("x.txt", "x\n");
+    s.answer("GET repos/o/n", 200, json!({ "default_branch": "main" }));
+    let mut other = pull(7, "add-x");
+    other["base"]["ref"] = "develop".into();
+    let query = "repos/o/n/pulls?state=open&head=o%3Aadd-x";
+    s.list(query, json!([other]));
+    s.answer("POST repos/o/n/pulls", 201, pull(8, "add-x"));
+    let out = s.fit(&["pr", "open", "--to", "add-x"]);
+    assert_eq!(out["created"], false);
+    assert_eq!(out["pull_request"]["number"], 7);
+    assert_eq!(s.sent().len(), 0);
+
+    // Unless another base is asked for, or it has one into the main branch.
+    let out = s.fit(&["pr", "open", "--to", "add-x", "--base", "main"]);
+    assert_eq!(out["created"], true);
+    s.list(query, json!([other, pull(8, "add-x")]));
+    let out = s.fit(&["pr", "open", "--to", "add-x"]);
+    assert_eq!(out["pull_request"]["number"], 8);
+}
+
+#[test]
 fn a_pull_request_can_come_from_a_fork() {
     let s = Sandbox::new();
     s.fit(&["remote", "add", "fork", "git@github.com:me/n.git"]);

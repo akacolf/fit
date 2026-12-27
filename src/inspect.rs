@@ -4,6 +4,7 @@ use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
 use crate::files;
 use crate::git::{Git, letters, patch};
+use crate::habits::not_a_commit;
 use crate::history;
 use crate::limit;
 use crate::remote::{branch_or_default, distance};
@@ -138,7 +139,7 @@ fn uncommitted(r: &store::Repository) -> Result<Vec<(String, String)>> {
             } else {
                 "M"
             };
-            let path = String::from_utf8_lossy(entry.path_bytes()).into_owned();
+            let path = crate::names::shown(entry.path_bytes());
             Some((letter.to_string(), path))
         })
         .collect();
@@ -210,7 +211,15 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
         until: read(args.until)?,
     };
     let commits = here.with(|r| {
-        history::find(r, &range, &wanted)?
+        history::find(r, &range, &wanted)
+            .map_err(|e| {
+                let is_path = std::fs::symlink_metadata(repo.cwd_top.join(&range)).is_ok();
+                if is_path {
+                    not_a_commit(e, &range, true)
+                } else {
+                    e
+                }
+            })?
             .iter()
             .map(|id| history::describe(r, &id.to_string()))
             .collect::<Result<Vec<_>>>()
@@ -232,6 +241,43 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
         text
     };
     report(json!({ "range": range, "commits": commits }), text)
+}
+
+/// Where two lines of history parted. Prints nothing but the id, to use in other commands.
+pub fn base(
+    repo: &Repo,
+    cwd: &Path,
+    one: &str,
+    other: Option<String>,
+    all: bool,
+) -> Result<Report> {
+    let here = Git::at(&repo.cwd_top);
+    not_an_option(one)?;
+    let other = branch_or_default(repo, cwd, other)?;
+    not_an_option(&other)?;
+    let ids = [here.commit_id(one)?, here.commit_id(&other)?];
+    let bases = here.merge_bases(&ids[0], &ids[1])?;
+    let Some(newest) = bases.first() else {
+        let hint = if here.is_shallow()? {
+            " in this shallow clone; to get the rest of the history: fit fetch --unshallow"
+        } else {
+            ""
+        };
+        return Err(Error::new(
+            "unrelated_histories",
+            format!("{one} and {other} have no commit in common{hint}"),
+        )
+        .with(json!({ "commits": ids })));
+    };
+    let text = if all {
+        bases.join("\n")
+    } else {
+        newest.clone()
+    };
+    report(
+        json!({ "commit": newest, "all": bases, "commits": ids }),
+        text,
+    )
 }
 
 /// A patch between two trees or commits, and the part of it to show: without files that
@@ -403,12 +449,17 @@ pub fn diff(
     args: Diff,
 ) -> Result<Report> {
     let here = Git::at(&repo.cwd_top);
+    let commit = |rev: &str| {
+        let is_path = std::fs::symlink_metadata(repo.cwd_top.join(rev)).is_ok();
+        here.commit_id(rev)
+            .map_err(|e| not_a_commit(e, rev, is_path))
+    };
     let from = match &args.from {
-        Some(rev) => Some(here.commit_id(rev)?),
+        Some(rev) => Some(commit(rev)?),
         None => None,
     };
     let (base, new) = match (from, &args.to) {
-        (Some(from), Some(to)) => (from, here.commit_id(to)?),
+        (Some(from), Some(to)) => (from, commit(to)?),
         (from, _) => {
             let ws = place()?;
             let _lock = repo.lock(&ws.name)?;

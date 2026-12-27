@@ -30,6 +30,7 @@ impl Error {
             "conflict" | "pull_conflict" | "merge_conflict" | "pick_conflict"
             | "revert_conflict" => 3,
             "verify_failed" | "changed_during_verify" | "checks_failed" => 4,
+            "unknown_command" | "unknown_option" | "bad_usage" => 2,
             _ => 1,
         }
     }
@@ -56,6 +57,13 @@ impl From<serde_json::Error> for Error {
 
 impl From<store::Error> for Error {
     fn from(e: store::Error) -> Self {
+        if e.message().contains("extension: 'link'") {
+            return Error::new(
+                "split_index",
+                "the index here is split in two files, which fit cannot read; to join them: git \
+                 update-index --no-split-index",
+            );
+        }
         Error::new("git_failed", e.message())
     }
 }

@@ -264,6 +264,85 @@ fn any_two_states_can_be_compared() {
 }
 
 #[test]
+fn the_commit_that_two_branches_have_in_common_is_found() {
+    let s = Sandbox::new();
+    let shared = commit(&s.repo, "b.txt", "B\n");
+    git(&s.repo, &["branch", "other"]);
+    let one = commit(&s.repo, "c.txt", "c\n");
+    git(&s.repo, &["switch", "-q", "other"]);
+    let two = commit(&s.repo, "d.txt", "d\n");
+    let out = fit(&s.repo, &["base", "main", "other"]);
+    assert_eq!(out["commit"], shared);
+    assert_eq!(out["all"], json!([shared]));
+    assert_eq!(out["commits"], json!([one, two]));
+    // Nothing but the id, and git's name for it does the same.
+    for args in [
+        &["base", "main", "other"][..],
+        &["base", "main"],
+        &["merge-base", "main", "HEAD", "--all"],
+    ] {
+        let out = command(&s.repo, args).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{shared}\n"));
+    }
+    // In a workspace, the other one is the branch that it lands on.
+    let out = fit(&s.repo, &["spawn", "one", "--onto", "main"]);
+    let ws = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    assert_eq!(fit(&ws, &["base", "other"])["commits"], json!([two, one]));
+    // One that the other has already is the answer itself.
+    assert_eq!(fit(&s.repo, &["base", &shared, "main"])["commit"], shared);
+
+    // Each merged the other, so both `one` and `two` are shared.
+    git(&s.repo, &["merge", "-q", "--no-edit", &one]);
+    git(&s.repo, &["switch", "-q", "main"]);
+    git(&s.repo, &["merge", "-q", "--no-edit", &two]);
+    let out = fit(&s.repo, &["base", "main", "other"]);
+    let mut all: Vec<&str> = out["all"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    assert_eq!(out["commit"], all[0]);
+    let mut both = [&*one, &*two];
+    all.sort_unstable();
+    both.sort_unstable();
+    assert_eq!(all, both);
+    let args = ["base", "main", "other", "--all"];
+    let shown = command(&s.repo, &args).output().unwrap().stdout;
+    assert_eq!(String::from_utf8(shown).unwrap().lines().count(), 2);
+
+    fit_err(&s.repo, &["base", "main", "nothing"], "unknown_revision");
+    git(&s.repo, &["switch", "-q", "--orphan", "alone"]);
+    commit(&s.repo, "z.txt", "z\n");
+    let out = fit_err(&s.repo, &["base", "main"], "unrelated_histories");
+    let said = out["error"]["message"].as_str().unwrap();
+    assert_eq!(said, "main and alone have no commit in common");
+}
+
+#[test]
+fn a_shallow_clone_may_lack_the_common_commit() {
+    let s = Sandbox::new();
+    git(&s.repo, &["branch", "other"]);
+    commit(&s.repo, "b.txt", "B\n");
+    git(&s.repo, &["switch", "-q", "other"]);
+    commit(&s.repo, "c.txt", "c\n");
+    let from = format!("file://{}", s.repo.display());
+    let to = s.repo.with_file_name("shallow");
+    let to = to.to_str().unwrap();
+    git(
+        &s.repo,
+        &["clone", "-q", "--depth=1", "--no-single-branch", &from, to],
+    );
+    let args = ["base", "origin/main", "origin/other"];
+    let out = fit_err(Path::new(to), &args, "unrelated_histories");
+    let said = out["error"]["message"].as_str().unwrap();
+    assert!(said.ends_with("fit fetch --unshallow"), "{said}");
+    fit(Path::new(to), &["fetch", "--unshallow"]);
+    let shared = git(&s.repo, &["merge-base", "main", "other"]);
+    assert_eq!(fit(Path::new(to), &args)["commit"], shared);
+}
+
+#[test]
 fn commits_can_be_picked_and_reverted() {
     let s = Sandbox::new();
     git(&s.repo, &["checkout", "-q", "-b", "side"]);
@@ -810,6 +889,19 @@ fn a_tag_without_a_message_needs_no_signature() {
 }
 
 #[test]
+fn a_clone_that_failed_can_be_tried_again() {
+    let s = Sandbox::new();
+    let dir = s.repo.parent().unwrap();
+    fs::create_dir(dir.join("copy")).unwrap();
+    let from = s.repo.to_str().unwrap();
+    let args = ["clone", from, "copy", "--branch", "none"];
+    fit_err(dir, &args, "unknown_branch");
+    assert_eq!(fs::read_dir(dir.join("copy")).unwrap().count(), 0);
+    fit(dir, &["clone", from, "copy"]);
+    assert_eq!(read(&dir.join("copy"), "b.txt"), "b\n");
+}
+
+#[test]
 fn a_shallow_clone_is_not_mistaken_for_the_whole() {
     let s = Sandbox::new();
     commit(&s.repo, "c.txt", "c\n");
@@ -862,6 +954,168 @@ fn bisect_copes_with_commands_that_misbehave() {
     assert_eq!(git(&s.repo, &["worktree", "list"]).lines().count(), 1);
 }
 
+/// What a command line that is not one of fit is answered with.
+fn answer(dir: &Path, args: &[&str], code: &str) -> String {
+    let (status, out) = raw(dir, args);
+    assert_eq!(status, 2, "fit {args:?}: {out}");
+    assert_eq!(out["error"]["code"], code, "fit {args:?}: {out}");
+    // People see the same without --json.
+    let plain = command(dir, args).output().unwrap();
+    let message = out["error"]["message"].as_str().unwrap();
+    assert_eq!(plain.status.code(), Some(2));
+    if code != "bad_usage" {
+        assert_eq!(
+            String::from_utf8(plain.stderr).unwrap(),
+            format!("error[{code}]: {message}\n")
+        );
+    }
+    message.to_string()
+}
+
+#[test]
+fn what_people_know_from_git_is_answered_and_not_run() {
+    let s = Sandbox::new();
+    commit(&s.repo, "b.txt", "B\n");
+    write(&s.repo, "a.txt", "precious\n");
+    let before = git(&s.repo, &["for-each-ref"]);
+    for (typed, code, way) in [
+        ("stash", "unknown_command", "use fit checkpoint"),
+        ("stash pop", "unknown_command", "fit undo"),
+        ("add .", "unknown_command", "use fit checkpoint"),
+        ("cherry-pick HEAD", "unknown_command", "use fit pick"),
+        ("checkout main", "unknown_command", "use fit switch"),
+        ("checkout -b x", "unknown_command", "fit start <name>"),
+        ("rebase main", "unknown_command", "use fit sync"),
+        ("rebase --abort", "unknown_command", "fit abort"),
+        ("blame a.txt", "unknown_command", "fit why <file>:<line>"),
+        ("worktree add ../x", "unknown_command", "fit spawn <name>"),
+        ("rm a.txt", "unknown_command", "the programs rm and mv"),
+        ("submodule update", "unknown_command", "nor another one"),
+        ("log --oneline", "unknown_option", "fit history"),
+        ("log -5", "unknown_option", "-n <number>"),
+        ("log main", "unknown_option", "fit history"),
+        ("commit -am x", "unknown_option", "leave it out"),
+        ("commit --amend", "unknown_option", "fit reset HEAD~1"),
+        ("commit -m x a.txt", "unknown_option", "fit spawn"),
+        ("status -s", "unknown_option", "leave it out"),
+        ("diff --cached", "unknown_option", "no staging area"),
+        ("branch -D main", "unknown_option", "--delete"),
+        ("branch x HEAD", "unknown_option", "--from <commit>"),
+        ("switch -c x", "unknown_option", "fit start <name>"),
+        (
+            "reset --hard HEAD~1",
+            "unknown_option",
+            "fit reset <commit>",
+        ),
+        ("push --force", "unknown_option", "--replacing"),
+        ("push origin main", "unknown_option", "--remote <remote>"),
+        ("push -u origin x", "unknown_option", "leave it out"),
+        ("pull --rebase", "unknown_option", "never rebases"),
+        ("fetch origin", "unknown_option", "--remote <remote>"),
+        ("merge --abort", "unknown_option", "fit abort"),
+        ("history --format=%H", "unknown_option", "--json"),
+        ("remote -v", "unknown_option", "fit remote"),
+        (
+            "remote rm origin",
+            "unknown_option",
+            "fit remote remove <name>",
+        ),
+        ("show", "bad_usage", "fit show HEAD"),
+    ] {
+        let args: Vec<&str> = typed.split(' ').collect();
+        let (status, out) = raw(&s.repo, &args);
+        assert_eq!(status, 2, "fit {typed}: {out}");
+        let said = if typed == "show" {
+            out["error"]["message"].as_str().unwrap().to_string()
+        } else {
+            answer(&s.repo, &args, code)
+        };
+        assert!(said.contains(way), "fit {typed}: {said}");
+        assert!(out["error"]["details"]["use"] != Value::Null || way == "nor another one");
+    }
+    assert_eq!(git(&s.repo, &["for-each-ref"]), before);
+    assert_eq!(read(&s.repo, "a.txt"), "precious\n");
+
+    // `fit git` says the same about options.
+    let out = fit_err(&s.repo, &["git", "checkout", "-b", "x"], "no_git");
+    let said = out["error"]["message"].as_str().unwrap();
+    assert!(said.contains("fit start <name>"), "{said}");
+}
+
+#[test]
+fn other_mistakes_are_not_taken_for_git() {
+    let s = Sandbox::new();
+    for args in [
+        &["stauts"][..],
+        &["status", "--frob"],
+        &["pr", "--frob"],
+        &["land"],
+    ] {
+        let said = answer(&s.repo, args, "bad_usage");
+        assert!(!said.contains("git"), "{said}");
+    }
+    let out = command(&s.repo, &["stauts"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("'status'"));
+    // Help is no mistake.
+    let out = command(&s.repo, &["--json", "land", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Usage: fit land"));
+}
+
+#[test]
+fn what_is_no_commit_is_explained() {
+    let s = Sandbox::new();
+    commit(&s.repo, "b.txt", "B\n");
+    for (args, way) in [
+        (&["diff", "main~1..main"][..], "fit diff main~1 main"),
+        (&["diff", "main~1..", "--main"], "fit diff main~1 HEAD"),
+        (&["diff", "--main", "a.txt"], "--path a.txt"),
+        (&["diff", "main", "a.txt"], "--path a.txt"),
+        (&["history", "a.txt"], "--path a.txt"),
+    ] {
+        let out = fit_err(&s.repo, args, "unknown_revision");
+        let said = out["error"]["message"].as_str().unwrap();
+        assert!(said.ends_with(way), "{args:?}: {said}");
+    }
+    let out = fit_err(&s.repo, &["diff", "x", "y"], "unknown_revision");
+    assert_eq!(out["error"]["message"], "no such commit: x");
+}
+
+#[test]
+fn the_advice_on_replacing_a_commit_works() {
+    let s = Sandbox::new();
+    let first = git(&s.repo, &["rev-parse", "main"]);
+    write(&s.repo, "a.txt", "one\n");
+    fit(&s.repo, &["commit", "-m", "Wrong"]);
+    write(&s.repo, "b.txt", "two\n");
+    fit(&s.repo, &["reset", "HEAD~1"]);
+    fit(&s.repo, &["undo", "--main"]);
+    fit(&s.repo, &["commit", "-m", "Right"]);
+    assert_eq!(git(&s.repo, &["rev-parse", "main~1"]), first);
+    assert_eq!(git(&s.repo, &["log", "-1", "--format=%s"]), "Right");
+    assert_eq!(git(&s.repo, &["show", "main:a.txt"]), "one");
+    assert_eq!(git(&s.repo, &["show", "main:b.txt"]), "two");
+}
+
+#[test]
+fn bisect_keeps_warm_paths_that_a_commit_does_not_ignore() {
+    let s = Sandbox::new();
+    let good = git(&s.repo, &["rev-parse", "main"]);
+    commit(&s.repo, "n.txt", "1\n");
+    commit(&s.repo, ".gitignore", "");
+    commit(&s.repo, "n.txt", "2\n");
+    commit(&s.repo, ".gitignore", "cache/\n");
+    let bad = commit(&s.repo, "n.txt", "bad\n");
+    commit(&s.repo, "b.txt", "later\n");
+    fs::create_dir(s.repo.join("cache")).unwrap();
+    write(&s.repo, "cache/tool", "");
+    let run = "test -e cache/tool && ! grep -q bad n.txt";
+    let args = ["bisect", "--good", &good, "--run", run, "--warm", "cache"];
+    assert_eq!(fit(&s.repo, &args)["first_bad"], bad);
+}
+
 #[test]
 fn git_is_answered_with_the_command_of_fit() {
     let s = Sandbox::new();
@@ -870,6 +1124,195 @@ fn git_is_answered_with_the_command_of_fit() {
     let message = out["error"]["message"].as_str().unwrap();
     assert!(message.contains("fit reset"), "{message}");
     assert_eq!(read(&s.repo, "a.txt"), "precious\n");
+}
+
+/// What an error says to do.
+fn hint(dir: &Path, args: &[&str], code: &str) -> String {
+    let out = fit_err(dir, args, code);
+    out["error"]["message"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn outside_a_workspace_errors_name_what_works() {
+    let s = Sandbox::new();
+    write(&s.repo, "a.txt", "new\n");
+    let start = "to create a workspace: fit spawn <name>";
+    for (args, way) in [
+        (&["diff"][..], "add --main"),
+        (&["log"], "add --main"),
+        (&["log"], "for commits: fit history"),
+        (&["undo"], "add --main"),
+        (&["checkpoint"], "fit save"),
+        (&["land", "-m", "x"], "fit commit -m <message>"),
+        (&["sync"], "fit pull"),
+        (&["drop"], start),
+        (&["conflicts"], start),
+        (&["resolve", "--at", "HEAD", "a.txt"], start),
+        (&["pick", "HEAD"], start),
+        (&["revert", "HEAD"], start),
+        (&["restore", "a.txt"], start),
+        (&["only", "d"], start),
+        (
+            &["merge", "HEAD", "--at", "HEAD", "--delete", "a.txt"],
+            start,
+        ),
+    ] {
+        let said = hint(&s.repo, args, "no_workspace");
+        assert!(said.contains(way), "{args:?}: {said}");
+        // There is none that could be named.
+        assert!(!said.contains("--workspace"), "{args:?}: {said}");
+        let main = said.contains("--main");
+        let has_main = ["diff", "log", "undo"].contains(&args[0]);
+        assert_eq!(main, has_main, "{args:?}: {said}");
+    }
+    // What it says is true.
+    for args in [
+        &["diff", "--main"][..],
+        &["log", "--main"],
+        &["save"],
+        &["undo", "--main"],
+    ] {
+        fit(&s.repo, args);
+    }
+
+    s.spawn("one");
+    let out = fit_err(&s.repo, &["drop"], "no_workspace");
+    let said = out["error"]["message"].as_str().unwrap();
+    assert!(said.ends_with("add --workspace <name>: one"), "{said}");
+    assert_eq!(out["error"]["details"]["workspaces"], json!(["one"]));
+    let said = hint(
+        &s.repo,
+        &["drop", "--workspace", "two"],
+        "unknown_workspace",
+    );
+    assert!(said.ends_with("known are: one"), "{said}");
+}
+
+#[test]
+fn in_a_working_tree_that_git_made_errors_say_where_to_go() {
+    let s = Sandbox::new();
+    let other = s.repo.with_file_name("other");
+    git(
+        &s.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            other.to_str().unwrap(),
+        ],
+    );
+    let root = fs::canonicalize(&s.repo).unwrap();
+    let root = root.to_str().unwrap();
+    // Not that `--main` is about the files here.
+    let said = hint(&other, &["diff"], "no_workspace");
+    let main = format!("for the main working tree at {root}, add --main");
+    assert!(said.contains(&main), "{said}");
+    let said = hint(&other, &["checkpoint"], "no_workspace");
+    assert!(!said.contains("fit save"), "{said}");
+    let said = hint(&other, &["save"], "no_workspace");
+    assert!(said.contains(root), "{said}");
+    assert!(!said.contains("--workspace"), "{said}");
+
+    // A bare repository has no main working tree.
+    let hub = s.repo.with_file_name("hub.git");
+    let (from, to) = (s.repo.to_str().unwrap(), hub.to_str().unwrap());
+    git(&s.repo, &["clone", "-q", "--bare", from, to]);
+    let tree = s.repo.with_file_name("tree");
+    git(
+        &hub,
+        &["worktree", "add", "-q", "-b", "x", tree.to_str().unwrap()],
+    );
+    let said = hint(&tree, &["diff"], "no_workspace");
+    assert!(!said.contains("--main"), "{said}");
+    let said = hint(&tree, &["diff", "--main"], "no_main_tree");
+    assert!(said.contains("bare"), "{said}");
+}
+
+#[test]
+fn without_commits_errors_say_how_to_make_the_first_one() {
+    let tmp = TempDir::new().unwrap();
+    git(tmp.path(), &["init", "-q"]);
+    write(tmp.path(), "a.txt", "a\n");
+    for (args, code) in [
+        (&["diff"][..], "no_workspace"),
+        (&["diff", "--main"], "no_main_tree"),
+        (&["save"], "no_main_tree"),
+    ] {
+        let said = hint(tmp.path(), args, code);
+        assert!(
+            said.ends_with("to make the first one: fit init"),
+            "{args:?}: {said}"
+        );
+    }
+    fit(tmp.path(), &["init"]);
+    fit(tmp.path(), &["save"]);
+}
+
+#[test]
+fn without_a_branch_errors_name_the_option_that_is_missing() {
+    let s = Sandbox::new();
+    git(&s.repo, &["switch", "-q", "--detach"]);
+    for (args, way) in [
+        (&["start", "x"][..], "--from <commit>"),
+        (&["branch", "x"], "--from <commit>"),
+        (&["spawn", "x"], "--onto <branch>"),
+        (&["tag", "x"], "--at <commit>"),
+        (&["merge", "main"], "--into <branch>"),
+        (&["reset", "HEAD"], "--branch <branch>"),
+        (&["push"], "name a branch"),
+        (&["moves"], "name a branch"),
+    ] {
+        let said = hint(&s.repo, args, "no_branch");
+        assert!(said.ends_with(way), "{args:?}: {said}");
+    }
+    fit(&s.repo, &["start", "x", "--from", "HEAD"]);
+    fit(&s.repo, &["branch", "y", "--from", "HEAD"]);
+    fit(&s.repo, &["tag", "z", "--at", "HEAD"]);
+    fit(&s.repo, &["merge", "main", "--into", "y"]);
+    fit(&s.repo, &["reset", "HEAD", "--branch", "y"]);
+}
+
+#[test]
+fn commands_to_run_next_work_where_they_were_suggested() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    commit(&s.repo, "a.txt", "theirs\n");
+    write(&ws, "a.txt", "mine\n");
+    for args in [
+        &["sync"][..],
+        &["land", "-m", "x"],
+        &["land", "-m", "x", "--verify", "true"],
+    ] {
+        let said = hint(&ws, args, "conflict");
+        assert!(said.ends_with("(see `fit conflicts`)"), "{said}");
+        let outside = [args, &["--workspace", "one"]].concat();
+        let said = hint(&s.repo, &outside, "conflict");
+        let there = "(see `fit conflicts --workspace one`)";
+        assert!(said.ends_with(there), "{said}");
+    }
+    let show = |dir: &Path, more: &[&str]| {
+        let args = [&["conflicts"], more].concat();
+        let out = command(dir, &args).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let named = ["--workspace", "one"];
+    assert!(show(&ws, &[]).contains("then: fit resolve --at "));
+    assert!(show(&s.repo, &named).contains("then: fit resolve --workspace one --at "));
+
+    let verified = ["land", "-m", "x", "--verified", "--workspace", "one"];
+    let said = hint(&s.repo, &verified, "not_verified");
+    assert!(said.contains("fit sync --workspace one"), "{said}");
+
+    fs::remove_dir_all(&ws).unwrap();
+    let said = hint(&s.repo, &["checkpoint", "-w", "one"], "workspace_missing");
+    assert!(said.ends_with("fit drop --workspace one"), "{said}");
+    fit(&s.repo, &["drop", "--workspace", "one"]);
+
+    // Nothing to get a branch from.
+    let said = hint(&s.repo, &["switch", "x"], "unknown_branch");
+    assert!(!said.contains("fit pull"), "{said}");
 }
 
 #[test]
@@ -927,6 +1370,34 @@ fn hooks_have_a_say_in_commits() {
 }
 
 #[test]
+fn a_hook_that_cannot_run_afterwards_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new();
+    for name in ["post-merge", "post-commit", "post-checkout"] {
+        let file = s.repo.join(".git/hooks").join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "#!/no/such/program\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let ws = s.spawn("one");
+    for verify in [&[][..], &["--verify", "true"]] {
+        write(&ws, "n.txt", &format!("{}\n", verify.len()));
+        let out = fit(&ws, &[&["land", "-m", "x"], verify].concat());
+        assert_eq!(out["landed"], true);
+        assert_eq!(out["warning"], Value::Null);
+        assert_eq!(git(&s.repo, &["rev-parse", "main"]), out["commit"]);
+        assert_eq!(fit(&ws, &["status"])["behind"], 0);
+    }
+    write(&s.repo, "a.txt", "new\n");
+    assert_eq!(fit(&s.repo, &["commit", "-m", "x"])["created"], true);
+    fit(&s.repo, &["branch", "side"]);
+    fit(&s.repo, &["switch", "side"]);
+    let out = command(&s.repo, &["switch", "main"]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("warning: could not run the hook"), "{said}");
+}
+
+#[test]
 fn hooks_have_a_say_in_landings() {
     for verify in [&[][..], &["--verify", "true"]] {
         let s = Sandbox::new();
@@ -980,6 +1451,114 @@ fn hooks_have_a_say_in_landings() {
         hook(&s.repo, "pre-commit", "exit 1");
         assert_eq!(fit(&ws, &land(&[]))["landed"], false);
     }
+}
+
+#[test]
+fn commits_can_be_signed_off() {
+    let line = "Signed-off-by: Tester <tester@example.com>";
+    for verify in [&["--no-verify"][..], &["--verify", "true"]] {
+        let s = Sandbox::new();
+        let ws = s.spawn("one");
+        let message = |rev: &str| git(&s.repo, &["log", "-1", "--format=%B", rev]);
+        let land = |message: &'static str, more: &[&'static str]| {
+            write(&ws, "a.txt", &format!("{message} {more:?}\n"));
+            fit(&ws, &[&["land", "-m", message], verify, more].concat())
+        };
+        land("x", &[]);
+        assert_eq!(message("main"), "x");
+        land("x", &["-s"]);
+        assert_eq!(message("main"), format!("x\n\n{line}"));
+        land("x\n\nRefs: #7", &["--signoff"]);
+        assert_eq!(message("main"), format!("x\n\nRefs: #7\n{line}"));
+
+        // For every commit, but for those where it is not wanted.
+        fit(&s.repo, &["config", "fit.signoff", "true"]);
+        land("y", &[]);
+        assert_eq!(message("main"), format!("y\n\n{line}"));
+        land("y", &["--no-signoff"]);
+        assert_eq!(message("main"), "y");
+        land(
+            "z\n\nSigned-off-by: Tester <tester@example.com>",
+            &["--signoff"],
+        );
+        assert_eq!(message("main"), format!("z\n\n{line}"));
+
+        fit(&s.repo, &["config", "fit.signoff", "maybe"]);
+        write(&ws, "a.txt", "new\n");
+        fit_err(&ws, &["land", "-m", "x"], "bad_setting");
+    }
+
+    let s = Sandbox::new();
+    let message = |rev: &str| git(&s.repo, &["log", "-1", "--format=%B", rev]);
+    write(&s.repo, "a.txt", "new\n");
+    fit(&s.repo, &["commit", "-s", "-m", "x"]);
+    assert_eq!(message("main"), format!("x\n\n{line}"));
+    fit(&s.repo, &["branch", "other", "--from", "main~1"]);
+    git(&s.repo, &["switch", "-q", "other"]);
+    commit(&s.repo, "b.txt", "new\n");
+    fit(&s.repo, &["merge", "main", "--signoff"]);
+    assert_eq!(
+        message("other"),
+        format!("Merge branch 'main' into other\n\n{line}")
+    );
+    let new = s.repo.with_file_name("new");
+    fit(&s.repo, &["init", new.to_str().unwrap(), "-s"]);
+    assert_eq!(
+        git(&new, &["log", "-1", "--format=%B"]),
+        format!("Initial commit\n\n{line}")
+    );
+}
+
+#[test]
+fn hooks_see_the_line_that_signs_off() {
+    for verify in ["--no-verify", "--verify=true"] {
+        let s = Sandbox::new();
+        let ws = s.spawn("one");
+        hook(
+            &s.repo,
+            "commit-msg",
+            "grep -q '^Signed-off-by: ' \"$1\" || { echo sign it off >&2; exit 1; }",
+        );
+        write(&ws, "a.txt", "new\n");
+        write(&s.repo, "b.txt", "new\n");
+        let land = ["land", verify, "-m", "x"];
+        let commit = ["commit", "-m", "x"];
+        for (dir, args) in [(&ws, &land[..]), (&s.repo, &commit)] {
+            let out = fit_err(dir, args, "hook_failed");
+            let said = out["error"]["message"].as_str().unwrap();
+            assert!(said.contains("sign it off"), "{said}");
+            fit(dir, &[args, &["-s"]].concat());
+        }
+        // They have the last word on the message, as with git.
+        hook(
+            &s.repo,
+            "prepare-commit-msg",
+            "echo \"$2\" > told; echo 'Ticket: 7' >> \"$1\"",
+        );
+        write(&s.repo, ".gitignore", "cache/\ntold\n");
+        fit(&s.repo, &["commit", "-s", "-m", "y"]);
+        fit(&ws, &["sync"]);
+        write(&ws, "a.txt", "newer\n");
+        fit(&ws, &[&land[..], &["-s"]].concat());
+        assert_eq!(
+            git(&s.repo, &["log", "-1", "--format=%B"]),
+            "x\n\nSigned-off-by: Tester <tester@example.com>\nTicket: 7"
+        );
+        assert_eq!(read(&ws, "told"), "message\n");
+    }
+}
+
+#[test]
+fn a_commit_needs_a_message() {
+    let s = Sandbox::new();
+    let before = git(&s.repo, &["rev-parse", "main"]);
+    write(&s.repo, "a.txt", "new\n");
+    for args in [&["commit", "-m", " "][..], &["commit", "-s", "-m", ""]] {
+        fit_err(&s.repo, args, "empty_message");
+    }
+    hook(&s.repo, "commit-msg", ": > \"$1\"");
+    fit_err(&s.repo, &["commit", "-m", "x"], "empty_message");
+    assert_eq!(git(&s.repo, &["rev-parse", "main"]), before);
 }
 
 #[test]
@@ -1072,6 +1651,54 @@ fn what_git_left_unfinished_can_be_given_up() {
     assert_eq!(fit(&s.repo, &["abort"])["aborted"], "rebase");
     clean("side", "side\n");
     assert_eq!(git(&s.repo, &["rev-parse", "main"]), main);
+}
+
+#[test]
+fn giving_up_a_merge_keeps_what_was_there_before_it() {
+    let s = Sandbox::new();
+    git(&s.repo, &["switch", "-q", "-c", "side"]);
+    commit(&s.repo, "new.txt", "new\n");
+    commit(&s.repo, "a.txt", "side\n");
+    git(&s.repo, &["switch", "-q", "main"]);
+    commit(&s.repo, "a.txt", "older\n");
+    let main = commit(&s.repo, "a.txt", "main\n");
+    // One that fit does not look after, so nothing there is saved first.
+    let other = s.repo.with_file_name("other");
+    let shown = other.to_str().unwrap();
+    git(&s.repo, &["worktree", "add", "-q", "-b", "other", shown]);
+    let stuck = |dir: &Path, args: &[&str]| {
+        let mut cmd = Command::new("git");
+        let out = cmd.arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(!out.status.success(), "{args:?} should conflict");
+    };
+
+    for dir in [&s.repo, &other] {
+        // With two commits, the first has been picked when the second conflicts.
+        for args in [
+            &["merge", "side"][..],
+            &["cherry-pick", "side~1", "side"],
+            &["revert", "HEAD~1"],
+        ] {
+            write(dir, "b.txt", "precious\n");
+            stuck(dir, args);
+            let brought = dir.join("new.txt").exists();
+            assert_eq!(brought, args[0] != "revert", "{args:?}");
+            assert_eq!(fit(dir, &["abort"])["commit"], main);
+            assert!(!dir.join("new.txt").exists());
+            assert_eq!(git(dir, &["rev-parse", "HEAD"]), main);
+            assert_eq!(read(dir, "b.txt"), "precious\n");
+            assert_eq!(read(dir, "a.txt"), "main\n");
+            assert_eq!(git(dir, &["status", "--porcelain"]), " M b.txt");
+            fit_err(dir, &["abort"], "nothing_in_progress");
+        }
+    }
+
+    // What the merge brought was edited since, and nobody has saved that.
+    stuck(&other, &["merge", "side"]);
+    write(&other, "new.txt", "edited\n");
+    fit_err(&other, &["abort"], "target_busy");
+    assert_eq!(read(&other, "new.txt"), "edited\n");
+    assert_eq!(fit(&other, &["status"])["in_progress"], "merge");
 }
 
 #[test]
@@ -1288,4 +1915,35 @@ fn a_remote_branch_is_replaced_only_as_it_was_seen() {
     let out = fit(&s.repo, &["push", "main", "--replacing", &first]);
     assert_eq!(out["replaced"], first);
     assert_eq!(git(&hub, &["rev-parse", "main"]), second);
+}
+
+#[test]
+fn a_remote_on_this_computer_has_a_say() {
+    let s = Sandbox::new();
+    let base = git(&s.repo, &["rev-parse", "main"]);
+    let first = commit(&s.repo, "a.txt", "first\n");
+    let hub = s.hub();
+    fit(&s.repo, &["push", "main", "--to", "side"]);
+    fit(&s.repo, &["reset", &base]);
+    let replace = ["push", "main", "--replacing", &first, "--to", "side"];
+    // As `git init --shared` sets it.
+    git(&hub, &["config", "receive.denyNonFastForwards", "true"]);
+    fit_err(&s.repo, &replace, "push_rejected");
+    assert_eq!(git(&hub, &["rev-parse", "side"]), first);
+    git(&hub, &["config", "receive.denyNonFastForwards", "false"]);
+    fit(&s.repo, &replace);
+    assert_eq!(git(&hub, &["rev-parse", "side"]), base);
+
+    // Without its main branch, a clone would have no files.
+    git(&s.repo, &["switch", "-q", "-c", "other"]);
+    let delete = ["branch", "main", "--delete", "--push", "--force"];
+    fit_err(&s.repo, &delete, "push_rejected");
+    assert_eq!(git(&hub, &["rev-parse", "main"]), first);
+    fit(
+        &s.repo,
+        &["branch", "side", "--delete", "--push", "--force"],
+    );
+    git(&hub, &["config", "receive.denyDeleteCurrent", "ignore"]);
+    fit(&s.repo, &delete);
+    assert_eq!(git(&hub, &["for-each-ref"]), "");
 }

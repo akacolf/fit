@@ -283,14 +283,28 @@ fn push_here(
     }
     let refuse = |why: &str| Err(Error::new("push_rejected", why));
     let config = there.config()?.snapshot()?;
+    // These are on unless the repository says otherwise.
+    let let_through = |key: &str| {
+        let setting = config.get_string(key);
+        matches!(setting.as_deref(), Ok("ignore" | "warn" | "false"))
+    };
     let is_current = there
         .find_reference("HEAD")
         .is_ok_and(|head| head.symbolic_target().ok().flatten() == Some(name));
-    if is_current && !there.is_bare() {
-        let setting = config.get_string("receive.denycurrentbranch");
-        if !matches!(setting.as_deref(), Ok("ignore" | "warn" | "false")) {
-            return refuse("the branch is checked out there");
-        }
+    if is_current && !there.is_bare() && !let_through("receive.denycurrentbranch") {
+        return refuse("the branch is checked out there");
+    }
+    if is_current && new.is_none() && !let_through("receive.denydeletecurrent") {
+        return refuse("it is the main branch there, which a clone checks out");
+    }
+    if let (Some(new), Some(old)) = (new, old)
+        && name.starts_with("refs/heads/")
+        && config
+            .get_bool("receive.denynonfastforwards")
+            .unwrap_or(false)
+        && !r.graph_descendant_of(new, old).unwrap_or(false)
+    {
+        return refuse("it does not allow commits to be dropped");
     }
     if new.is_none() && config.get_bool("receive.denydeletes").unwrap_or(false) {
         return refuse("it does not allow deletions");
@@ -338,8 +352,8 @@ fn push_here(
         }
         (None, _) => there.find_reference(name)?.delete()?,
     }
-    hooks::run(&there, "post-receive", &[], &line)?;
-    hooks::run(&there, "post-update", &[name], "")?;
+    hooks::tell(&there, "post-receive", &[], &line);
+    hooks::tell(&there, "post-update", &[name], "");
     Ok(true)
 }
 
@@ -366,10 +380,28 @@ pub fn clone(
     };
     let depth = depth.map_or(0, |d| i32::try_from(d).unwrap_or(ALL));
     let result = fill(&url, path, branch, depth);
-    if result.is_err() && created {
-        let _ = std::fs::remove_dir_all(path);
+    if result.is_err() {
+        // Leave nothing half-made, so the same command can be retried.
+        let _ = if created {
+            std::fs::remove_dir_all(path)
+        } else {
+            empty(path)
+        };
     }
     result
+}
+
+/// Remove everything in a directory that was empty before.
+fn empty(dir: &Path) -> std::io::Result<()> {
+    for found in std::fs::read_dir(dir)? {
+        let found = found?;
+        if found.file_type()?.is_dir() {
+            std::fs::remove_dir_all(found.path())?;
+        } else {
+            std::fs::remove_file(found.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn fill(url: &str, path: &Path, branch: Option<&str>, depth: i32) -> Result<()> {
@@ -452,5 +484,6 @@ fn fill(url: &str, path: &Path, branch: Option<&str>, depth: i32) -> Result<()> 
     files::fill(&r, commit, &[])?;
     let new = commit.to_string();
     let nothing = "0".repeat(new.len());
-    hooks::run(&r, "post-checkout", &[&nothing, &new, "1"], "").map(drop)
+    hooks::tell(&r, "post-checkout", &[&nothing, &new, "1"], "");
+    Ok(())
 }

@@ -4,8 +4,9 @@ use crate::commands::{Report, report, short};
 use crate::conflicts::{Choice, settle};
 use crate::error::{Error, Result};
 use crate::git::Git;
-use crate::remote::{branch_or_default, combine};
+use crate::remote::{combine, default_branch};
 use crate::repo::{Repo, Workspace};
+use crate::signoff::SignOff;
 use serde_json::json;
 use std::path::Path;
 
@@ -13,6 +14,7 @@ pub struct Args {
     pub from: String,
     pub into: Option<String>,
     pub message: Option<String>,
+    pub signoff: SignOff,
     /// The tip of the branch that the conflicts were looked at with.
     pub at: Option<String>,
     pub choice: Choice,
@@ -23,7 +25,7 @@ pub fn merge(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
     let branch = match (args.into, &args.workspace) {
         (Some(name), _) => name,
         (None, Some(ws)) => ws.target.clone(),
-        (None, None) => branch_or_default(repo, cwd, None)?,
+        (None, None) => default_branch(repo, cwd, "say which with --into <branch>")?,
     };
     let theirs = Git::at(&repo.cwd_top).commit_id(&args.from)?;
     // The workspace first, then the repo: that is the order of locks.
@@ -54,7 +56,10 @@ pub fn merge(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
         return Err(Error::new(
             "target_moved",
             format!(
-                "nothing was changed: {branch} has moved on; run fit conflicts --with {} again",
+                "nothing was changed: {branch} has moved on; run fit conflicts{} --with {} again",
+                args.workspace
+                    .as_ref()
+                    .map_or("".into(), |ws| repo.flag(ws)),
                 short(&theirs)
             ),
         )
@@ -67,6 +72,7 @@ pub fn merge(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
         }
         None => format!("Merge {} into {branch}\n", args.from),
     };
+    let message = args.signoff.apply(&repo.git, &message)?;
     let done = combine(repo, &branch, &tip, &theirs, &message, |m| match &mine {
         Some((_, tree, _)) => settle(repo, m, tree, &args.choice, false),
         None if m.conflicts.is_empty() => Ok(Ok(m.tree.clone())),

@@ -25,10 +25,15 @@ pub const REMOTE_LOCK: &str = "_remote";
 pub fn branch_or_default(repo: &Repo, cwd: &Path, name: Option<String>) -> Result<String> {
     match name {
         Some(name) => Ok(name),
-        None => repo
-            .default_branch(cwd)?
-            .ok_or_else(|| Error::new("no_branch", "HEAD is detached; name a branch")),
+        None => default_branch(repo, cwd, "name a branch"),
     }
+}
+
+/// The same, for commands that take the branch in another way than as an argument: `how`
+/// says what to do if there is none.
+pub fn default_branch(repo: &Repo, cwd: &Path, how: &str) -> Result<String> {
+    repo.default_branch(cwd)?
+        .ok_or_else(|| Error::new("no_branch", format!("HEAD is detached; {how}")))
 }
 
 pub fn check_branch_name(name: &str) -> Result<()> {
@@ -117,7 +122,10 @@ pub fn make_branch(repo: &Repo, cwd: &Path, name: &str, from: Option<String>) ->
     }
     let start = match &from {
         Some(rev) => repo.git.commit_id(rev)?,
-        None => repo.branch_tip(&branch_or_default(repo, cwd, None)?)?,
+        None => {
+            let how = "say where the branch starts with --from <commit>";
+            repo.branch_tip(&default_branch(repo, cwd, how)?)?
+        }
     };
     repo.git.create_branch(name, &start)?;
     Ok(start)

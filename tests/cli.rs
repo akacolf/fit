@@ -2692,6 +2692,94 @@ fn long_output_goes_to_a_file() {
     assert_eq!(logs.count(), 2);
 }
 
+/// Without --json, as an agent sees it: exit code, stdout and stderr.
+fn plain(dir: &Path, args: &[&str]) -> (i32, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fit"));
+    let out = cmd.current_dir(dir).args(args).output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (
+        out.status.code().unwrap(),
+        text(out.stdout),
+        text(out.stderr),
+    )
+}
+
+#[test]
+fn plain_errors_have_their_code() {
+    let s = Sandbox::new();
+    let (code, out, err) = plain(&s.repo, &["log"]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.starts_with("error[no_workspace]: "), "{err}");
+}
+
+#[test]
+fn plain_output_of_tests_is_short() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "n.txt", "n");
+    let noisy = |status| format!("seq 1 5000; exit {status}");
+    let (code, out, err) = plain(&ws, &["checkpoint", "--verify", &noisy(1)]);
+    assert_eq!((code, out.as_str()), (4, ""));
+    assert!(err.len() < 6_000 && err.contains("\n5000\n"), "{err}");
+    let log = err.split("(all output: ").nth(1).unwrap();
+    let log = fs::read_to_string(log.split(")\n").next().unwrap()).unwrap();
+    assert_eq!(log.lines().count(), 5000);
+
+    let (code, out, err) = plain(&ws, &["checkpoint", "--verify", &noisy(0)]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert!(out.contains("(verified)"), "{out}");
+}
+
+#[test]
+fn plain_output_says_what_it_leaves_out() {
+    let s = Sandbox::new();
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    let long = |line: &str| format!("{line}\n").repeat(20_000);
+    for (ws, line) in [(&one, "from one"), (&two, "from two")] {
+        write(ws, "a.txt", &long(line));
+        write(ws, "b.txt", &format!("{line}\n"));
+    }
+    let short = |dir: &Path, args: &[&str]| {
+        let (code, out, err) = plain(dir, args);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.len() < 5_000 && out.contains("left out"), "{out}");
+        assert!(out.contains("from one"), "{out}");
+        assert!(
+            err.starts_with("warning: incomplete, left out: a.txt ("),
+            "{err}"
+        );
+        assert!(err.contains("--all"), "{err}");
+        out
+    };
+    let whole = |dir: &Path, args: &[&str]| {
+        let (code, out, err) = plain(dir, args);
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(out.len() > 100_000 && !out.contains("left out"));
+        out
+    };
+    // git takes all of a patch or, if something is missing, nothing.
+    let applies = |patch: &str| {
+        let file = s.repo.with_file_name("patch");
+        fs::write(&file, patch).unwrap();
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(&s.repo).args(["apply", "--check"]);
+        cmd.arg(file).output().unwrap().status.success()
+    };
+    assert!(!applies(&short(&one, &["diff"])));
+    assert!(applies(&whole(&one, &["diff", "--all"])));
+    whole(&one, &["diff", "--path", "a.txt"]);
+
+    let landed = fit(&one, &["land", "-m", "one"]);
+    let id = landed["commit"].as_str().unwrap();
+    short(&one, &["show", id]);
+    whole(&one, &["show", id, "--all"]);
+
+    let out = short(&two, &["conflicts"]);
+    assert!(out.contains("fit resolve --at"), "{out}");
+    whole(&two, &["conflicts", "--all"]);
+    whole(&two, &["conflicts", "a.txt"]);
+}
+
 // --- big repositories
 
 /// Files that git would have to read again to know whether they changed.

@@ -8,6 +8,7 @@ use crate::verify::{run_logged, run_shown};
 use crate::worktree;
 use serde_json::{Value, json};
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -326,8 +327,18 @@ pub struct CheckpointArgs {
     pub model: Option<String>,
     pub prompt: Option<String>,
     pub verify: Option<String>,
-    /// Return the end of what the command prints instead of showing all of it.
-    pub quiet: bool,
+    /// Return the end of what the command prints instead of showing it.
+    pub as_json: bool,
+}
+
+/// Show the end of what a failed command printed, and where the rest is.
+fn show_failure(output: &str, log: Option<&str>) {
+    if !output.is_empty() {
+        eprintln!("{output}");
+    }
+    if let Some(log) = log {
+        eprintln!("(all output: {log})");
+    }
 }
 
 pub fn checkpoint(repo: &Repo, ws: &Workspace, args: CheckpointArgs) -> Result<Report> {
@@ -339,9 +350,16 @@ pub fn checkpoint(repo: &Repo, ws: &Workspace, args: CheckpointArgs) -> Result<R
     let mut verify = None;
     let (mut output, mut log) = (None, None);
     if let Some(command) = args.verify {
-        let exit_code = if args.quiet {
+        // Only a person at a terminal wants to watch all of it go by.
+        let exit_code = if args.as_json || !std::io::stderr().is_terminal() {
             let logs = repo.state.join("logs");
             let outcome = run_logged(&ws.path, &command, Duration::MAX, &logs)?;
+            if !args.as_json && outcome.exit_code != 0 {
+                show_failure(
+                    &outcome.output,
+                    outcome.log.as_deref().and_then(Path::to_str),
+                );
+            }
             (output, log) = (Some(outcome.output), outcome.log);
             outcome.exit_code
         } else {
@@ -768,12 +786,8 @@ fn land_tested(
             message,
             details,
         } => {
-            if let Some(output) = details["output"].as_str().filter(|o| !o.is_empty()) {
-                eprintln!("{output}");
-            }
-            if let Some(log) = details["log"].as_str() {
-                eprintln!("(all output: {log})");
-            }
+            let output = details["output"].as_str().unwrap_or_default();
+            show_failure(output, details["log"].as_str());
             return Err(Answer::into_error(&code, message, details));
         }
     };

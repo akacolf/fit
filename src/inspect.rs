@@ -272,6 +272,11 @@ pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
     let before = here.tree_before(&id)?;
     let (patch, kept, omitted) = patches(&here, (&before, &id), all, &[], &[])?;
     commit["files"] = as_rows(&here.changes(&before, &id)?).into();
+    let shown = if limit::limits_text() {
+        limit::marked(&kept, &omitted)
+    } else {
+        patch
+    };
     commit["patch"] = kept.into();
     let landing = repo.checkpoint(&Repo::landed_ref(&id)).ok();
     commit["landing"] = json!(landing);
@@ -292,14 +297,14 @@ pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
         text.push('\n');
     }
     text += &format!(
-        "\n{}\n\n{patch}",
+        "\n{}\n\n{shown}",
         commit["message"].as_str().unwrap_or_default()
     );
     let mut facts = json!({ "commit": commit });
     limit::note(
         &mut facts,
         omitted,
-        "the patch leaves out the files in `omitted`: run fit show <commit>:<path> for the \
+        "the patch leaves out long files: run fit show <commit>:<path> for the \
          full contents of one, or add --all for the whole patch",
     );
     report(facts, text)
@@ -401,12 +406,16 @@ pub fn diff(
             .map(|p| p.trim_start_matches("./").to_string());
         let named: Vec<String> = named.collect();
         let (whole, kept, omitted) = patches(&repo.git, ends, args.all, &args.paths, &named)?;
-        shown = whole;
+        shown = if limit::limits_text() {
+            limit::marked(&kept, &omitted)
+        } else {
+            whole
+        };
         facts["patch"] = kept.into();
         limit::note(
             &mut facts,
             omitted,
-            "the patch leaves out the files in `omitted`: add --path <file> for all of one, \
+            "the patch leaves out long files: add --path <file> for all of one, \
              or --all for everything",
         );
     }

@@ -186,7 +186,7 @@ enum Cmd {
         /// Only count the lines
         #[arg(long)]
         stat: bool,
-        /// With --json, also show files that make the patch very long
+        /// Unless in a terminal, long files are left out: show them too
         #[arg(long)]
         all: bool,
     },
@@ -213,7 +213,7 @@ enum Cmd {
     Show {
         #[arg(value_name = "COMMIT[:PATH]")]
         what: String,
-        /// With --json, also show files that make the patch very long
+        /// Unless in a terminal, long files are left out: show them too
         #[arg(long)]
         all: bool,
     },
@@ -278,7 +278,7 @@ enum Cmd {
         /// Show those of the target branch with this branch or commit instead
         #[arg(long, value_name = "COMMIT")]
         with: Option<String>,
-        /// With --json, also show the contents of very long files
+        /// Unless in a terminal, very long files are left out: show them too
         #[arg(long)]
         all: bool,
         /// Only these files, however long, relative to the top of the workspace
@@ -615,7 +615,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 model,
                 prompt,
                 verify,
-                quiet: as_json,
+                as_json,
             },
         ),
         Cmd::Log { place, limit, all } => commands::log(&repo, &find(place)?, limit, all),
@@ -861,10 +861,17 @@ fn main() -> ExitCode {
             value["ok"] = json!(true);
             (value.to_string(), 0)
         }
-        Ok(r) => (r.text.trim_end().to_string(), 0),
+        Ok(r) => {
+            if limit::limits_text()
+                && let Some(warning) = limit::warning(&r.json)
+            {
+                eprintln!("warning: {warning}");
+            }
+            (r.text.trim_end().to_string(), 0)
+        }
         Err(e) if cli.json => (e.to_json().to_string(), e.exit_code()),
         Err(e) => {
-            eprintln!("error: {}", e.message);
+            eprintln!("error[{}]: {}", e.code, e.message);
             return ExitCode::from(e.exit_code());
         }
     };

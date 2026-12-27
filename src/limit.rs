@@ -1,10 +1,11 @@
-//! Keeping JSON short enough to read.
+//! Keeping answers short enough to read.
 //!
 //! An agent pays for every byte it reads, and a lock file or generated code can fill
 //! its whole context. Files are left out as a whole and always named: part of a file
 //! could be taken for all of it. What was asked for by name is never left out.
 
 use serde_json::{Value, json};
+use std::io::IsTerminal;
 
 /// How many bytes of file contents to put into one answer.
 const LIMIT: usize = 100_000;
@@ -34,6 +35,68 @@ pub fn note(answer: &mut Value, omitted: Vec<Value>, hint: &str) {
         answer["hint"] = hint.into();
     }
     answer["omitted"] = omitted.into();
+}
+
+/// Whether plain output has the limit too. People can scroll in a terminal; anything
+/// else may well be an agent.
+pub fn limits_text() -> bool {
+    !std::io::stdout().is_terminal()
+}
+
+/// A path that cannot break out of its line.
+fn on_one_line(path: &str) -> String {
+    let safe = |c: char| match c {
+        c if c.is_control() => c.escape_default().to_string(),
+        c => c.to_string(),
+    };
+    path.chars().map(safe).collect()
+}
+
+fn size(file: &Value) -> String {
+    match file["bytes"].as_u64() {
+        Some(bytes) => format!("{bytes} bytes"),
+        None => "too long".into(),
+    }
+}
+
+/// For plain output: a patch that says in place of each file in `omitted` that it is
+/// missing. `git apply` refuses all of such a patch, rather than apply part of it.
+pub fn marked(kept: &str, omitted: &[Value]) -> String {
+    let mut text = kept.to_string();
+    // The last line may have lost its end, and would swallow the first mark.
+    if !text.is_empty() && !text.ends_with('\n') && !omitted.is_empty() {
+        text.push('\n');
+    }
+    for file in omitted {
+        let path = on_one_line(file["path"].as_str().unwrap_or_default());
+        text += &format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\nleft out: {}\n",
+            size(file)
+        );
+    }
+    text
+}
+
+/// What plain output says on stderr if `note` found something missing.
+pub fn warning(answer: &Value) -> Option<String> {
+    let omitted = answer["omitted"].as_array().filter(|o| !o.is_empty())?;
+    // The output itself names all of them.
+    let mut files: Vec<String> = omitted
+        .iter()
+        .take(5)
+        .map(|f| {
+            let path = f["path"].as_str().unwrap_or_default();
+            format!("{} ({})", on_one_line(path), size(f))
+        })
+        .collect();
+    if omitted.len() > files.len() {
+        files.push(format!("and {} more", omitted.len() - files.len()));
+    }
+    Some(format!(
+        "incomplete, left out: {}\n{}",
+        files.join(", "),
+        answer["hint"].as_str().unwrap_or_default()
+    ))
 }
 
 pub fn is_long(text: &str) -> bool {
@@ -119,6 +182,17 @@ mod tests {
         assert_eq!((all, none.len()), (whole.clone(), 0));
         assert_eq!(kept, part("a", 5) + &last);
         assert_eq!(omitted, [left_out("b", Some(part("b", LIMIT).len()))]);
+    }
+
+    #[test]
+    fn a_path_stays_on_its_line() {
+        assert!(marked("+x", &[left_out("a", None)]).starts_with("+x\ndiff --git a/a "));
+        let text = marked("", &[left_out("a\n+b\u{1b}", Some(7))]);
+        assert_eq!(text.lines().count(), 5);
+        assert!(
+            !text.contains('\u{1b}') && text.contains("7 bytes"),
+            "{text}"
+        );
     }
 
     #[test]

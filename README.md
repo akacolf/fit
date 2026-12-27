@@ -327,14 +327,19 @@ in `.claude/settings.json`:
 
 ## For agents
 
-- `--json` prints exactly one JSON object on stdout (`watch`: one per save), with `"ok": true` or
-  `"ok": false` and an `error.code` to branch on.
+- Plain output is short and says what to run next. Errors go to stderr as
+  `error[<code>]: <message>`.
+- For scripts, `--json` prints exactly one JSON object on stdout (`watch`: one per save), with
+  `"ok": true` or `"ok": false` and the same code as `error.code`.
 - fit never asks questions or opens an editor.
-- With `--json`, long test output does not fill the agent's context: `checkpoint --verify`
-  and `land --verify` return the end of it as `output`, and the path of the rest as `log`.
-- Nor do long files: `diff`, `show <commit>` and `conflicts` put at most 100,000 bytes of
-  file contents into `--json`. Files that do not fit are left out whole: then
-  `truncated` is true, and `omitted` has the path and size of each. Get them by name
+- Long test output does not fill the agent's context: if `checkpoint --verify` or
+  `land --verify` fails, it shows the end of it and the path of the rest (in JSON, `output`
+  and `log`). In a terminal, `checkpoint --verify` shows all of it as it comes.
+- Nor do long files: `diff`, `show <commit>` and `conflicts` show at most 100,000 bytes of
+  file contents, unless in a terminal. Files that do not fit are left out whole. A
+  warning on stderr names them, and `git apply` refuses such a patch, so **use `--all` to
+  save or pipe a patch**. In JSON, `truncated` is true then, and `omitted` has the path
+  and size of each. Get them by name
   (`diff --path <file>`, `show <commit>:<file>`, `conflicts <file>`), or everything with
   `--all`. A directory given to `--path` does not count as naming the files in it.
 - Repeating `checkpoint`, `sync` or `land` when nothing changed is a no-op.
@@ -346,16 +351,16 @@ in `.claude/settings.json`:
 Something to paste into your `AGENTS.md` or `CLAUDE.md`:
 
 ```md
-You are in a fit workspace. Use `fit --json` for version control:
-- After each working step: `fit --json checkpoint -m "<what>" --verify "<test command>"`
-- To back out of a mistake: `fit --json undo`
-- To deliver: `fit --json land -m "<commit message>" --verify "<test command>"`
-- On exit code 3 from `land` or `sync`: run `fit --json conflicts`, write the merged version of each file
-  into the workspace, then `fit --json resolve --at <target_commit> <files>`
-- To learn why a line is there: `fit --json why <file>:<line>`
-- To offer landed work for review: `fit --json pr open --to <branch>`, then
-  `fit --json pr checks <number> --watch`
-- For anything else: `fit --help`, or `fit --json git <any git command>`
+You are in a fit workspace. Use `fit` for version control:
+- After each working step: `fit checkpoint -m "<what>" --verify "<test command>"`
+- To back out of a mistake: `fit undo`
+- To deliver: `fit land -m "<commit message>" --verify "<test command>"`
+- On exit code 3 from `land` or `sync`: run `fit conflicts`, write the merged version of each file
+  into the workspace, then `fit resolve --at <target_commit> <files>`
+- To learn why a line is there: `fit why <file>:<line>`
+- To offer landed work for review: `fit pr open --to <branch>`, then
+  `fit pr checks <number> --watch`
+- For anything else: `fit --help`, or `fit git <any git command>`
 ```
 
 ## How it works

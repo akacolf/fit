@@ -50,70 +50,83 @@ pub fn show(
     only: &[String],
     all: bool,
 ) -> Result<Report> {
-    let finish = |mut facts: Value, mut files: Vec<Value>, sides, text: String| {
-        let omitted = if all || !only.is_empty() {
-            Vec::new()
-        } else {
-            limit::versions(&mut files, sides)
-        };
-        limit::note(
-            &mut facts,
-            omitted,
-            "the files in `omitted` are in conflict too, but too long to show here: run \
+    let finish =
+        |mut facts: Value, mut files: Vec<Value>, sides, parts: Vec<String>, end: String| {
+            let omitted = if all || !only.is_empty() {
+                Vec::new()
+            } else {
+                limit::versions(&mut files, sides)
+            };
+            let mut text = String::new();
+            for (file, part) in files.iter().zip(parts) {
+                if file["omitted"] == true && limit::limits_text() {
+                    let path = file["path"].as_str().unwrap_or_default();
+                    text += &format!("== {path}\n(left out: too long)\n");
+                } else {
+                    text += &part;
+                }
+            }
+            text += &end;
+            limit::note(
+                &mut facts,
+                omitted,
+                "the files left out are in conflict too, but too long to show here: run \
              fit conflicts <path> for all versions of one, or add --all for everything",
-        );
-        facts["files"] = files.into();
-        report(facts, text)
-    };
+            );
+            facts["files"] = files.into();
+            report(facts, text)
+        };
     let _lock = repo.lock(&ws.name)?;
     let tip = repo.branch_tip(&ws.target)?;
     if let Some(rev) = with {
         let theirs = Git::at(&ws.path).commit_id(rev)?;
-        let (files, mut text) = versions(repo, (&tip, TARGET), (&theirs, INCOMING), only)?;
-        if files.is_empty() {
-            text = format!("no conflicts between {} and {rev}", ws.target);
+        let (files, parts) = versions(repo, (&tip, TARGET), (&theirs, INCOMING), only)?;
+        let end = if files.is_empty() {
+            format!("no conflicts between {} and {rev}", ws.target)
         } else {
-            text += &format!(
+            format!(
                 "\nwrite the merged versions into the workspace, then: fit merge {} --at {} --resolved <files>",
                 short(&theirs),
                 short(&tip)
-            );
-        }
+            )
+        };
         return finish(
             json!({ "target": ws.target, "target_commit": tip, "incoming_commit": theirs }),
             files,
             [TARGET, INCOMING],
-            text,
+            parts,
+            end,
         );
     }
     let base = repo.head(ws)?.meta.base;
     let tree = repo.snapshot(ws)?;
     let change = repo.as_change(&tree, &base)?;
-    let (files, mut text) = versions(repo, (&tip, TARGET), (&change, WORKSPACE), only)?;
-    if files.is_empty() {
-        text = format!("no conflicts with {}", ws.target);
+    let (files, parts) = versions(repo, (&tip, TARGET), (&change, WORKSPACE), only)?;
+    let end = if files.is_empty() {
+        format!("no conflicts with {}", ws.target)
     } else {
-        text += &format!(
+        format!(
             "\nedit these files in the workspace, then: fit resolve --at {} <files>",
             short(&tip)
-        );
-    }
+        )
+    };
     finish(
         json!({ "target": ws.target, "target_commit": tip }),
         files,
         [TARGET, WORKSPACE],
-        text,
+        parts,
+        end,
     )
 }
 
 /// Every version of the files that conflict between two commits, each given with
-/// the name of its side. If `only` names files, just those.
+/// the name of its side, and as text. If `only` names files, just those.
 pub fn versions(
     repo: &Repo,
     (ours, our_name): (&str, &str),
     (theirs, their_name): (&str, &str),
     only: &[String],
-) -> Result<(Vec<Value>, String)> {
+) -> Result<(Vec<Value>, Vec<String>)> {
     let merge = repo.git.merge(ours, theirs)?;
     if let Some(file) = only.iter().find(|f| !merge.conflicts.contains(f)) {
         return Err(
@@ -146,7 +159,7 @@ pub fn versions(
             .filter(|text| !text.contains('\0')))
     };
     let mut files = Vec::new();
-    let mut text = String::new();
+    let mut parts = Vec::new();
     for (path, blobs) in &versions {
         let mut binary = false;
         let mut contents = [Value::Null, Value::Null, Value::Null];
@@ -183,7 +196,7 @@ pub fn versions(
             WORKSPACE => "in the workspace",
             _ => "in what is coming in",
         };
-        text += &format!("== {path}\n");
+        let mut text = format!("== {path}\n");
         text += &match &merged {
             Some(m) => m.clone(),
             None if clash => "(a file on one side and a directory on the other: move one)\n".into(),
@@ -198,8 +211,9 @@ pub fn versions(
         row[our_name] = our;
         row[their_name] = their;
         files.push(row);
+        parts.push(text);
     }
-    Ok((files, text))
+    Ok((files, parts))
 }
 
 /// The change, for `edit_tree`, that gives a file in `merged` the version it has in

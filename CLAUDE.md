@@ -1,12 +1,11 @@
 # Working on fit
 
 Use fit for version control in this repository, with the released version from
-`install.sh`, not a development build. Do not run git here. A hook in `.claude/hooks`
-stops git commands that the installed fit can replace, and names the fit command.
-Use git only for:
-
-- what the installed fit cannot do yet, which the hook lets through
-- trying things out in throwaway repositories in a temporary directory
+`install.sh` or `fit update`, not a development build. Do not run git here: a hook in
+`.claude/hooks` stops it and names the fit command. What has no command of its own goes
+through `fit git <command>`. Git itself is only for trying things out in throwaway
+repositories in a temporary directory. For GitHub, use `fit pr`, `fit issue`, `fit run`,
+`fit release` and `fit api` instead of `gh`.
 
 The steps:
 
@@ -34,14 +33,13 @@ pass, so publish like this. If a check fails, fix it in the workspace, then land
 push again.
 
 ```sh
-fit --json push <name>
-gh pr create --base main --head <name> --title "<title>" --body "<what and why>"
-gh pr checks <name> --watch
-gh pr merge <name> --merge --author-email "$(git config user.email)"
+fit --json pr open <name> --base main --title "<title>" --body "<what and why>"   # pushes too
+fit --json pr checks <name> --watch
+fit --json pr merge <name> --author-email "$(fit config user.email)" --delete-branch
 fit --json pull main
 ```
 
-Use a merge commit, not squash or rebase: those would leave the local `main` with
+`pr merge` makes a merge commit. Do not use squash or rebase: those would leave the local `main` with
 different commits. `--author-email` keeps private addresses out of the merge commit.
 
 Commit messages and pull requests carry no AI attribution.

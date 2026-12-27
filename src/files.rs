@@ -1,0 +1,743 @@
+//! Moving files between a working tree and the repository.
+//!
+//! Every change is checked in full before the first file is touched, so that a refusal
+//! leaves everything as it was. Files are written by several threads, and the index
+//! notes their size and times, so that nobody has to read them again.
+
+use crate::crash::note;
+use crate::error::{Error, Result};
+use crate::filter;
+use crate::git::{Git, SKIP_WORKTREE, index_entry, raw_repo};
+use crate::hooks;
+use crate::sparse::Sparse;
+use git2::{Delta, DiffOptions, Index, IndexEntry, IndexTime, ObjectType, Oid, Repository, Tree};
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::{CString, OsStr};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+const LINK: u32 = 0o120000;
+const MODULE: u32 = 0o160000;
+
+/// Below this many files, more threads cost more than they save.
+const FEW: usize = 64;
+
+/// One version of a file: its id and mode.
+type Version = Option<(Oid, u32)>;
+
+struct Change {
+    path: Vec<u8>,
+    old: Version,
+    new: Version,
+}
+
+/// An entry of which only the contents are known, not what is on disk.
+pub fn new_entry(path: Vec<u8>, id: Oid, mode: u32) -> IndexEntry {
+    IndexEntry {
+        ctime: IndexTime::new(0, 0),
+        mtime: IndexTime::new(0, 0),
+        dev: 0,
+        ino: 0,
+        mode,
+        uid: 0,
+        gid: 0,
+        file_size: 0,
+        id,
+        flags: 0,
+        flags_extended: 0,
+        path,
+    }
+}
+
+fn as_path(path: &[u8]) -> &Path {
+    Path::new(OsStr::from_bytes(path))
+}
+
+fn busy(path: &[u8], why: &str) -> Error {
+    Error::new(
+        "workspace_busy",
+        format!(
+            "nothing was changed: {} {why}",
+            String::from_utf8_lossy(path)
+        ),
+    )
+}
+
+fn top_of(repo: &Repository) -> Result<PathBuf> {
+    let top = repo.workdir();
+    Ok(top
+        .ok_or_else(|| Error::new("no_working_tree", "this repository has no working tree"))?
+        .to_path_buf())
+}
+
+fn changes(repo: &Repository, from: &Tree, to: &Tree) -> Result<Vec<Change>> {
+    let mut options = DiffOptions::new();
+    options.include_typechange(true);
+    let diff = repo.diff_tree_to_tree(Some(from), Some(to), Some(&mut options))?;
+    Ok(diff
+        .deltas()
+        .filter_map(|d| {
+            let (old, new) = (d.old_file(), d.new_file());
+            let version =
+                |f: &git2::DiffFile, there: bool| there.then(|| (f.id(), u32::from(f.mode())));
+            Some(Change {
+                path: new.path_bytes().or(old.path_bytes())?.to_vec(),
+                old: version(&old, d.status() != Delta::Added),
+                new: version(&new, d.status() != Delta::Deleted),
+            })
+        })
+        .collect())
+}
+
+/// Whether the file on disk still is what the index says.
+fn unchanged(repo: &Repository, top: &Path, entry: &IndexEntry, stamp: (i32, u32)) -> Result<bool> {
+    let path = top.join(as_path(&entry.path));
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(false);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let kind = match entry.mode {
+        LINK => meta.is_symlink(),
+        // What is inside is the business of that repository.
+        MODULE => return Ok(meta.is_dir()),
+        mode => meta.is_file() && (mode == 0o100755) == (meta.mode() & 0o100 != 0),
+    };
+    if !kind {
+        return Ok(false);
+    }
+    let now = index_entry(entry, &meta);
+    let time = |t: &IndexTime| (t.seconds(), t.nanoseconds());
+    // A file as new as the index may have changed right after we looked.
+    if time(&now.mtime) == time(&entry.mtime)
+        && time(&now.ctime) == time(&entry.ctime)
+        && now.ino == entry.ino
+        && now.file_size == entry.file_size
+        && time(&entry.mtime) < stamp
+    {
+        return Ok(true);
+    }
+    Ok(id_on_disk(repo, &path, &entry.path)? == entry.id)
+}
+
+/// The id that a file would have if it were stored now.
+fn id_on_disk(repo: &Repository, full: &Path, path: &[u8]) -> Result<Oid> {
+    if fs::symlink_metadata(full)?.is_symlink() {
+        let target = fs::read_link(full)?;
+        let format = repo.object_format();
+        return Ok(Oid::hash_object_ext(
+            ObjectType::Blob,
+            target.as_os_str().as_bytes(),
+            format,
+        )?);
+    }
+    unsafe extern "C" {
+        fn git_repository_hashfile(
+            out: *mut libgit2_sys::git_oid,
+            repo: *mut libgit2_sys::git_repository,
+            path: *const std::ffi::c_char,
+            kind: libgit2_sys::git_object_t,
+            as_path: *const std::ffi::c_char,
+        ) -> std::ffi::c_int;
+    }
+    let bad = |_| Error::new("io", "a path contains a zero byte");
+    let full = CString::new(full.as_os_str().as_bytes()).map_err(bad)?;
+    let path = CString::new(path).map_err(bad)?;
+    // SAFETY: an id of all zeros is valid, and the strings outlive the call.
+    unsafe {
+        let mut out: libgit2_sys::git_oid = std::mem::zeroed();
+        let code = git_repository_hashfile(
+            &mut out,
+            raw_repo(repo),
+            full.as_ptr(),
+            libgit2_sys::GIT_OBJECT_BLOB,
+            path.as_ptr(),
+        );
+        if code < 0 {
+            return Err(git2::Error::last_error(code).into());
+        }
+        Ok(git2::Binding::from_raw(&out as *const _))
+    }
+}
+
+/// When an index file was written, to compare with the times of files.
+fn stamp_of(index: &Index) -> (i32, u32) {
+    index
+        .path()
+        .and_then(|p| fs::metadata(p).ok())
+        .map_or((0, 0), |m| (m.mtime() as i32, m.mtime_nsec() as u32))
+}
+
+/// The files that changed at the same time as the index was written, or later, and are not
+/// what the index says.
+pub fn doubtful(repo: &Repository, index: &Index) -> Result<HashSet<Vec<u8>>> {
+    let (top, stamp) = (top_of(repo)?, stamp_of(index));
+    let mut all = HashSet::new();
+    for entry in index.iter() {
+        if (entry.mtime.seconds(), entry.mtime.nanoseconds()) >= stamp
+            && !unchanged(repo, &top, &entry, stamp)?
+        {
+            all.insert(entry.path);
+        }
+    }
+    Ok(all)
+}
+
+/// The index of a working tree, read again if it changed. Like git, take a file that is
+/// there for present, even if the index says that it is absent on purpose. Otherwise edits
+/// to it would never be seen.
+pub fn index_of(repo: &Repository) -> Result<Index> {
+    let mut index = repo.index()?;
+    index.read(false)?;
+    if Sparse::of(repo)?.is_some() {
+        let top = top_of(repo)?;
+        let found: Vec<_> = index
+            .iter()
+            .filter(|e| is_absent(e) && fs::symlink_metadata(top.join(as_path(&e.path))).is_ok())
+            .map(|e| new_entry(e.path, e.id, e.mode))
+            .collect();
+        for entry in found {
+            index.add(&entry)?;
+        }
+    }
+    Ok(index)
+}
+
+pub fn is_absent(entry: &IndexEntry) -> bool {
+    entry.flags_extended & SKIP_WORKTREE != 0
+}
+
+/// Whether a file is absent on purpose. libgit2 takes such files for deleted.
+pub fn left_out(index: &Index, path: &[u8]) -> bool {
+    index
+        .get_path(as_path(path), 0)
+        .is_some_and(|e| is_absent(&e))
+}
+
+/// Change the files of a working tree from those of one tree to those of another, as
+/// far as they differ. Refuses, changing nothing, if a file that would change has edits
+/// that the index does not have.
+pub fn switch(repo: &Repository, from: &Tree, to: &Tree) -> Result<()> {
+    let top = top_of(repo)?;
+    let mut index = index_of(repo)?;
+    let stamp = stamp_of(&index);
+    let sparse = Sparse::of(repo)?;
+    let all = changes(repo, from, to)?;
+    let fold = repo.config()?.get_bool("core.ignorecase").unwrap_or(false);
+    let folded = |path: &[u8]| {
+        if fold {
+            path.to_ascii_lowercase()
+        } else {
+            path.to_vec()
+        }
+    };
+    let going: HashSet<Vec<u8>> = all
+        .iter()
+        .filter(|c| c.old.is_some())
+        .map(|c| folded(&c.path))
+        .collect();
+
+    let (mut remove, mut write, mut note) = (Vec::new(), Vec::new(), Vec::new());
+    for change in &all {
+        let path = &change.path;
+        let known = index.get_path(as_path(path), 0);
+        let version = known.as_ref().map(|e| (e.id, e.mode));
+        if version == change.new && change.new.is_some() {
+            continue; // already there, as after an interrupted attempt
+        }
+        if version != change.old {
+            return Err(busy(path, "is staged with other contents"));
+        }
+        let absent = known
+            .as_ref()
+            .is_some_and(|e| e.flags_extended & SKIP_WORKTREE != 0);
+        if let Some(entry) = &known
+            && !absent
+        {
+            let there = fs::symlink_metadata(top.join(as_path(path))).is_ok();
+            // One that is gone already is no loss if it is to go.
+            if (there || change.new.is_some()) && !unchanged(repo, &top, entry, stamp)? {
+                return Err(busy(path, "has edits that are not saved"));
+            }
+        }
+        let Some((id, mode)) = change.new else {
+            remove.push((path.clone(), absent));
+            continue;
+        };
+        let mut entry = new_entry(path.clone(), id, mode);
+        let left_out = match &sparse {
+            Some(sparse) => absent || (known.is_none() && !sparse.includes(path)),
+            None => false,
+        };
+        if left_out {
+            entry.flags_extended |= SKIP_WORKTREE;
+            note.push(entry);
+            continue;
+        }
+        if known.is_none() {
+            check_free(repo, &top, path, id, &going, &folded)?;
+        }
+        write.push(entry);
+    }
+    check_names(repo, write.iter().chain(&note))?;
+
+    // From here on, files change.
+    for (path, absent) in &remove {
+        if !absent {
+            remove_file(&top, as_path(path))?;
+        }
+        index.remove(as_path(path), 0)?;
+    }
+    for entry in note.iter().chain(&write_all(repo, &top, write)?) {
+        index.add(entry)?;
+    }
+    index.write_tree_to(repo)?; // which the index then keeps
+    index.write()?;
+    Ok(())
+}
+
+/// Whether a new file can be put at `path` without overwriting anything.
+fn check_free(
+    repo: &Repository,
+    top: &Path,
+    path: &[u8],
+    id: Oid,
+    going: &HashSet<Vec<u8>>,
+    folded: &impl Fn(&[u8]) -> Vec<u8>,
+) -> Result<()> {
+    let in_the_way = |path: &[u8]| busy(path, "is not saved and would be overwritten");
+    let goes = |path: &[u8]| going.contains(&folded(path));
+    // A file or a link where a directory has to be.
+    let below = as_path(path);
+    let mut parents: Vec<&Path> = below.ancestors().skip(1).collect();
+    parents.pop(); // the top itself
+    for dir in parents.into_iter().rev() {
+        match fs::symlink_metadata(top.join(dir)) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) if goes(dir.as_os_str().as_bytes()) => return Ok(()),
+            Ok(_) => return Err(in_the_way(dir.as_os_str().as_bytes())),
+            Err(_) => return Ok(()),
+        }
+    }
+    let full = top.join(below);
+    let Ok(meta) = fs::symlink_metadata(&full) else {
+        return Ok(());
+    };
+    if meta.is_dir() {
+        // Fine if all that is in it goes away as well.
+        let mut dirs = vec![full];
+        while let Some(dir) = dirs.pop() {
+            for found in fs::read_dir(dir)? {
+                let found = found?;
+                let inner = found.path();
+                if found.file_type()?.is_dir() {
+                    dirs.push(inner);
+                    continue;
+                }
+                let inner = inner.strip_prefix(top).unwrap_or(&inner);
+                if !goes(inner.as_os_str().as_bytes()) {
+                    return Err(in_the_way(inner.as_os_str().as_bytes()));
+                }
+            }
+        }
+        return Ok(());
+    }
+    if goes(path) || id_on_disk(repo, &full, path)? == id {
+        return Ok(());
+    }
+    Err(in_the_way(path))
+}
+
+/// Refuse names that would reach outside the working tree or into `.git`, which a commit
+/// made on purpose can have. libgit2 knows all the disguises.
+fn check_names<'a>(repo: &Repository, all: impl Iterator<Item = &'a IndexEntry>) -> Result<()> {
+    let mut scratch = Index::new_ext(repo.object_format())?;
+    for entry in all {
+        scratch.add(&new_entry(entry.path.clone(), entry.id, entry.mode))?;
+    }
+    Ok(())
+}
+
+/// Remove a file, and the directories that are empty then.
+fn remove_file(top: &Path, path: &Path) -> Result<()> {
+    let full = top.join(path);
+    match fs::symlink_metadata(&full) {
+        // A submodule. Git leaves its files, too.
+        Ok(meta) if meta.is_dir() => drop(fs::remove_dir(&full)),
+        Ok(_) => fs::remove_file(&full)?,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let here = std::env::current_dir().ok();
+    for dir in path.ancestors().skip(1) {
+        let dir = top.join(dir);
+        // The shell of an agent may be in there.
+        if dir == top || here.as_ref().is_some_and(|h| h.starts_with(&dir)) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break; // not empty
+        }
+    }
+    Ok(())
+}
+
+/// How many threads may write files. Zero or nothing means one for each core.
+fn workers(repo: &Repository) -> usize {
+    let chosen = repo
+        .config()
+        .and_then(|c| c.get_i32("checkout.workers"))
+        .unwrap_or(0);
+    match usize::try_from(chosen) {
+        Ok(n) if n > 0 => n,
+        _ => std::thread::available_parallelism().map_or(1, |n| n.get()),
+    }
+}
+
+/// Write files, replacing what is there. Returns the entries with their sizes and times.
+/// The caller has checked that nothing is lost.
+fn write_all(repo: &Repository, top: &Path, mut all: Vec<IndexEntry>) -> Result<Vec<IndexEntry>> {
+    // These say how others are to be written, so they come first.
+    let rules = |e: &IndexEntry| e.path.ends_with(b".gitattributes");
+    all.sort_by_key(|e| !rules(e));
+    let first = all.iter().take_while(|e| rules(e)).count();
+    let mut done = Vec::with_capacity(all.len());
+    for entry in &all[..first] {
+        done.push(write_one(repo, top, entry)?);
+    }
+    let rest = &all[first..];
+    let threads = workers(repo).min(rest.len());
+    // libgit2 remembers the rules it has read, so start anew after writing some.
+    if threads <= 1 || rest.len() < FEW {
+        let again;
+        let repo = if first > 0 {
+            again = Git::at(top).open()?;
+            &again
+        } else {
+            repo
+        };
+        for entry in rest {
+            done.push(write_one(repo, top, entry)?);
+        }
+        return Ok(done);
+    }
+    note(format_args!("writers {threads}"));
+    // Small parts, as some files are much bigger than others.
+    let parts = Mutex::new(rest.chunks(rest.len().div_ceil(threads * 8).max(16)));
+    let written = std::thread::scope(|scope| {
+        let running: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| -> Result<Vec<IndexEntry>> {
+                    let repo = Git::at(top).open()?;
+                    let mut mine = Vec::new();
+                    loop {
+                        let part = parts.lock().unwrap_or_else(|e| e.into_inner()).next();
+                        let Some(part) = part else { return Ok(mine) };
+                        for entry in part {
+                            mine.push(write_one(&repo, top, entry)?);
+                        }
+                    }
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect::<Result<Vec<_>>>()
+    })?;
+    done.extend(written.into_iter().flatten());
+    Ok(done)
+}
+
+fn write_one(repo: &Repository, top: &Path, entry: &IndexEntry) -> Result<IndexEntry> {
+    let path = as_path(&entry.path);
+    let full = top.join(path);
+    make_parents(top, path)?;
+    if entry.mode == MODULE {
+        fs::create_dir_all(&full)?;
+        return Ok(new_entry(entry.path.clone(), entry.id, entry.mode));
+    }
+    match fs::symlink_metadata(&full) {
+        // Only empty directories can be left by now.
+        Ok(meta) if meta.is_dir() => remove_empty(&full)?,
+        Ok(_) => fs::remove_file(&full)?,
+        Err(_) => {}
+    }
+    let blob = repo.find_blob(entry.id)?;
+    if entry.mode == LINK {
+        std::os::unix::fs::symlink(OsStr::from_bytes(blob.content()), &full)?;
+        return Ok(index_entry(entry, &fs::symlink_metadata(&full)?));
+    }
+    let made = filter::smudge(repo, path, blob.content())?;
+    // `create_new` also refuses to follow a link that someone puts there now.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(if entry.mode == 0o100755 { 0o777 } else { 0o666 })
+        .open(&full)?;
+    file.write_all(made.as_deref().unwrap_or(blob.content()))?;
+    Ok(index_entry(entry, &file.metadata()?))
+}
+
+/// Create the directories above a file, never going through a link.
+fn make_parents(top: &Path, path: &Path) -> Result<()> {
+    let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let mut at = top.to_path_buf();
+    for part in dir.components() {
+        at.push(part);
+        match fs::symlink_metadata(&at) {
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(_) => fs::remove_file(&at)?,
+            Err(_) => {}
+        }
+        match fs::create_dir(&at) {
+            // Another thread was faster.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            other => other?,
+        }
+    }
+    Ok(())
+}
+
+fn remove_empty(dir: &Path) -> std::io::Result<()> {
+    for found in fs::read_dir(dir)? {
+        remove_empty(&found?.path())?;
+    }
+    fs::remove_dir(dir)
+}
+
+/// Bring the index up to date with all files, including untracked ones, and return
+/// whether anything had changed.
+pub fn add_all(repo: &Repository) -> Result<bool> {
+    let top = top_of(repo)?;
+    let mut index = index_of(repo)?;
+    let mut options = DiffOptions::new();
+    options
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .include_typechange(true)
+        // So that a file that only got a new time is read just once.
+        .update_index(true);
+    let mut found = Vec::new();
+    {
+        let diff = repo.diff_index_to_workdir(None, Some(&mut options))?;
+        for delta in diff.deltas() {
+            let file = delta.new_file();
+            let Some(path) = file.path_bytes().or(delta.old_file().path_bytes()) else {
+                continue;
+            };
+            let deleted = delta.status() == Delta::Deleted;
+            if deleted && left_out(&index, path) {
+                continue;
+            }
+            found.push((path.to_vec(), deleted));
+        }
+    }
+    for (path, deleted) in &found {
+        // A repository in here is listed as a directory.
+        let nested = path.ends_with(b"/");
+        let path = as_path(path.strip_suffix(b"/").unwrap_or(path));
+        if *deleted {
+            index.remove_path(path)?;
+            continue;
+        }
+        if nested && Repository::open(top.join(path)).is_ok_and(|r| r.head().is_err()) {
+            return Err(Error::new(
+                "nested_repo",
+                format!(
+                    "{} is a repository without commits, which cannot be saved: commit in it, or \
+                     add it to .gitignore",
+                    path.display()
+                ),
+            ));
+        }
+        match index.add_path(path) {
+            Err(e) if e.code() == git2::ErrorCode::NotFound && !top.join(path).exists() => {
+                // Gone since we looked, as temporary files are.
+                if index.get_path(path, 0).is_some() {
+                    index.remove_path(path)?;
+                }
+            }
+            other => other?,
+        }
+    }
+    Ok(!found.is_empty())
+}
+
+/// Make a working tree hold exactly the files of `commit`, whatever was done to them, and
+/// check it out there. Also removes untracked files, and with `ignored` those that are
+/// ignored.
+pub fn reset(repo: &Repository, commit: Oid, ignored: bool) -> Result<()> {
+    let top = top_of(repo)?;
+    let old = repo.head().and_then(|h| h.peel_to_commit());
+    let old = old.map_or("0".repeat(commit.to_string().len()), |c| c.id().to_string());
+    let mut index = repo.index()?;
+    index.read(false)?;
+    index.read_tree(&repo.find_commit(commit)?.tree()?)?;
+    clean(repo, &index, ignored)?;
+    let mut options = DiffOptions::new();
+    options.include_typechange(true);
+    let mut wrong = Vec::new();
+    {
+        let diff = repo.diff_index_to_workdir(Some(&index), Some(&mut options))?;
+        for path in diff.deltas().filter_map(|d| d.old_file().path_bytes()) {
+            if let Some(e) = index.get_path(as_path(path), 0) {
+                wrong.push(new_entry(e.path, e.id, e.mode));
+            }
+        }
+    }
+    check_names(repo, wrong.iter())?;
+    for entry in write_all(repo, &top, wrong)? {
+        index.add(&entry)?;
+    }
+    repo.set_head_detached(commit)?;
+    index.write()?;
+    hooks::run(repo, "post-checkout", &[&old, &commit.to_string(), "1"], "").map(drop)
+}
+
+/// Remove what is not in the index.
+pub fn clean(repo: &Repository, index: &Index, ignored: bool) -> Result<()> {
+    let mut files = HashSet::new();
+    let mut dirs = HashSet::new();
+    for entry in index.iter() {
+        let path = as_path(&entry.path).to_path_buf();
+        for dir in path.ancestors().skip(1) {
+            if !dirs.insert(dir.to_path_buf()) {
+                break;
+            }
+        }
+        files.insert(path);
+    }
+    fn go(
+        repo: &Repository,
+        top: &Path,
+        dir: &Path,
+        (files, dirs): (&HashSet<PathBuf>, &HashSet<PathBuf>),
+        ignored: bool,
+    ) -> Result<()> {
+        for found in fs::read_dir(top.join(dir))? {
+            let found = found?;
+            let path = dir.join(found.file_name());
+            if (dir.as_os_str().is_empty() && found.file_name() == ".git") || files.contains(&path)
+            {
+                continue;
+            }
+            let is_dir = found.file_type()?.is_dir();
+            if is_dir && dirs.contains(&path) {
+                go(repo, top, &path, (files, dirs), ignored)?;
+                continue;
+            }
+            if !ignored && repo.is_path_ignored(&path)? {
+                continue;
+            }
+            if !is_dir {
+                fs::remove_file(found.path())?;
+            } else if ignored {
+                fs::remove_dir_all(found.path())?;
+            } else {
+                // Something in it may be ignored.
+                go(repo, top, &path, (files, dirs), ignored)?;
+                let _ = fs::remove_dir(found.path());
+            }
+        }
+        Ok(())
+    }
+    go(
+        repo,
+        &top_of(repo)?,
+        Path::new(""),
+        (&files, &dirs),
+        ignored,
+    )
+}
+
+/// Fill an empty working tree with the files of `commit`. Those that `known` has are there
+/// already.
+pub fn fill(repo: &Repository, commit: Oid, known: &[IndexEntry]) -> Result<()> {
+    let top = top_of(repo)?;
+    let sparse = Sparse::of(repo)?;
+    let mut index = repo.index()?;
+    index.read_tree(&repo.find_commit(commit)?.tree()?)?;
+    let here: HashSet<&[u8]> = known.iter().map(|e| e.path.as_slice()).collect();
+    let (mut write, mut absent) = (Vec::new(), Vec::new());
+    for mut entry in index.iter() {
+        if here.contains(entry.path.as_slice()) {
+            continue;
+        }
+        if sparse.as_ref().is_some_and(|s| !s.includes(&entry.path)) {
+            entry.flags_extended |= SKIP_WORKTREE;
+            absent.push(entry);
+        } else {
+            write.push(entry);
+        }
+    }
+    check_names(repo, write.iter())?;
+    let written = write_all(repo, &top, write)?;
+    for entry in known.iter().chain(&absent).chain(&written) {
+        index.add(entry)?;
+    }
+    index.write_tree_to(repo)?;
+    index.write()?;
+    Ok(())
+}
+
+/// Write files of the index that are absent on purpose, and note that they are here.
+pub fn bring(repo: &Repository, paths: &[String]) -> Result<()> {
+    let top = top_of(repo)?;
+    let mut index = repo.index()?;
+    index.read(false)?;
+    let wanted: Vec<_> = paths
+        .iter()
+        .filter_map(|p| index.get_path(Path::new(p), 0))
+        .map(|e| new_entry(e.path, e.id, e.mode))
+        .collect();
+    for entry in write_all(repo, &top, wanted)? {
+        index.add(&entry)?;
+    }
+    index.write()?;
+    Ok(())
+}
+
+/// Make the index agree with `tree`, leaving the files alone. What `other` knows about
+/// files that are the same there is taken over, which saves reading them.
+pub fn read_tree(repo: &Repository, tree: &Tree, other: Option<&Index>) -> Result<()> {
+    let top = top_of(repo)?;
+    let mut index = repo.index()?;
+    index.read(false)?;
+    index.read_tree(tree)?;
+    let sparse = Sparse::of(repo)?;
+    let mut better: BTreeMap<Vec<u8>, IndexEntry> = BTreeMap::new();
+    for mut entry in index.iter() {
+        if entry.flags_extended & SKIP_WORKTREE != 0 || entry.mtime.seconds() != 0 {
+            continue; // nothing to add
+        }
+        if sparse.as_ref().is_some_and(|s| !s.includes(&entry.path))
+            && fs::symlink_metadata(top.join(as_path(&entry.path))).is_err()
+        {
+            let path = entry.path.clone();
+            entry.flags_extended |= SKIP_WORKTREE;
+            better.insert(path, entry);
+        } else if let Some(theirs) = other.and_then(|o| o.get_path(as_path(&entry.path), 0))
+            && (theirs.id, theirs.mode) == (entry.id, entry.mode)
+            && theirs.flags_extended & SKIP_WORKTREE == 0
+            // One that may have changed since is better read again.
+            && (theirs.mtime.seconds(), theirs.mtime.nanoseconds())
+                < other.map_or((0, 0), stamp_of)
+        {
+            better.insert(entry.path, theirs);
+        }
+    }
+    for entry in better.values() {
+        index.add(entry)?;
+    }
+    index.write()?;
+    Ok(())
+}

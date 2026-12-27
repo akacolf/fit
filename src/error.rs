@@ -52,3 +52,9 @@ impl From<serde_json::Error> for Error {
         Error::new("corrupt_state", e.to_string())
     }
 }
+
+impl From<git2::Error> for Error {
+    fn from(e: git2::Error) -> Self {
+        Error::new("git_failed", e.message())
+    }
+}

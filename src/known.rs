@@ -102,13 +102,18 @@ impl<'a> Known<'a> {
     }
 }
 
-/// A hash of whatever else can change how git merges `files`.
+/// A hash of whatever else can change how `files` are merged.
 fn stamp<'a>(repo: &Repo, files: impl Iterator<Item = &'a String>) -> Result<String> {
-    // Git reads attributes from the main working tree, where fit runs it.
+    // Attributes come from the main working tree.
     let dirs: BTreeSet<&Path> = files
         .flat_map(|f| Path::new(f).ancestors().skip(1))
         .collect();
-    let mut all = format!("{}\n{}", env!("CARGO_PKG_VERSION"), repo.git.settings()?).into_bytes();
+    let mut all = format!(
+        "{} in-process\n{}",
+        env!("CARGO_PKG_VERSION"),
+        repo.git.settings()?
+    )
+    .into_bytes();
     let info = repo.state.with_file_name("info").join("attributes");
     let per_dir = dirs
         .into_iter()

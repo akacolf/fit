@@ -2,9 +2,10 @@
 
 use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
-use crate::git::{Git, text};
+use crate::git::{Expect, Git, text};
 use crate::remote::{REMOTE_LOCK, branch_or_default, pick_remote};
 use crate::repo::Repo;
+use crate::sign;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -18,28 +19,40 @@ pub struct Args {
 }
 
 pub fn list(repo: &Repo) -> Result<Report> {
-    let out = repo.git.run(&[
-        "for-each-ref",
-        "--sort=-version:refname",
-        "--format=%(refname:strip=2)%09%(objectname)%09%(*objectname)%09%(contents:subject)",
-        "refs/tags/",
-    ])?;
-    let mut shown = String::new();
-    let rows: Vec<Value> = out
-        .lines()
-        .map(|line| {
-            let mut fields = line.splitn(4, '\t');
-            let mut next = || fields.next().unwrap_or_default();
-            let (name, id, peeled, subject) = (next(), next(), next(), next());
+    let mut all = repo.git.with(|r| {
+        let mut all = Vec::new();
+        for (name, commit) in repo.git.refs("refs/tags/")? {
             // An annotated tag is an object of its own that points to the commit.
-            let annotated = !peeled.is_empty();
-            let commit = if annotated { peeled } else { id };
-            shown += &format!("{name}  {}  {subject}\n", short(commit));
+            let subject = r
+                .find_reference(&format!("refs/tags/{name}"))?
+                .peel_to_tag()
+                .ok()
+                .map(|tag| {
+                    let message = text(tag.message_bytes().unwrap_or_default());
+                    message.lines().next().unwrap_or_default().to_string()
+                });
+            let shown = match &subject {
+                Some(subject) => subject.clone(),
+                None => {
+                    let message = repo.git.message(&commit)?;
+                    message.lines().next().unwrap_or_default().to_string()
+                }
+            };
+            all.push((name, commit, subject, shown));
+        }
+        Ok(all)
+    })?;
+    all.sort_by(|a, b| by_version(&b.0, &a.0));
+    let mut shown = String::new();
+    let rows: Vec<Value> = all
+        .into_iter()
+        .map(|(name, commit, message, subject)| {
+            shown += &format!("{name}  {}  {subject}\n", short(&commit));
             json!({
                 "name": name,
                 "commit": commit,
-                "annotated": annotated,
-                "message": annotated.then_some(subject),
+                "annotated": message.is_some(),
+                "message": message,
             })
         })
         .collect();
@@ -49,9 +62,53 @@ pub fn list(repo: &Repo) -> Result<Report> {
     report(json!({ "tags": rows }), shown)
 }
 
+/// Create the object of a tag with a message, signed if git is set up to do that.
+fn annotate(repo: &Repo, name: &str, commit: &str, message: &str) -> Result<String> {
+    let who = repo.git.identity("COMMITTER")?;
+    repo.git.with(|r| {
+        let when = r.committer_from_env()?.when();
+        let zone = when.offset_minutes();
+        let mut content = format!(
+            "object {commit}\ntype commit\ntag {name}\ntagger {who} {} {}{:02}{:02}\n\n{}\n",
+            when.seconds(),
+            if zone < 0 { '-' } else { '+' },
+            zone.abs() / 60,
+            zone.abs() % 60,
+            message.trim_end(),
+        );
+        if sign::wanted(r, "tag.gpgsign") {
+            content += &sign::sign(r, content.as_bytes(), &who)?;
+        }
+        let id = r.odb()?.write(git2::ObjectType::Tag, content.as_bytes())?;
+        Ok(id.to_string())
+    })
+}
+
+/// Compare names so that `v1.10` comes after `v1.9`.
+fn by_version(a: &str, b: &str) -> std::cmp::Ordering {
+    let parts = |name: &str| {
+        let mut parts: Vec<(String, u64)> = Vec::new();
+        let mut rest = name;
+        while !rest.is_empty() {
+            let digits = rest
+                .find(|c: char| c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            let (text, more) = rest.split_at(digits);
+            let end = more
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(more.len());
+            let (number, after) = more.split_at(end);
+            parts.push((text.to_string(), number.parse().unwrap_or(0)));
+            rest = after;
+        }
+        parts
+    };
+    parts(a).cmp(&parts(b)).then_with(|| a.cmp(b))
+}
+
 pub fn change(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
     let full = format!("refs/tags/{}", args.name);
-    if args.name.starts_with('-') || !repo.git.succeeds(&["check-ref-format", &full])? {
+    if args.name.starts_with('-') || !git2::Reference::is_valid_name(&full) {
         return Err(Error::new(
             "invalid_name",
             format!("'{}' is not a valid tag name", args.name),
@@ -98,13 +155,11 @@ pub fn change(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
                 Some(id) => id,
                 None => repo.branch_tip(&branch_or_default(repo, cwd, None)?)?,
             };
-            match &args.message {
-                Some(m) => repo
-                    .git
-                    .run(&["tag", "-a", "-m", m, "--", &args.name, &id])?,
-                // Only a tag with a message can be signed, whatever the settings say.
-                None => repo.git.run(&["tag", "--no-sign", "--", &args.name, &id])?,
+            let target = match &args.message {
+                Some(message) => annotate(repo, &args.name, &id, message)?,
+                None => id.clone(),
             };
+            repo.git.update_ref(&full, &target, Expect::Missing)?;
             created = true;
             id
         }
@@ -146,7 +201,7 @@ fn delete(
         push(repo, remote, &format!(":{full}"), name)?;
     }
     if existing.is_some() {
-        repo.git.run(&["tag", "-d", "--", name])?;
+        repo.git.delete_ref(full, None)?;
     }
     let mut shown = match &existing {
         Some(id) => format!("deleted tag {name} (was {})", short(id)),
@@ -181,4 +236,16 @@ fn push(repo: &Repo, remote: &str, what: &str, name: &str) -> Result<()> {
             text(&out.stderr)
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::by_version;
+
+    #[test]
+    fn versions_are_in_order() {
+        let mut all = ["v1.10", "v1.9", "v1.9.1", "v2", "a", "v1.9"];
+        all.sort_by(|a, b| by_version(a, b));
+        assert_eq!(all, ["a", "v1.9", "v1.9", "v1.9.1", "v1.10", "v2"]);
+    }
 }

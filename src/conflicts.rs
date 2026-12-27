@@ -257,7 +257,6 @@ impl Choice {
 /// `mine` is itself a side of the merge.
 pub fn settle(
     repo: &Repo,
-    ws: &Workspace,
     merge: &Merge,
     mine: &str,
     choice: &Choice,
@@ -303,7 +302,7 @@ pub fn settle(
         let none = "0".repeat(merge.tree.len());
         updates.extend(format!("0 {none}\t{file}\0").bytes());
     }
-    Ok(Ok(repo.edit_tree(ws, &merge.tree, &updates)?))
+    Ok(Ok(repo.git.edit_tree(&merge.tree, &updates)?))
 }
 
 pub fn resolve(repo: &Repo, ws: &Workspace, at: &str, files: &[String]) -> Result<Report> {
@@ -378,7 +377,7 @@ pub fn resolve(repo: &Repo, ws: &Workspace, at: &str, files: &[String]) -> Resul
     let tree = if files.is_empty() {
         merge.tree
     } else {
-        repo.edit_tree(ws, &merge.tree, &updates)?
+        repo.git.edit_tree(&merge.tree, &updates)?
     };
 
     let new = move_to(repo, ws, &head, &tree, &at)?;

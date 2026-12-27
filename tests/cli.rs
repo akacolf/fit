@@ -230,13 +230,12 @@ fn overlaps_merges_only_what_changed() {
         let trace = s.repo.with_file_name("merges");
         let _ = fs::remove_file(&trace);
         let out = fit_command(&s.repo, &["overlaps"])
-            .env("GIT_TRACE2_EVENT", &trace)
+            .env("FIT_TRACE", &trace)
             .output()
             .unwrap();
         let count = fs::read_to_string(&trace)
-            .unwrap()
-            .lines()
-            .filter(|l| l.contains("\"event\":\"start\"") && l.contains("merge-tree"))
+            .unwrap_or_default()
+            .matches("merge\n")
             .count();
         let json: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["ok"], true, "{json}");
@@ -427,38 +426,214 @@ fn many_agents_can_land_at_once() {
     }
 }
 
-/// How many git processes one fit command starts.
-fn git_processes(s: &Sandbox, dir: &Path, args: &[&str]) -> usize {
-    let trace = s.repo.with_file_name("trace");
-    let _ = fs::remove_file(&trace);
-    let out = fit_command(dir, args)
-        .env("GIT_TRACE2_EVENT", &trace)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "fit {args:?}");
-    fs::read_to_string(&trace)
-        .unwrap_or_default()
-        .matches("\"event\":\"start\"")
-        .count()
+/// The PATH with a `git` in front that leaves a trace and fails.
+fn without_git(s: &Sandbox) -> (std::ffi::OsString, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, called) = (
+        s.repo.with_file_name("bin"),
+        s.repo.with_file_name("called"),
+    );
+    fs::create_dir_all(&dir).unwrap();
+    let git = dir.join("git");
+    let script = format!(
+        "#!/bin/sh\necho \"$@\" >> '{}'\nexit 97\n",
+        called.display()
+    );
+    fs::write(&git, script).unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let old = std::env::var_os("PATH").unwrap();
+    let all = std::iter::once(dir).chain(std::env::split_paths(&old));
+    (std::env::join_paths(all).unwrap(), called)
 }
 
 #[test]
-fn everyday_commands_start_few_git_processes() {
-    if std::env::var_os("FIT_GIT_ONLY").is_some() {
+fn no_git_is_needed() {
+    let s = Sandbox::new();
+    let (path, called) = without_git(&s);
+    let run = |dir: &Path, args: &[&str]| {
+        let out = fit_command(dir, args).env("PATH", &path).output().unwrap();
+        let shown = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "fit {args:?}: {shown}");
+        assert!(!called.exists(), "fit {args:?} ran git");
+        serde_json::from_str::<Value>(&shown).unwrap()
+    };
+    let one = run(&s.repo, &["spawn", "one"]);
+    let one = PathBuf::from(one["workspace"]["path"].as_str().unwrap());
+    let two = run(&s.repo, &["spawn", "two"]);
+    let two = PathBuf::from(two["workspace"]["path"].as_str().unwrap());
+    write(&one, "a.txt", "one\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    write(&two, "a.txt", "1\n2\n3\n4\n5\n6\n7\n8\nnine\n");
+    for args in [
+        &["status"][..],
+        &["checkpoint", "-m", "x"],
+        &["log"],
+        &["list"],
+        &["diff"],
+        &["diff", "--stat"],
+        &["overlaps"],
+        &["undo"],
+    ] {
+        run(&one, args);
+    }
+    write(&one, "a.txt", "one\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    run(&one, &["land", "-m", "one", "--verify", "true"]);
+    run(&one, &["why", "a.txt:1"]);
+    run(&two, &["sync"]);
+    run(&two, &["land", "-m", "two"]);
+    for args in [
+        &["status"][..],
+        &["history", "--path", "a.txt"],
+        &["show", "main"],
+        &["branch", "other", "--from", "main~1"],
+        &["switch", "other"],
+        &["merge", "main"],
+        &["branch", "other", "--rename", "that"],
+        &["switch", "main"],
+        &["branch", "that", "--delete"],
+        &["tag", "v1", "-m", "one"],
+        &["tag"],
+        &["config", "a.b", "c"],
+        &["remote"],
+        &["check", "--verify", "true"],
+        &["bisect", "--good", "main~2", "--run", "grep -q '^9' a.txt"],
+        &["drop", "--workspace", "one"],
+    ] {
+        run(&s.repo, args);
+    }
+    assert_eq!(read(&s.repo, "a.txt"), "one\n2\n3\n4\n5\n6\n7\n8\nnine\n");
+    git(&s.repo, &["fsck", "--strict"]);
+    assert_eq!(git(&s.repo, &["status", "--porcelain"]), "");
+}
+
+/// Merging has to give what git gives, conflicts included.
+#[test]
+fn merges_are_those_of_git() {
+    let s = Sandbox::new();
+    // Always the same numbers, so that a failure can be repeated.
+    let mut seed = 7u64;
+    let mut random = move |below: u64| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % below
+    };
+    let lines: String = (0..30).map(|i| format!("line {i}\n")).collect();
+    for name in ["f0", "f1", "f2"] {
+        write(&s.repo, name, &lines.replace("line", name));
+    }
+    git(&s.repo, &["add", "."]);
+    git(&s.repo, &["commit", "-q", "-m", "files"]);
+    let (mut clean, mut conflicts) = (0, 0);
+    for round in 0..12 {
+        let spaces = ["x", "y"].map(|side| s.spawn(&format!("{side}{round}")));
+        for ws in &spaces {
+            for name in ["f0", "f1", "f2"] {
+                let Ok(old) = fs::read_to_string(ws.join(name)) else {
+                    continue;
+                };
+                match random(8) {
+                    0 => fs::remove_file(ws.join(name)).unwrap(),
+                    1 => fs::rename(ws.join(name), ws.join(format!("{name}-{round}"))).unwrap(),
+                    2 => {}
+                    _ => {
+                        let mut all: Vec<String> = old.lines().map(String::from).collect();
+                        let at = random(5) as usize; // often close to each other
+                        all[at] = format!("edit {}", random(1000));
+                        write(ws, name, &(all.join("\n") + "\n"));
+                    }
+                }
+            }
+        }
+        let [one, two] = &spaces;
+        fit(one, &["land", "-m", "one"]);
+        fit(two, &["save"]);
+        let theirs = format!("refs/fit/ws/y{round}");
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&s.repo)
+            .args(["merge-tree", "--write-tree", "--name-only", "main", &theirs])
+            .output()
+            .unwrap();
+        let shown = String::from_utf8(out.stdout).unwrap();
+        let (code, landed) = fit_raw(two, &["land", "-m", "two"]);
+        if out.status.success() {
+            clean += 1;
+            assert_eq!(code, 0, "round {round}: {landed}");
+            let tree = git(&s.repo, &["rev-parse", "main^{tree}"]);
+            assert_eq!(shown.trim(), tree, "round {round}");
+        } else {
+            conflicts += 1;
+            assert_eq!(code, 3, "round {round}: {landed}");
+            // The first line is the tree, and messages follow an empty one.
+            let files: Vec<&str> = shown
+                .lines()
+                .skip(1)
+                .take_while(|l| !l.is_empty())
+                .collect();
+            assert_eq!(
+                landed["error"]["details"]["files"],
+                serde_json::json!(files)
+            );
+        }
+    }
+    assert!(clean > 1 && conflicts > 1, "{clean} and {conflicts}");
+}
+
+#[test]
+fn filters_of_the_repository_are_used() {
+    let s = Sandbox::new();
+    git(&s.repo, &["config", "filter.swap.clean", "tr ab ba"]);
+    git(&s.repo, &["config", "filter.swap.smudge", "tr ab ba"]);
+    git(&s.repo, &["config", "filter.swap.required", "true"]);
+    write(&s.repo, ".gitattributes", "*.swap filter=swap\n");
+    write(&s.repo, "x.swap", "aab\n");
+    git(&s.repo, &["add", "."]);
+    git(&s.repo, &["commit", "-q", "-m", "filtered"]);
+    let ws = s.spawn("one");
+    assert_eq!(read(&ws, "x.swap"), "aab\n");
+    assert_eq!(fit(&ws, &["checkpoint"])["created"], false);
+    write(&ws, "x.swap", "aaa\n");
+    fit(&ws, &["land", "-m", "x"]);
+    assert_eq!(git(&s.repo, &["show", "main:x.swap"]), "bbb");
+    assert_eq!(read(&s.repo, "x.swap"), "aaa\n");
+    assert_eq!(git(&s.repo, &["status", "--porcelain"]), "");
+
+    // Never store a file as it is if its filter does not work.
+    git(&s.repo, &["config", "filter.swap.clean", "false"]);
+    write(&ws, "x.swap", "secret\n");
+    assert_ne!(fit_raw(&ws, &["checkpoint"]).0, 0);
+}
+
+#[test]
+fn commits_and_tags_are_signed_if_git_would() {
+    let s = Sandbox::new();
+    let key = s.repo.with_file_name("key");
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "t", "-f"])
+        .arg(&key)
+        .status();
+    if !made.is_ok_and(|s| s.success()) {
         return;
     }
-    let s = Sandbox::new();
+    let public = fs::read_to_string(key.with_extension("pub")).unwrap();
+    let signers = s.repo.with_file_name("signers");
+    let email = git(&s.repo, &["config", "user.email"]);
+    fs::write(&signers, format!("{email} {public}")).unwrap();
+    for (name, value) in [
+        ("gpg.format", "ssh"),
+        ("user.signingKey", key.to_str().unwrap()),
+        ("gpg.ssh.allowedSignersFile", signers.to_str().unwrap()),
+        ("commit.gpgSign", "true"),
+        ("tag.gpgSign", "true"),
+    ] {
+        git(&s.repo, &["config", name, value]);
+    }
     let ws = s.spawn("one");
-    write(&ws, "x.txt", "x");
-    // Git writes the index again as long as a file is as new as the index, in seconds.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
-    assert_eq!(git_processes(&s, &ws, &["checkpoint"]), 1);
-    // The first save without a change also has git store the trees, once.
-    assert_eq!(git_processes(&s, &ws, &["checkpoint"]), 2);
-    assert_eq!(git_processes(&s, &ws, &["checkpoint"]), 1);
-    assert_eq!(git_processes(&s, &ws, &["list"]), 1);
-    assert_eq!(git_processes(&s, &ws, &["overlaps"]), 1);
-    assert_eq!(git_processes(&s, &ws, &["log"]), 0);
+    write(&ws, "n.txt", "n");
+    fit(&ws, &["land", "-m", "signed"]);
+    git(&s.repo, &["verify-commit", "main"]);
+    fit(&s.repo, &["tag", "v1", "-m", "signed"]);
+    git(&s.repo, &["verify-tag", "v1"]);
 }
 
 #[test]
@@ -474,25 +649,21 @@ fn big_workspaces_are_written_by_several_workers() {
     let workers = |name: &str| {
         let trace = s.repo.with_file_name(format!("trace-{name}"));
         let out = fit_command(&s.repo, &["spawn", name])
-            .env("GIT_TRACE2_EVENT", &trace)
+            .env("FIT_TRACE", &trace)
             .output()
             .unwrap();
         assert!(out.status.success());
         let ws = s.repo.with_file_name("proj.fit").join(name);
         assert_eq!(read(&ws, "many/299"), "299\n");
         assert_eq!(git(&ws, &["status", "--porcelain"]), "");
-        fs::read_to_string(&trace)
-            .unwrap()
-            .lines()
-            .filter(|l| l.contains("\"event\":\"start\"") && l.contains("checkout--worker"))
-            .count()
+        fs::read_to_string(&trace).unwrap_or_default()
     };
     if cores > 1 {
-        assert_eq!(workers("one"), cores);
+        assert_eq!(workers("one"), format!("writers {cores}\n"));
     }
     // Whoever has chosen a number gets it.
     git(&s.repo, &["config", "checkout.workers", "1"]);
-    assert_eq!(workers("two"), 0);
+    assert_eq!(workers("two"), "");
 }
 
 #[test]
@@ -555,7 +726,7 @@ fn ref_hooks_still_run() {
 }
 
 #[test]
-fn repositories_only_git_can_read_still_work() {
+fn repositories_with_reftables_work() {
     let s = Sandbox::new();
     // Not every supported git has reftable.
     let migrated = Command::new("git")
@@ -1236,6 +1407,27 @@ fn an_index_lock_left_by_a_killed_git_is_cleared() {
     fs::write(s.repo.join(".git/fit/index/one.lock"), "").unwrap();
     write(&ws, "n.txt", "n");
     assert_eq!(fit(&ws, &["checkpoint"])["created"], true);
+}
+
+#[test]
+fn landing_respects_the_index_lock_of_others() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    let before = git(&s.repo, &["rev-parse", "main"]);
+    let lock = s.repo.join(".git/index.lock");
+    write(&ws, "n.txt", "n");
+    // Someone else's, such as that of a running git.
+    fs::write(&lock, "").unwrap();
+    fit_err(&ws, &["land", "-m", "n"], "target_busy");
+    assert!(lock.exists());
+    assert_eq!(git(&s.repo, &["rev-parse", "main"]), before);
+    // One of a fit that is gone.
+    let mut child = Command::new("true").spawn().unwrap();
+    child.wait().unwrap();
+    fs::write(&lock, format!("fit {}", child.id())).unwrap();
+    fit(&ws, &["land", "-m", "n"]);
+    assert!(!lock.exists());
+    assert_eq!(read(&s.repo, "n.txt"), "n");
 }
 
 // --- conflicts
@@ -2523,9 +2715,6 @@ fn landing_and_syncing_keep_what_git_knows_about_files() {
 
 #[test]
 fn files_with_a_new_time_are_not_read_again() {
-    if std::env::var_os("FIT_GIT_ONLY").is_some() {
-        return;
-    }
     let s = Sandbox::new();
     let ws = s.spawn("one");
     let known = "test -z \"$(git diff-files --name-only)\"";
@@ -2588,13 +2777,13 @@ impl Sandbox {
 fn spawn_big(s: &Sandbox, name: &str) -> (PathBuf, bool) {
     let trace = s.repo.with_file_name(format!("trace-{name}"));
     let out = fit_command(&s.repo, &["spawn", name])
-        .env("GIT_TRACE2_EVENT", &trace)
+        .env("FIT_TRACE", &trace)
         .output()
         .unwrap();
     assert!(out.status.success());
     let cloned = fs::read_to_string(&trace)
-        .unwrap()
-        .contains("--no-checkout");
+        .unwrap_or_default()
+        .contains("cloned");
     (s.repo.with_file_name("proj.fit").join(name), cloned)
 }
 
@@ -2603,31 +2792,24 @@ fn cloned_files_are_tested_with_new_times() {
     let s = Sandbox::with_many_files();
     let ws = s.spawn("one");
     write(&ws, "n.txt", "n");
-    // So that git writes some directories and the others are cloned.
+    // So that some directories are written and the others are cloned.
     write(&s.repo, "d1/e1/5", "X 5\n");
     let built = s.repo.with_file_name("built");
     fs::write(&built, "").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let trace = s.repo.with_file_name("trace");
-    let git_only = std::env::var_os("FIT_GIT_ONLY").is_some();
-    // Without libgit2, git has to read the files again to see that they are the same.
-    let known = if git_only {
-        "true"
-    } else {
-        "test -z \"$(git diff-files)\""
-    };
+    let known = "test -z \"$(git diff-files)\"";
     let rebuilds = format!(
         "test -z \"$(find d0 d1 d2 -type f ! -newer '{}')\" && {known}",
         built.display()
     );
     let out = fit_command(&ws, &["land", "-m", "n", "--verify", &rebuilds])
-        .env("GIT_TRACE2_EVENT", &trace)
+        .env("FIT_TRACE", &trace)
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let trace = fs::read_to_string(&trace).unwrap();
-    let cloned = trace.contains("--no-checkout");
-    assert_eq!(cloned, cfg!(target_os = "macos") && !git_only);
+    assert_eq!(trace.contains("cloned"), cfg!(target_os = "macos"));
 }
 
 #[test]
@@ -2653,19 +2835,17 @@ fn bisect_builds_from_files_with_new_times() {
 }
 
 #[test]
-fn if_cloning_fails_halfway_git_writes_the_files() {
+fn if_cloning_fails_halfway_all_files_are_written() {
     let s = Sandbox::with_many_files();
     let trace = s.repo.with_file_name("trace");
     let out = fit_command(&s.repo, &["spawn", "one"])
         .env("FIT_FAIL_AT", "clone")
-        .env("GIT_TRACE2_EVENT", &trace)
+        .env("FIT_TRACE", &trace)
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    let git_only = std::env::var_os("FIT_GIT_ONLY").is_some();
     let trace = fs::read_to_string(&trace).unwrap();
-    let removed = trace.contains("\"worktree\",\"remove\"");
-    assert_eq!(removed, cfg!(target_os = "macos") && !git_only);
+    assert_eq!(trace.contains("clone undone"), cfg!(target_os = "macos"));
     let ws = s.repo.with_file_name("proj.fit").join("one");
     assert_eq!(git(&ws, &["status", "--porcelain", "--ignored"]), "");
     assert_eq!(read(&ws, "d2/e20/99"), "20 99\n");
@@ -2733,7 +2913,7 @@ fn cloned_workspaces_hold_exactly_the_commit() {
         assert_eq!(tree.trim(), git(&s.repo, &["rev-parse", "main^{tree}"]));
         assert_eq!(fit(ws, &["checkpoint"])["created"], false);
     };
-    let can_clone = cfg!(target_os = "macos") && std::env::var_os("FIT_GIT_ONLY").is_none();
+    let can_clone = cfg!(target_os = "macos");
     let (one, cloned) = spawn_big(&s, "one");
     assert_eq!(cloned, can_clone);
     exact(&one);
@@ -2754,7 +2934,7 @@ fn cloned_workspaces_hold_exactly_the_commit() {
         ],
     );
 
-    // Other attributes can mean other contents, so then git writes all files.
+    // Other attributes can mean other contents, so then all files are written.
     write(&s.repo, "d1/.gitattributes", "* text eol=crlf\n");
     git(&s.repo, &["add", "d1/.gitattributes"]);
     let (two, cloned) = spawn_big(&s, "two");

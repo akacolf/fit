@@ -372,9 +372,8 @@ the repository uses submodules or sparse checkout, or if `.gitattributes` change
 files keep the times they have there. `land --verify` always
 gives the files it tests a new time.
 
-Starting git processes is slow, so fit does small jobs itself with
-[libgit2](https://libgit2.org) and falls back to git for anything libgit2 cannot
-do the same way. Set `FIT_GIT_ONLY=1` to always use git.
+fit reads and writes repositories itself, with [libgit2](https://libgit2.org) and code of
+its own. It only starts git to talk to remotes and for `fit git`.
 
 ## Good to know
 

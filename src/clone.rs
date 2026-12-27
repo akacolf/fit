@@ -3,13 +3,13 @@
 //! Creating files is what makes a working tree of a big repository slow. APFS can
 //! clone a whole directory at once, sharing its disk blocks, many times faster. So
 //! directories of the main working tree that hold exactly the files of the wanted
-//! commit are cloned, and git writes the rest. Cloning single files gains nothing.
+//! commit are cloned, and the rest is written. Cloning single files gains nothing.
 //!
 //! Which files are unchanged is known the way git knows it: by the size and times in
-//! the index. Whenever anything is unusual, git writes all of the files.
+//! the index. Whenever anything is unusual, all files are written.
 
 use crate::crash::may_fail;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::git::{Git, index_entry};
 use git2::{IndexEntry, Repository};
 use std::collections::{HashMap, HashSet};
@@ -20,7 +20,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// Below this many files, starting the extra git processes costs more than it saves.
+/// Below this many files, looking for directories to clone costs more than it saves.
 const MANY: usize = 2000;
 
 /// A directory with this many files is worth cloning on its own.
@@ -41,7 +41,7 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// `None` if git had better write all files.
+    /// `None` if all files had better be written.
     pub fn new(from: &Path, commit: &str) -> Option<Self> {
         if !cfg!(target_os = "macos") {
             return None;
@@ -53,8 +53,9 @@ impl Plan {
         (!whole.is_empty()).then_some(Self { source, whole })
     }
 
-    /// Fill the empty working tree at `to`, whose HEAD is `commit`.
-    pub fn fill(&self, to: &Path, commit: &str) -> Result<()> {
+    /// Clone into the empty working tree at `to`. Returns the index entries of all files
+    /// that are there then.
+    pub fn clone_to(&self, to: &Path) -> Result<Vec<IndexEntry>> {
         let mut cloned = Vec::new();
         for dir in &self.whole {
             let new = to.join(dir);
@@ -63,19 +64,7 @@ impl Plan {
             self.source.check(to, dir, &mut cloned)?;
             may_fail("clone")?;
         }
-        let git = Git::at(to);
-        git.run(&["read-tree", commit])?;
-        git.fast(|r| {
-            let mut index = r.index()?;
-            for entry in &cloned {
-                index.add(entry)?;
-            }
-            index.write()
-        })
-        .ok_or_else(|| Error::new("git_failed", "could not write the index"))?;
-        // Writes what is missing, and leaves alone what the index knows.
-        git.run_parallel(&["read-tree", "--reset", "-u", commit])?;
-        git.after_checkout(commit)
+        Ok(cloned)
     }
 }
 

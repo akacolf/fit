@@ -56,7 +56,7 @@ pub fn transfer(
         let ours = repo.as_change(&tree, &root)?;
         let theirs = repo.as_change(&to, &root)?;
         let merge = repo.git.merge(&ours, &theirs)?;
-        tree = match settle(repo, ws, &merge, &tree, choice, true)? {
+        tree = match settle(repo, &merge, &tree, choice, true)? {
             Ok(tree) => tree,
             Err(open) => {
                 let (mut files, _) =
@@ -84,7 +84,7 @@ pub fn transfer(
                 .with(details));
             }
         };
-        let message = repo.git.run(&["log", "-1", "--format=%B", &id])?;
+        let message = repo.git.message(&id)?;
         messages.push(match way {
             Way::Pick => message,
             Way::Revert => format!(
@@ -184,7 +184,7 @@ pub fn restore(
             updates.extend(format!("{mode} {id}\t{file}\0").bytes());
         }
     }
-    let tree = repo.edit_tree(ws, &head.tree, &updates)?;
+    let tree = repo.git.edit_tree(&head.tree, &updates)?;
     let files = repo.git.changed_files(&head.tree, &tree)?;
     let facts = json!({ "from": source, "files": files, "previous": head.id });
     if files.is_empty() {

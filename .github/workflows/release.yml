@@ -37,10 +37,6 @@ jobs:
           [ "$GITHUB_REF_TYPE" != tag ] || [ "$GITHUB_REF_NAME" = "$tag" ]
           echo "TAG=$tag" >> "$GITHUB_ENV"
       - run: cargo test --locked
-      - name: Test without the in-process shortcuts
-        run: cargo test --locked
-        env:
-          FIT_GIT_ONLY: "1"
       - run: cargo build --release --locked --target "$TARGET"
       - run: |
           name="fit-$TAG-$TARGET"

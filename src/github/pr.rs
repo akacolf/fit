@@ -657,7 +657,7 @@ fn open(context: &Context, new: New) -> Result<Report> {
             }
         }
         None => {
-            let message = repo.git.run(&["log", "-1", "--format=%B", &tip])?;
+            let message = repo.git.message(&tip)?;
             let (subject, rest) = message.split_once('\n').unwrap_or((&message, ""));
             let wanted = json!({
                 "title": new.title.unwrap_or_else(|| subject.to_string()),
@@ -1324,7 +1324,7 @@ fn get(context: &Context, given: &str, name: Option<String>) -> Result<Report> {
     let pull = context.find(Some(given.to_string()))?;
     let number = &pull["number"];
     let branch = name.unwrap_or_else(|| format!("pr-{number}"));
-    remote::check_branch_name(repo, &branch)?;
+    remote::check_branch_name(&branch)?;
     let from = remote_for(repo, &context.hub.site)?;
     let theirs = remote::fetch_one(
         repo,
@@ -1335,8 +1335,7 @@ fn get(context: &Context, given: &str, name: Option<String>) -> Result<Report> {
     let _lock = repo.lock_repo()?;
     let result = match repo.branch_tip(&branch) {
         Err(_) => {
-            repo.git
-                .run(&["branch", "--no-track", "--", &branch, &theirs])?;
+            repo.git.create_branch(&branch, &theirs)?;
             "created"
         }
         Ok(tip) if repo.git.is_ancestor(&theirs, &tip)? => "up_to_date",

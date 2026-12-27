@@ -30,12 +30,9 @@ pub fn branch_or_default(repo: &Repo, cwd: &Path, name: Option<String>) -> Resul
     }
 }
 
-pub fn check_branch_name(repo: &Repo, name: &str) -> Result<()> {
+pub fn check_branch_name(name: &str) -> Result<()> {
     let full = format!("refs/heads/{name}");
-    if name.starts_with('-')
-        || name == "HEAD"
-        || !repo.git.succeeds(&["check-ref-format", &full])?
-    {
+    if name.starts_with('-') || name == "HEAD" || !git2::Reference::is_valid_name(&full) {
         return Err(Error::new(
             "invalid_name",
             format!("'{name}' is not a valid branch name"),
@@ -47,8 +44,8 @@ pub fn check_branch_name(repo: &Repo, name: &str) -> Result<()> {
 /// The remote to use: the one asked for, else the first of `keys` that is
 /// configured, else the only one there is, else `origin`.
 pub fn pick_remote(repo: &Repo, asked: Option<String>, keys: &[String]) -> Result<String> {
-    let list = repo.git.run(&["remote"])?;
-    let known: Vec<&str> = list.lines().collect();
+    let list = repo.git.remotes()?;
+    let known: Vec<&str> = list.iter().map(String::as_str).collect();
     if known.is_empty() {
         return Err(Error::new(
             "no_remote",
@@ -90,14 +87,14 @@ fn set_upstream(repo: &Repo, branch: &str, remote: &str) -> Result<()> {
     if repo.git.config(&key)?.is_none() {
         let theirs = format!("refs/heads/{branch}");
         repo.git
-            .run(&["config", &format!("branch.{branch}.merge"), &theirs])?;
-        repo.git.run(&["config", &key, remote])?;
+            .set_config(&format!("branch.{branch}.merge"), Some(&theirs))?;
+        repo.git.set_config(&key, Some(remote))?;
     }
     Ok(())
 }
 
 pub fn create_branch(repo: &Repo, cwd: &Path, name: &str, from: Option<String>) -> Result<Report> {
-    check_branch_name(repo, name)?;
+    check_branch_name(name)?;
     let _lock = repo.lock_repo()?;
     if let Ok(tip) = repo.branch_tip(name) {
         return Err(
@@ -109,8 +106,7 @@ pub fn create_branch(repo: &Repo, cwd: &Path, name: &str, from: Option<String>) 
         Some(rev) => repo.git.commit_id(rev)?,
         None => repo.branch_tip(&branch_or_default(repo, cwd, None)?)?,
     };
-    repo.git
-        .run(&["branch", "--no-track", "--", name, &start])?;
+    repo.git.create_branch(name, &start)?;
     report(
         json!({ "branch": name, "commit": start, "created": true }),
         format!(
@@ -131,7 +127,7 @@ pub struct Delete {
 /// Delete a branch that nothing needs any more. Its commits must be on another
 /// branch, here or as last seen on a remote.
 pub fn delete_branch(repo: &Repo, name: &str, args: Delete) -> Result<Report> {
-    check_branch_name(repo, name)?;
+    check_branch_name(name)?;
     {
         let _lock = repo.lock_repo()?;
         check_unused(repo, name)?;
@@ -157,7 +153,7 @@ pub fn delete_branch(repo: &Repo, name: &str, args: Delete) -> Result<Report> {
             if !args.force && !checked && !held_elsewhere(repo, &tip, &[&own])? {
                 return Err(not_merged(name, &tip, "here"));
             }
-            repo.git.run(&["branch", "-D", "--quiet", "--", name])?;
+            repo.git.delete_branch(name)?;
             text = format!("deleted {name} (was {})", short(&tip));
             facts["deleted"] = true.into();
             facts["commit"] = tip.into();
@@ -193,14 +189,16 @@ fn not_merged(name: &str, tip: &str, place: &str) -> Error {
 
 /// Whether a branch other than those in `except` has this commit.
 fn held_elsewhere(repo: &Repo, commit: &str, except: &[&str]) -> Result<bool> {
-    let holders = repo.git.run(&[
-        "for-each-ref",
-        "--format=%(refname)",
-        &format!("--contains={commit}"),
-        "refs/heads/",
-        "refs/remotes/",
-    ])?;
-    Ok(holders.lines().any(|holder| !except.contains(&holder)))
+    for prefix in ["refs/heads/", "refs/remotes/"] {
+        for (name, tip) in repo.git.refs(prefix)? {
+            if !except.contains(&&*format!("{prefix}{name}"))
+                && repo.git.is_ancestor(commit, &tip)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn check_unused(repo: &Repo, name: &str) -> Result<()> {
@@ -264,8 +262,8 @@ fn delete_there(repo: &Repo, remote: &str, name: &str, force: bool) -> Result<St
 }
 
 pub fn rename_branch(repo: &Repo, name: &str, new: &str) -> Result<Report> {
-    check_branch_name(repo, name)?;
-    check_branch_name(repo, new)?;
+    check_branch_name(name)?;
+    check_branch_name(new)?;
     let _lock = repo.lock_repo()?;
     let tip = repo.branch_tip(name).map_err(|_| unknown_branch(name))?;
     if repo.branch_tip(new).is_ok() {
@@ -285,7 +283,7 @@ pub fn rename_branch(repo: &Repo, name: &str, new: &str) -> Result<Report> {
         )
         .with(json!({ "workspaces": landing })));
     }
-    repo.git.run(&["branch", "-m", "--", name, new])?;
+    repo.git.rename_branch(name, new)?;
     report(
         json!({ "branch": new, "renamed_from": name, "commit": tip }),
         format!("renamed {name} to {new}; a copy on a remote keeps its old name"),
@@ -319,20 +317,13 @@ impl Distance {
 }
 
 pub fn distance(repo: &Repo, branch: &str) -> Result<Distance> {
-    let full = format!("refs/heads/{branch}");
-    let out = repo.git.run(&[
-        "for-each-ref",
-        "--format=%(upstream:short)%09%(upstream)",
-        &full,
-    ])?;
-    let (short, full) = out.split_once('\t').unwrap_or_default();
-    if short.is_empty() {
+    let Some(full) = repo.git.upstream(branch) else {
         return Ok(Distance {
             upstream: None,
             counts: None,
         });
-    }
-    let counts = match (repo.branch_tip(branch), repo.git.commit_id(full)) {
+    };
+    let counts = match (repo.branch_tip(branch), repo.git.commit_id(&full)) {
         (Ok(ours), Ok(theirs)) => Some((
             repo.git.count_ahead(&theirs, &ours)?,
             repo.git.count_ahead(&ours, &theirs)?,
@@ -340,34 +331,34 @@ pub fn distance(repo: &Repo, branch: &str) -> Result<Distance> {
         _ => None,
     };
     Ok(Distance {
-        upstream: Some(short.to_string()),
+        upstream: Some(short_ref(&full).to_string()),
         counts,
     })
 }
 
+/// `origin/main` for `refs/remotes/origin/main`.
+fn short_ref(full: &str) -> &str {
+    full.strip_prefix("refs/remotes/")
+        .or(full.strip_prefix("refs/heads/"))
+        .unwrap_or(full)
+}
+
 pub fn list_branches(repo: &Repo) -> Result<Report> {
-    let out = repo.git.run(&[
-        "for-each-ref",
-        "--format=%(refname:strip=2)%09%(objectname)%09%(upstream:short)%09%(upstream)",
-        "refs/heads/",
-    ])?;
     let workspaces = repo.workspaces()?;
-    let lines: Vec<&str> = out.lines().collect();
-    let found = in_parallel(&lines, |line| {
-        let mut fields = line.split('\t');
-        let mut next = || fields.next().unwrap_or_default();
-        let (name, commit, upstream, upstream_ref) = (next(), next(), next(), next());
+    let found = in_parallel(&repo.git.branches()?, |(name, commit)| {
+        let upstream_ref = repo.git.upstream(name);
+        let upstream = upstream_ref.as_deref().map(short_ref);
         let checkout = repo.checkout_of(name)?;
         let landing: Vec<&str> = workspaces
             .iter()
-            .filter(|w| w.target == name)
+            .filter(|w| w.target == *name)
             .map(|w| w.name.as_str())
             .collect();
 
         let mut text = format!("{name}  {}", short(commit));
         let (mut ahead, mut behind) = (None, None);
-        if !upstream.is_empty() {
-            match repo.git.commit_id(upstream_ref) {
+        if let (Some(upstream), Some(full)) = (upstream, &upstream_ref) {
+            match repo.git.commit_id(full) {
                 Ok(theirs) => {
                     let (a, b) = (
                         repo.git.count_ahead(&theirs, commit)?,
@@ -386,7 +377,7 @@ pub fn list_branches(repo: &Repo) -> Result<Report> {
         let row = json!({
             "name": name,
             "commit": commit,
-            "upstream": Some(upstream).filter(|u| !u.is_empty()),
+            "upstream": upstream,
             "ahead": ahead,
             "behind": behind,
             "checked_out_at": checkout,
@@ -399,33 +390,11 @@ pub fn list_branches(repo: &Repo) -> Result<Report> {
 }
 
 fn tracked(repo: &Repo, remote: &str) -> Result<BTreeMap<String, String>> {
-    let found = repo.git.fast(|r| {
-        let mut all = BTreeMap::new();
-        for reference in r.references_glob(&format!("refs/remotes/{remote}/*"))? {
-            let reference = reference?;
-            let id = reference.resolve()?.target();
-            let name = reference.name()?.strip_prefix("refs/remotes/");
-            let (Some(id), Some(name)) = (id, name) else {
-                return Err(git2::Error::from_str("not an ordinary ref"));
-            };
-            all.insert(name.to_string(), id.to_string());
-        }
-        all.remove(&format!("{remote}/HEAD"));
-        Ok(all)
-    });
-    if let Some(all) = found {
-        return Ok(all);
-    }
-    let out = repo.git.run(&[
-        "for-each-ref",
-        "--format=%(refname:strip=2)%09%(objectname)",
-        &format!("refs/remotes/{remote}/"),
-    ])?;
-    Ok(out
-        .lines()
-        .filter_map(|l| l.split_once('\t'))
-        .filter(|(name, _)| *name != format!("{remote}/HEAD"))
-        .map(|(name, id)| (name.to_string(), id.to_string()))
+    let all = repo.git.refs(&format!("refs/remotes/{remote}/"))?;
+    Ok(all
+        .into_iter()
+        .filter(|(name, _)| name != "HEAD")
+        .map(|(name, id)| (format!("{remote}/{name}"), id))
         .collect())
 }
 
@@ -476,7 +445,7 @@ pub fn pull(
     remote: Option<String>,
 ) -> Result<Report> {
     let branch = branch_or_default(repo, cwd, branch)?;
-    check_branch_name(repo, &branch)?;
+    check_branch_name(&branch)?;
     let upstream_key = format!("branch.{branch}.remote");
     let remote = pick_remote(repo, remote, std::slice::from_ref(&upstream_key))?;
     let mut upstream = None;
@@ -516,8 +485,7 @@ pub fn pull(
                 format!("'{branch}' is checked out but has no commits yet; use fit git pull"),
             ));
         }
-        repo.git
-            .run(&["branch", "--no-track", "--", &branch, &theirs])?;
+        repo.git.create_branch(&branch, &theirs)?;
         set_upstream(repo, &branch, &remote)?;
         let text = format!(
             "created {branch} from {remote} at {}\n  to work on it: fit spawn <workspace> --onto {branch}",
@@ -622,10 +590,7 @@ pub fn fetch_one(repo: &Repo, remote: &str, theirs: &str, name: &str) -> Result<
             }
         })?;
     let id = repo.git.commit_id(&temporary);
-    let deleted = repo.git.fast(|r| r.find_reference(&temporary)?.delete());
-    if deleted.is_none() {
-        repo.git.run(&["update-ref", "-d", &temporary])?;
-    }
+    repo.git.delete_ref(&temporary, None)?;
     id
 }
 
@@ -655,7 +620,7 @@ pub fn push(
     // such as the main one that this branch started from. And push the commit, not
     // the branch, which may move meanwhile: then we know what was sent.
     let to = to.unwrap_or_else(|| branch.clone());
-    check_branch_name(repo, &to)?;
+    check_branch_name(&to)?;
     let renamed = to != branch;
     let theirs = format!("refs/heads/{to}");
     let lock = repo.lock(REMOTE_LOCK)?;

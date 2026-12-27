@@ -2,7 +2,8 @@
 
 use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
-use crate::git::{Git, split_nul, text};
+use crate::files;
+use crate::git::{By, Expect, Git};
 use crate::repo::{Kind, Repo};
 use serde_json::{Value, json};
 use std::fs;
@@ -20,14 +21,16 @@ pub fn init(
     fs::create_dir_all(&dir)?;
     let dir = fs::canonicalize(dir)?;
     let git = Git::at(&dir);
-    if let Ok(top) = git.run(&["rev-parse", "--show-toplevel"])
+    if let Ok(Some(top)) = git.with(|r| Ok(r.workdir().map(Path::to_path_buf)))
         && fs::canonicalize(&top)? != dir
     {
         return Err(Error::new(
             "inside_repo",
             format!(
-                "{} is inside the repository {top}; to nest them anyway: fit git init",
-                dir.display()
+                "{} is inside the repository {}; make a workspace there with fit spawn, or choose \
+                 a directory outside of it",
+                dir.display(),
+                top.display()
             ),
         ));
     }
@@ -37,17 +40,19 @@ pub fn init(
             format!("{} already is a repository with commits", dir.display()),
         );
     }
-    if !git.succeeds(&["rev-parse", "--git-dir"])? {
-        git.run(&["init", "--quiet", "-b", branch])?;
+    if git.open().is_err() {
+        let mut options = git2::RepositoryInitOptions::new();
+        options.initial_head(branch)?.external_template(true);
+        git2::Repository::init_opts(&dir, &options)?;
     }
-    let args = [
-        "ls-files",
-        "-z",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-    ];
-    let mut secrets = split_nul(&git.output(&args)?.stdout);
+    let repo = git.open()?;
+    // Nothing of this is kept before the index is written.
+    files::add_all(&repo)?;
+    let mut index = repo.index()?;
+    let mut secrets: Vec<String> = index
+        .iter()
+        .map(|e| String::from_utf8_lossy(&e.path).into_owned())
+        .collect();
     secrets.retain(|path| looks_secret(path));
     if !secrets.is_empty() && !allow_secrets {
         // Once committed, they would stay in the history for everyone to read.
@@ -61,10 +66,12 @@ pub fn init(
         )
         .with(json!({ "files": secrets })));
     }
-    git.run(&["add", "-A"])?;
-    git.run(&["commit", "--quiet", "--allow-empty", "-m", message])?;
-    let git = Git::at(&dir);
-    let commit = git.commit_id("HEAD")?;
+    let tree = index.write_tree_to(&repo)?.to_string();
+    let commit = git.commit_tree(&tree, &[], message, By::User)?;
+    index.write()?;
+    let head = repo.find_reference("HEAD")?;
+    let head = head.symbolic_target()?.unwrap_or("HEAD").to_string();
+    git.update_ref(&head, &commit, Expect::Missing)?;
     let files = git.files_under(&commit, "")?.len();
     let branch = git.current_branch();
     report(
@@ -170,50 +177,48 @@ pub fn config(
         ));
     }
     let git = Git::at(cwd);
-    let mut args = vec!["config"];
-    if global {
-        args.push("--global");
-    }
-    if unset {
-        args.extend(["--unset-all", key]);
-        let out = git.output(&args)?;
-        // 5 means that there was nothing to remove.
-        if !matches!(out.status.code(), Some(0 | 5)) {
-            return Err(Error::new("git_failed", text(&out.stderr)));
+    if unset || value.is_some() {
+        if global {
+            crate::git::set_config(&mut git2::Config::open(&global_config()?)?, key, value)?;
+        } else {
+            git.set_config(key, value)?;
         }
-        return report(
-            json!({ "key": key, "value": null }),
-            format!("{key} is not set"),
-        );
-    }
-    if let Some(value) = value {
-        // Without this, a value that begins with a dash would be an option.
-        args.extend(["--replace-all", key, value]);
-        if value.starts_with('-') {
-            return Err(Error::new(
-                "bad_arguments",
-                format!("for a value with a leading dash, use: fit git config {key} ..."),
-            ));
-        }
-        git.run(&args)?;
         return report(
             json!({ "key": key, "value": value }),
-            format!("{key} = {value}"),
+            match value {
+                Some(value) => format!("{key} = {value}"),
+                None => format!("{key} is not set"),
+            },
         );
     }
-    args.extend(["--get", key]);
-    let out = git.output(&args)?;
-    match out.status.code() {
-        Some(0) => {
-            let value = text(&out.stdout);
-            report(json!({ "key": key, "value": value }), value)
+    let found = if global {
+        git2::Config::open(&global_config()?)?.get_string(key).ok()
+    } else {
+        match git.config(key) {
+            Err(e) if e.code == "not_a_repo" => git2::Config::open_default()?.get_string(key).ok(),
+            other => other?,
         }
-        Some(1) => report(
-            json!({ "key": key, "value": null }),
-            format!("{key} is not set"),
-        ),
-        _ => Err(Error::new("git_failed", text(&out.stderr))),
+    };
+    let shown = found.clone().unwrap_or(format!("{key} is not set"));
+    report(json!({ "key": key, "value": found }), shown)
+}
+
+/// The file with the settings for all repositories, which need not exist yet.
+fn global_config() -> Result<PathBuf> {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    if let Some(file) = var("GIT_CONFIG_GLOBAL") {
+        return Ok(file.into());
     }
+    let home = PathBuf::from(var("HOME").ok_or_else(|| Error::new("io", "HOME is not set"))?);
+    let usual = home.join(".gitconfig");
+    let other = var("XDG_CONFIG_HOME")
+        .map_or(home.join(".config"), PathBuf::from)
+        .join("git/config");
+    Ok(if !usual.exists() && other.exists() {
+        other
+    } else {
+        usual
+    })
 }
 
 pub enum Remote {
@@ -226,35 +231,56 @@ pub enum Remote {
 
 pub fn remote(repo: &Repo, what: Remote) -> Result<Report> {
     let _lock = repo.lock(crate::remote::REMOTE_LOCK)?;
-    let args: Vec<&str> = match &what {
-        Remote::List => Vec::new(),
-        Remote::Add(name, url) => vec!["add", "--", name, url],
-        Remote::Remove(name) => vec!["remove", "--", name],
-        Remote::Rename(old, new) => vec!["rename", "--", old, new],
-        Remote::SetUrl(name, url) => vec!["set-url", "--", name, url],
+    let known = repo.git.remotes()?;
+    let needed = |name: &String| match known.contains(name) {
+        true => Ok(()),
+        false => Err(Error::new(
+            "unknown_remote",
+            format!("no remote named '{name}'"),
+        )),
     };
-    if !args.is_empty() {
-        let mut all = vec!["remote"];
-        all.extend(args);
-        let out = repo.git.output(&all)?;
-        if !out.status.success() {
-            let why = text(&out.stderr);
-            let code = if why.contains("No such remote") {
-                "unknown_remote"
-            } else if why.contains("already exists") {
-                "remote_exists"
-            } else {
-                "git_failed"
-            };
-            return Err(Error::new(code, why));
+    let free = |name: &String| match known.contains(name) {
+        false if git2::Remote::is_valid_name(name) => Ok(()),
+        false => Err(Error::new(
+            "invalid_name",
+            format!("'{name}' is not a valid name for a remote"),
+        )),
+        true => Err(Error::new(
+            "remote_exists",
+            format!("remote '{name}' already exists"),
+        )),
+    };
+    repo.git.with(|r| {
+        match &what {
+            Remote::List => {}
+            Remote::Add(name, url) => {
+                free(name)?;
+                r.remote(name, url)?;
+            }
+            Remote::Remove(name) => {
+                needed(name)?;
+                r.remote_delete(name)?;
+            }
+            Remote::Rename(old, new) => {
+                needed(old)?;
+                free(new)?;
+                r.remote_rename(old, new)?;
+            }
+            Remote::SetUrl(name, url) => {
+                needed(name)?;
+                r.remote_set_url(name, url)?;
+            }
         }
-    }
-    let names = repo.git.run(&["remote"])?;
+        Ok(())
+    })?;
     let mut rows = Vec::new();
     let mut shown = String::new();
-    for name in names.lines() {
-        let fetch = without_password(&repo.git.run(&["remote", "get-url", "--", name])?);
-        let push = without_password(&repo.git.run(&["remote", "get-url", "--push", "--", name])?);
+    for name in repo.git.remotes()? {
+        let url = |push| -> Result<String> {
+            let url = repo.git.remote_url(&name, push)?;
+            Ok(without_password(&url.unwrap_or_default()))
+        };
+        let (fetch, push) = (url(false)?, url(true)?);
         shown += &format!("{name}  {fetch}");
         if push != fetch {
             shown += &format!("  (push: {push})");
@@ -293,7 +319,7 @@ pub fn switch(repo: &Repo, branch: &str) -> Result<Report> {
             ),
         ));
     }
-    crate::remote::check_branch_name(repo, branch)?;
+    crate::remote::check_branch_name(branch)?;
     let commit = repo.branch_tip(branch).map_err(|_| {
         Error::new(
             "unknown_branch",
@@ -307,8 +333,7 @@ pub fn switch(repo: &Repo, branch: &str) -> Result<Report> {
     let here = Git::at(&repo.cwd_top);
     let from = here.current_branch();
     let _lock = repo.lock_repo()?;
-    here.run(&["switch", "--quiet", "--no-guess", branch])
-        .map_err(|e| Error::new("target_busy", e.message))?;
+    repo.check_out(&repo.cwd_top, branch, &commit)?;
     report(
         json!({ "branch": branch, "from": from, "commit": commit, "saved": saved }),
         format!("on {branch} at {}", short(&commit)),

@@ -51,14 +51,18 @@ fn facts(repo: &Value) -> Value {
 /// Add a remote, unless there already is one of that name.
 fn add_remote(repo: Option<&Repo>, name: &str, made: &Value) -> Result<bool> {
     let Some(repo) = repo else { return Ok(false) };
-    if repo.git.succeeds(&["remote", "get-url", name])? {
+    if repo.git.remote_url(name, false)?.is_some() {
         return Ok(false);
     }
     // The same way of access as the remotes that are there.
-    let urls = repo.git.run(&["remote", "-v"])?;
-    let ssh = urls.contains("git@") || urls.contains("ssh://");
+    let mut ssh = false;
+    for other in repo.git.remotes()? {
+        let url = repo.git.remote_url(&other, false)?.unwrap_or_default();
+        ssh |= url.contains("git@") || url.contains("ssh://");
+    }
     let url = &made[if ssh { "ssh_url" } else { "clone_url" }];
-    repo.git.run(&["remote", "add", "--", name, str_of(url)])?;
+    repo.git
+        .with(|r| Ok(r.remote(name, str_of(url)).map(drop)?))?;
     Ok(true)
 }
 

@@ -15,6 +15,7 @@ mod merge;
 mod queue;
 mod remote;
 mod repo;
+mod settings;
 mod setup;
 mod tags;
 mod update;
@@ -58,6 +59,18 @@ struct Target {
     workspace: Option<String>,
 }
 
+/// Git-ignored paths to copy from the main working tree.
+#[derive(Args)]
+struct Warm {
+    /// Also copy this git-ignored path, such as node_modules (repeatable)
+    /// [default: the setting fit.warm]
+    #[arg(long, value_name = "PATH")]
+    warm: Vec<PathBuf>,
+    /// Copy none, whatever fit.warm says
+    #[arg(long, conflicts_with = "warm")]
+    no_warm: bool,
+}
+
 /// Like `Target`, for commands that also work on the main working tree.
 #[derive(Args)]
 struct Place {
@@ -96,6 +109,24 @@ enum Cmd {
     },
     /// Show where you are and what changed
     Status,
+    /// Create a branch, and a workspace of the same name that lands on it
+    Start {
+        name: String,
+        /// Where the branch starts [default: the branch you are on or land on]
+        #[arg(long, value_name = "COMMIT")]
+        from: Option<String>,
+        /// Where to put the workspace [default: ../<repo>.fit/<name>]
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[command(flatten)]
+        warm: Warm,
+        /// Write only this directory and the files above it (repeatable)
+        #[arg(long, value_name = "DIR")]
+        only: Vec<String>,
+        /// Name of the agent working here
+        #[arg(long)]
+        agent: Option<String>,
+    },
     /// Create an isolated workspace
     Spawn {
         name: String,
@@ -108,9 +139,8 @@ enum Cmd {
         /// Where to put it [default: ../<repo>.fit/<name>]
         #[arg(long)]
         path: Option<PathBuf>,
-        /// Also copy this git-ignored path, such as node_modules (repeatable)
-        #[arg(long, value_name = "PATH")]
-        warm: Vec<PathBuf>,
+        #[command(flatten)]
+        warm: Warm,
         /// Write only this directory and the files above it (repeatable)
         #[arg(long, value_name = "DIR")]
         only: Vec<String>,
@@ -250,9 +280,8 @@ enum Cmd {
         /// Shell command; an exit status of 125 means that it cannot tell
         #[arg(long, value_name = "COMMAND")]
         run: String,
-        /// Also copy this git-ignored path, such as node_modules (repeatable)
-        #[arg(long, value_name = "PATH")]
-        warm: Vec<PathBuf>,
+        #[command(flatten)]
+        warm: Warm,
         /// Seconds that one run of the command may take
         #[arg(long, value_name = "SECONDS", default_value_t = 1800)]
         timeout: u64,
@@ -303,33 +332,32 @@ enum Cmd {
         #[arg(long)]
         verified: bool,
         /// Run this on the merged result first, and land only if it passes
+        /// [default: the setting fit.verify]
         #[arg(long, value_name = "COMMAND", conflicts_with = "verified")]
         verify: Option<String>,
-        /// Seconds before a --verify run is stopped and counts as failed
-        #[arg(
-            long,
-            value_name = "SECONDS",
-            default_value_t = 1800,
-            requires = "verify"
-        )]
-        verify_timeout: u64,
-        /// If --verify fails, run it up to this many times more before refusing
-        #[arg(long, value_name = "TIMES", default_value_t = 0, requires = "verify")]
-        reruns: u32,
+        /// Land without a test, whatever fit.verify says
+        #[arg(long, conflicts_with_all = ["verify", "verified"])]
+        no_verify: bool,
+        /// Seconds before the test is stopped and counts as failed [default: 1800]
+        #[arg(long, value_name = "SECONDS", conflicts_with_all = ["verified", "no_verify"])]
+        verify_timeout: Option<u64>,
+        /// If the test fails, run it up to this many times more before refusing
+        /// [default: 0]
+        #[arg(long, value_name = "TIMES", conflicts_with_all = ["verified", "no_verify"])]
+        reruns: Option<u32>,
     },
     /// Test a branch as it is, and find the commit that broke it
     Check {
         /// [default: the branch you are on or land on]
         branch: Option<String>,
-        /// The command that must pass
+        /// The command that must pass [default: the setting fit.verify]
         #[arg(long, value_name = "COMMAND")]
-        verify: String,
+        verify: Option<String>,
         /// A commit that passes [default: the newest that did in an earlier check]
         #[arg(long, value_name = "COMMIT")]
         good: Option<String>,
-        /// Also copy this git-ignored path into the checkout (repeatable)
-        #[arg(long, value_name = "PATH")]
-        warm: Vec<PathBuf>,
+        #[command(flatten)]
+        warm: Warm,
         /// Seconds before a run is stopped and counts as failed
         #[arg(long, value_name = "SECONDS", default_value_t = 1800)]
         verify_timeout: u64,
@@ -403,7 +431,14 @@ enum Cmd {
         #[command(subcommand)]
         command: Option<RemoteCmd>,
     },
-    /// Show or change a setting of git, such as user.name
+    /// Show or change a setting of git, such as user.name, or of fit
+    #[command(after_help = "\
+Settings of fit, which options override:
+  fit.verify        The command that `land` and `check` run
+  fit.warm          Git-ignored paths to copy to new workspaces and checkouts for
+                    tests, separated by commas
+  fit.authorEmail   Your address in the commits of `pr merge`
+  fit.deleteBranch  true if `pr merge` is to delete the branch on GitHub")]
     Config {
         key: String,
         /// Leave out to show it
@@ -570,6 +605,27 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
     let find =
         |p: Place| -> Result<Workspace> { if p.main { main_tree() } else { pick(p.target) } };
     match command {
+        Cmd::Start {
+            name,
+            from,
+            path,
+            warm,
+            only,
+            agent,
+        } => commands::start(
+            &repo,
+            &cwd,
+            from,
+            Spawn {
+                name,
+                onto: None,
+                from: None,
+                path,
+                warm: settings::warm(&repo, warm.warm, warm.no_warm)?,
+                only,
+                agent,
+            },
+        ),
         Cmd::Spawn {
             name,
             onto,
@@ -586,7 +642,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 onto,
                 from,
                 path,
-                warm,
+                warm: settings::warm(&repo, warm.warm, warm.no_warm)?,
                 only,
                 agent,
             },
@@ -699,7 +755,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 good,
                 bad,
                 command: run,
-                warm,
+                warm: settings::warm(&repo, warm.warm, warm.no_warm)?,
                 limit: Duration::from_secs(timeout),
             };
             bisect::bisect(&repo, args)
@@ -711,19 +767,30 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             message,
             verified,
             verify,
+            no_verify,
             verify_timeout,
             reruns,
-        } => commands::land(
-            &repo,
-            &pick(target)?,
-            Land {
+        } => {
+            let workspace = pick(target)?;
+            let verify = match verify {
+                None if !verified && !no_verify => repo.git.config(settings::VERIFY)?,
+                given => given,
+            };
+            if verify.is_none() && (verify_timeout.is_some() || reruns.is_some()) {
+                return Err(Error::new(
+                    "bad_arguments",
+                    "--verify-timeout and --reruns are about a test: add --verify, or set fit.verify",
+                ));
+            }
+            let args = Land {
                 message,
                 verified,
                 verify,
-                timeout_secs: verify_timeout,
-                reruns,
-            },
-        ),
+                timeout_secs: verify_timeout.unwrap_or(1800),
+                reruns: reruns.unwrap_or(0),
+            };
+            commands::land(&repo, &workspace, args)
+        }
         Cmd::Check {
             branch,
             verify,
@@ -735,9 +802,18 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             &repo,
             &Check {
                 branch: remote::branch_or_default(&repo, &cwd, branch)?,
-                command: verify,
+                command: match verify {
+                    Some(command) => command,
+                    None => repo.git.config(settings::VERIFY)?.ok_or_else(|| {
+                        Error::new(
+                            "bad_arguments",
+                            "say what must pass with --verify, or for always with: \
+                             fit config fit.verify <command>",
+                        )
+                    })?,
+                },
                 good,
-                warm,
+                warm: settings::warm(&repo, warm.warm, warm.no_warm)?,
                 timeout_secs: verify_timeout,
                 reruns,
             },

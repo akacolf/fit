@@ -97,8 +97,20 @@ fn set_upstream(repo: &Repo, branch: &str, remote: &str) -> Result<()> {
 }
 
 pub fn create_branch(repo: &Repo, cwd: &Path, name: &str, from: Option<String>) -> Result<Report> {
-    check_branch_name(repo, name)?;
     let _lock = repo.lock_repo()?;
+    let start = make_branch(repo, cwd, name, from)?;
+    report(
+        json!({ "branch": name, "commit": start, "created": true }),
+        format!(
+            "created {name} at {}\n  to work on it: fit spawn <workspace> --onto {name}",
+            short(&start)
+        ),
+    )
+}
+
+/// Create a branch and return the commit it is at. The caller holds the repo lock.
+pub fn make_branch(repo: &Repo, cwd: &Path, name: &str, from: Option<String>) -> Result<String> {
+    check_branch_name(repo, name)?;
     if let Ok(tip) = repo.branch_tip(name) {
         return Err(
             Error::new("branch_exists", format!("branch '{name}' already exists"))
@@ -111,13 +123,7 @@ pub fn create_branch(repo: &Repo, cwd: &Path, name: &str, from: Option<String>) 
     };
     repo.git
         .run(&["branch", "--no-track", "--", name, &start])?;
-    report(
-        json!({ "branch": name, "commit": start, "created": true }),
-        format!(
-            "created {name} at {}\n  to work on it: fit spawn <workspace> --onto {name}",
-            short(&start)
-        ),
-    )
+    Ok(start)
 }
 
 pub struct Delete {

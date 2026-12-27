@@ -330,6 +330,10 @@ in `.claude/settings.json`:
 - fit never asks questions or opens an editor.
 - With `--json`, long test output does not fill the agent's context: `checkpoint --verify`
   and `land --verify` return the end of it as `output`, and the path of the rest as `log`.
+- Nor do long files: `diff`, `show <commit>` and `conflicts` put at most 100,000 bytes of
+  file contents into `--json`. Files that do not fit are left out whole and named as
+  `omitted`. Get them by name (`diff --path <file>`, `show <commit>:<file>`,
+  `conflicts <file>`), or everything with `--all`.
 - Repeating `checkpoint`, `sync` or `land` when nothing changed is a no-op.
 - `sync` and `land` either complete or, on conflict, leave your files alone and
   list the conflicting ones.

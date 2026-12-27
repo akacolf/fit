@@ -1,0 +1,117 @@
+//! Keeping JSON short enough to read.
+//!
+//! An agent pays for every byte it reads, and a lock file or generated code can fill
+//! its whole context. Files are left out as a whole and always named: part of a file
+//! could be taken for all of it. What was asked for by name is never left out.
+
+use serde_json::{Value, json};
+
+/// How many bytes of file contents to put into one answer.
+const LIMIT: usize = 100_000;
+
+/// Takes what fits, in order. Small files after a big one still get their place.
+struct Budget(usize);
+
+impl Budget {
+    fn takes(&mut self, size: usize) -> bool {
+        let fits = size <= self.0;
+        if fits {
+            self.0 -= size;
+        }
+        fits
+    }
+}
+
+pub fn is_long(text: &str) -> bool {
+    text.len() > LIMIT
+}
+
+/// Leave files out of a patch until it is short enough. `changes` are the status and
+/// path of each file in it, in the same order. Returns the rest of the patch, and the
+/// paths left out.
+pub fn patch(whole: &str, changes: &[(String, String)]) -> (String, Vec<String>) {
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(whole.match_indices("\ndiff --git ").map(|(i, _)| i + 1))
+        .collect();
+    let ends = starts.iter().skip(1).copied().chain([whole.len()]);
+    let mut parts = starts.iter().zip(ends).map(|(&from, to)| &whole[from..to]);
+
+    // A file that becomes a link, for example, is first deleted and then added.
+    let count = |status: &str| if status.starts_with('T') { 2 } else { 1 };
+    let expected: usize = changes.iter().map(|(status, _)| count(status)).sum();
+    if starts.len() != expected {
+        // Better nothing than the wrong names.
+        let all = changes.iter().map(|(_, path)| path.clone()).collect();
+        return (String::new(), all);
+    }
+    let mut budget = Budget(LIMIT);
+    let (mut kept, mut omitted) = (String::new(), Vec::new());
+    for (status, path) in changes {
+        let part: String = parts.by_ref().take(count(status)).collect();
+        if budget.takes(part.len()) {
+            kept += &part;
+        } else {
+            omitted.push(path.clone());
+        }
+    }
+    (kept, omitted)
+}
+
+/// Leave out the contents of conflicting files that are too long. Their keys go away,
+/// because null means that a side does not have the file. Returns the paths.
+pub fn versions(files: &mut [Value], sides: [&str; 2]) -> Vec<String> {
+    let keys = ["base", sides[0], sides[1], "merged"];
+    let mut budget = Budget(LIMIT);
+    let mut omitted = Vec::new();
+    for file in files {
+        let size = keys.iter().filter_map(|k| file[*k].as_str()).map(str::len);
+        if budget.takes(size.sum()) {
+            continue;
+        }
+        omitted.push(file["path"].as_str().unwrap_or_default().to_string());
+        if let Some(row) = file.as_object_mut() {
+            row.retain(|key, _| !keys.contains(&key.as_str()));
+        }
+        file["omitted"] = json!(true);
+    }
+    omitted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn part(name: &str, size: usize) -> String {
+        format!("diff --git a/{name} b/{name}\n+{}\n", "x".repeat(size))
+    }
+
+    fn change(status: &str, path: &str) -> (String, String) {
+        (status.into(), path.into())
+    }
+
+    #[test]
+    fn only_files_that_do_not_fit_are_left_out() {
+        // A line of a file that looks like a header has a sign before it.
+        let last = part("c", 5) + "+diff --git a/x b/x\n";
+        let whole = part("a", 5) + &part("b", LIMIT) + &last;
+        let changes = ["a", "b", "c"].map(|path| change("M", path));
+        let (kept, omitted) = patch(&whole, &changes);
+        assert_eq!(kept, part("a", 5) + &last);
+        assert_eq!(omitted, ["b"]);
+    }
+
+    #[test]
+    fn both_parts_of_a_changed_type_belong_together() {
+        let whole = part("a", 5) + &part("a", LIMIT) + &part("b", 5);
+        let (kept, omitted) = patch(&whole, &[change("T", "a"), change("M", "b")]);
+        assert_eq!(kept, part("b", 5));
+        assert_eq!(omitted, ["a"]);
+    }
+
+    #[test]
+    fn names_that_do_not_match_the_patch_are_not_guessed() {
+        let whole = part("a", 5) + &part("b", LIMIT);
+        let (kept, omitted) = patch(&whole, &[change("M", "a")]);
+        assert_eq!((kept.as_str(), omitted), ("", vec!["a".to_string()]));
+    }
+}

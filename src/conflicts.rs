@@ -7,6 +7,7 @@
 use crate::commands::{Report, conflict, move_to, report, short};
 use crate::error::{Error, Result};
 use crate::git::{Git, Merge, Stage};
+use crate::limit;
 use crate::repo::{Repo, Workspace};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -41,13 +42,31 @@ fn file_and_directory(repo: &Repo, merged: &str, workspace: &str, path: &str) ->
 }
 
 /// Show the conflicts of a workspace with its target, or those of the target with
-/// another branch that is to be merged into it.
-pub fn show(repo: &Repo, ws: &Workspace, with: Option<&str>) -> Result<Report> {
+/// another branch that is to be merged into it. If `only` names files, just those.
+pub fn show(
+    repo: &Repo,
+    ws: &Workspace,
+    with: Option<&str>,
+    only: &[String],
+    all: bool,
+) -> Result<Report> {
+    let finish = |mut facts: Value, mut files: Vec<Value>, sides, text: String| {
+        if !all && only.is_empty() {
+            let omitted = limit::versions(&mut files, sides);
+            if !omitted.is_empty() {
+                facts["hint"] = "files with `omitted` are in conflict too, but too long to show \
+                                 here: run fit conflicts <files> for them"
+                    .into();
+            }
+        }
+        facts["files"] = files.into();
+        report(facts, text)
+    };
     let _lock = repo.lock(&ws.name)?;
     let tip = repo.branch_tip(&ws.target)?;
     if let Some(rev) = with {
         let theirs = Git::at(&ws.path).commit_id(rev)?;
-        let (files, mut text) = versions(repo, (&tip, TARGET), (&theirs, INCOMING))?;
+        let (files, mut text) = versions(repo, (&tip, TARGET), (&theirs, INCOMING), only)?;
         if files.is_empty() {
             text = format!("no conflicts between {} and {rev}", ws.target);
         } else {
@@ -57,18 +76,17 @@ pub fn show(repo: &Repo, ws: &Workspace, with: Option<&str>) -> Result<Report> {
                 short(&tip)
             );
         }
-        return report(
-            json!({
-                "target": ws.target, "target_commit": tip, "incoming_commit": theirs,
-                "files": files,
-            }),
+        return finish(
+            json!({ "target": ws.target, "target_commit": tip, "incoming_commit": theirs }),
+            files,
+            [TARGET, INCOMING],
             text,
         );
     }
     let base = repo.head(ws)?.meta.base;
     let tree = repo.snapshot(ws)?;
     let change = repo.as_change(&tree, &base)?;
-    let (files, mut text) = versions(repo, (&tip, TARGET), (&change, WORKSPACE))?;
+    let (files, mut text) = versions(repo, (&tip, TARGET), (&change, WORKSPACE), only)?;
     if files.is_empty() {
         text = format!("no conflicts with {}", ws.target);
     } else {
@@ -77,23 +95,33 @@ pub fn show(repo: &Repo, ws: &Workspace, with: Option<&str>) -> Result<Report> {
             short(&tip)
         );
     }
-    report(
-        json!({ "target": ws.target, "target_commit": tip, "files": files }),
+    finish(
+        json!({ "target": ws.target, "target_commit": tip }),
+        files,
+        [TARGET, WORKSPACE],
         text,
     )
 }
 
 /// Every version of the files that conflict between two commits, each given with
-/// the name of its side.
+/// the name of its side. If `only` names files, just those.
 pub fn versions(
     repo: &Repo,
     (ours, our_name): (&str, &str),
     (theirs, their_name): (&str, &str),
+    only: &[String],
 ) -> Result<(Vec<Value>, String)> {
     let merge = repo.git.merge(ours, theirs)?;
+    if let Some(file) = only.iter().find(|f| !merge.conflicts.contains(f)) {
+        return Err(
+            Error::new("not_in_conflict", format!("{file} is not in conflict"))
+                .with(json!({ "conflicts": merge.conflicts })),
+        );
+    }
     let mut versions: BTreeMap<String, [Option<Stage>; 3]> = merge
         .conflicts
         .iter()
+        .filter(|path| only.is_empty() || only.contains(path))
         .map(|path| (path.clone(), [None, None, None]))
         .collect();
     if !versions.is_empty() {

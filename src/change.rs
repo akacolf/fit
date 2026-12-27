@@ -7,6 +7,7 @@ use crate::commands::{Report, report, short};
 use crate::conflicts::{Choice, INCOMING, WORKSPACE, settle, versions};
 use crate::error::{Error, Result};
 use crate::git::{By, Git};
+use crate::limit;
 use crate::repo::{Kind, Meta, Repo, Workspace};
 use serde_json::json;
 use std::path::{Component, Path};
@@ -58,8 +59,9 @@ pub fn transfer(
         tree = match settle(repo, ws, &merge, &tree, choice, true)? {
             Ok(tree) => tree,
             Err(open) => {
-                let (mut files, _) = versions(repo, (&ours, WORKSPACE), (&theirs, INCOMING))?;
-                files.retain(|f| open.iter().any(|path| f["path"] == *path));
+                let (mut files, _) =
+                    versions(repo, (&ours, WORKSPACE), (&theirs, INCOMING), &open)?;
+                limit::versions(&mut files, [WORKSPACE, INCOMING]);
                 return Err(Error::new(
                     code,
                     format!(

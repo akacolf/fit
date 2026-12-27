@@ -3,6 +3,7 @@
 use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
 use crate::git::{Git, split_nul};
+use crate::limit;
 use crate::remote::{branch_or_default, distance};
 use crate::repo::Repo;
 use serde_json::{Value, json};
@@ -242,8 +243,45 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
     report(json!({ "range": range, "commits": commits }), text)
 }
 
+/// Put a patch into `facts`, without files that would make it too long, unless `all`
+/// of it was asked for. `options` are those that `git diff-tree` made it with.
+fn add_patch(
+    facts: &mut Value,
+    git: &Git,
+    patch: &str,
+    all: bool,
+    options: &[&str],
+    hint: &str,
+) -> Result<()> {
+    facts["omitted"] = json!([]);
+    if all || !limit::is_long(patch) {
+        facts["patch"] = patch.into();
+        return Ok(());
+    }
+    let mut args = vec!["diff-tree", "-r", "-M", "--name-status", "-z"];
+    args.extend(options);
+    let out = git.output(&args)?;
+    if !out.status.success() {
+        return Err(Error::new("git_failed", crate::git::text(&out.stderr)));
+    }
+    let mut fields = split_nul(&out.stdout).into_iter();
+    let mut changes = Vec::new();
+    while let (Some(status), Some(mut path)) = (fields.next(), fields.next()) {
+        // Renamed: the old name comes first.
+        if status.starts_with(['R', 'C']) {
+            path = fields.next().unwrap_or(path);
+        }
+        changes.push((status, path));
+    }
+    let (kept, omitted) = limit::patch(patch, &changes);
+    facts["patch"] = kept.into();
+    facts["omitted"] = json!(omitted);
+    facts["hint"] = hint.into();
+    Ok(())
+}
+
 /// A commit with its changes or, as `<commit>:<path>`, a file or directory in it.
-pub fn show(repo: &Repo, what: &str) -> Result<Report> {
+pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
     let here = Git::at(&repo.cwd_top);
     not_an_option(what)?;
     // A search such as `HEAD^{/fix: x}` or `:/text` has a colon of its own.
@@ -264,7 +302,15 @@ pub fn show(repo: &Repo, what: &str) -> Result<Report> {
     let before = here.tree_before(&id)?;
     let patch = here.run(&["diff-tree", "-r", "-p", "-M", "--no-ext-diff", &before, &id])?;
     commit["files"] = as_rows(&here.changes(&before, &id)?).into();
-    commit["patch"] = patch.clone().into();
+    add_patch(
+        &mut commit,
+        &here,
+        &patch,
+        all,
+        &[&before, &id],
+        "the patch leaves out the files in `omitted`: add --all for everything, or run \
+         fit show <commit>:<path> for one file",
+    )?;
     let landing = repo.checkpoint(&Repo::landed_ref(&id)).ok();
     commit["landing"] = json!(landing);
 
@@ -339,6 +385,7 @@ pub struct Diff {
     pub to: Option<String>,
     pub paths: Vec<String>,
     pub stat: bool,
+    pub all: bool,
 }
 
 /// `place` is the working tree to compare, if two commits are not given.
@@ -385,6 +432,20 @@ pub fn diff(
     }
     let shown = crate::git::text(&out.stdout);
     let mut facts = json!({ "base": base, "files": files });
-    facts[if args.stat { "stat" } else { "patch" }] = shown.clone().into();
+    if args.stat {
+        facts["stat"] = shown.clone().into();
+    } else {
+        let mut options = vec![base.as_str(), new.as_str(), "--"];
+        options.extend(args.paths.iter().map(String::as_str));
+        add_patch(
+            &mut facts,
+            &repo.git,
+            &shown,
+            args.all || !args.paths.is_empty(),
+            &options,
+            "the patch leaves out the files in `omitted`: name them with --path, or add \
+             --all for everything",
+        )?;
+    }
     report(facts, shown)
 }

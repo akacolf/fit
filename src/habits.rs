@@ -116,8 +116,12 @@ mod tests {
 
     /// The commands of fit in a text, each with the words after it.
     fn commands(text: &str) -> Vec<Vec<&str>> {
-        let words = |part| str::split(part, [' ', ',', ';', ':', '`']).collect();
-        text.split("fit ").skip(1).map(words).collect()
+        text.split("fit ")
+            .skip(1)
+            // What follows that is an option of git.
+            .map(|part| part.split(" instead of ").next().unwrap_or(part))
+            .map(|part| part.split([' ', ',', ';', ':', '`']).collect())
+            .collect()
     }
 
     fn has_option(command: &Command, option: &str) -> bool {

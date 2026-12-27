@@ -1,0 +1,446 @@
+//! Branches, and exchanging them with other repositories.
+//!
+//! Nothing here can lose commits: `push` never forces, and `pull` only ever moves
+//! a branch to a descendant. Work that exists on one side only is merged and not
+//! rebased, because workspaces and `why` refer to landed commits by their id.
+//!
+//! The network is slow, so no lock that other commands need is held during it.
+
+use crate::commands::{Report, in_parallel, report, short};
+use crate::error::{Error, Result};
+use crate::git::By;
+use crate::repo::Repo;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Held while talking to a remote: git updates its remote-tracking branches then,
+/// and fails if two processes do so at once.
+const REMOTE_LOCK: &str = "_remote";
+
+/// The branch a command is about if none is named: the one this workspace lands
+/// on, or the one that is checked out.
+fn branch_or_default(repo: &Repo, cwd: &Path, name: Option<String>) -> Result<String> {
+    match name {
+        Some(name) => Ok(name),
+        None => repo
+            .default_branch(cwd)?
+            .ok_or_else(|| Error::new("no_branch", "HEAD is detached; name a branch")),
+    }
+}
+
+fn check_branch_name(repo: &Repo, name: &str) -> Result<()> {
+    let full = format!("refs/heads/{name}");
+    if name.starts_with('-')
+        || name == "HEAD"
+        || !repo.git.succeeds(&["check-ref-format", &full])?
+    {
+        return Err(Error::new(
+            "invalid_name",
+            format!("'{name}' is not a valid branch name"),
+        ));
+    }
+    Ok(())
+}
+
+fn config(repo: &Repo, key: &str) -> Result<Option<String>> {
+    let out = repo.git.output(&["config", "--get", key])?;
+    let value = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+    Ok((out.status.success() && !value.is_empty()).then_some(value))
+}
+
+/// The remote to use: the one asked for, else the first of `keys` that is
+/// configured, else the only one there is, else `origin`.
+fn pick_remote(repo: &Repo, asked: Option<String>, keys: &[String]) -> Result<String> {
+    let list = repo.git.run(&["remote"])?;
+    let known: Vec<&str> = list.lines().collect();
+    if known.is_empty() {
+        return Err(Error::new(
+            "no_remote",
+            "this repository has no remote; add one with: git remote add origin <url>",
+        ));
+    }
+    if let Some(name) = asked {
+        if known.contains(&name.as_str()) {
+            return Ok(name);
+        }
+        return Err(
+            Error::new("unknown_remote", format!("no remote named '{name}'"))
+                .with(json!({ "remotes": known })),
+        );
+    }
+    for key in keys {
+        // Git also allows a URL here, or `.` for this repository.
+        if let Some(name) = config(repo, key)?.filter(|n| known.contains(&n.as_str())) {
+            return Ok(name);
+        }
+    }
+    match known[..] {
+        [only] => Ok(only.into()),
+        _ if known.contains(&"origin") => Ok("origin".into()),
+        _ => Err(
+            Error::new("unknown_remote", "several remotes; choose with --remote")
+                .with(json!({ "remotes": known })),
+        ),
+    }
+}
+
+/// Remember where a branch came from or went to, unless git already knows.
+fn set_upstream(repo: &Repo, branch: &str, remote: &str) -> Result<()> {
+    let key = format!("branch.{branch}.remote");
+    if config(repo, &key)?.is_none() {
+        let theirs = format!("refs/heads/{branch}");
+        repo.git
+            .run(&["config", &format!("branch.{branch}.merge"), &theirs])?;
+        repo.git.run(&["config", &key, remote])?;
+    }
+    Ok(())
+}
+
+pub fn create_branch(repo: &Repo, cwd: &Path, name: &str, from: Option<String>) -> Result<Report> {
+    check_branch_name(repo, name)?;
+    let _lock = repo.lock_repo()?;
+    if let Ok(tip) = repo.branch_tip(name) {
+        return Err(
+            Error::new("branch_exists", format!("branch '{name}' already exists"))
+                .with(json!({ "commit": tip })),
+        );
+    }
+    let start = match &from {
+        Some(rev) => repo.git.commit_id(rev)?,
+        None => repo.branch_tip(&branch_or_default(repo, cwd, None)?)?,
+    };
+    repo.git
+        .run(&["branch", "--no-track", "--", name, &start])?;
+    report(
+        json!({ "branch": name, "commit": start, "created": true }),
+        format!(
+            "created {name} at {}\n  to work on it: fit spawn <workspace> --onto {name}",
+            short(&start)
+        ),
+    )
+}
+
+pub fn list_branches(repo: &Repo) -> Result<Report> {
+    let out = repo.git.run(&[
+        "for-each-ref",
+        "--format=%(refname:strip=2)%09%(objectname)%09%(upstream:short)%09%(upstream)",
+        "refs/heads/",
+    ])?;
+    let workspaces = repo.workspaces()?;
+    let lines: Vec<&str> = out.lines().collect();
+    let found = in_parallel(&lines, |line| {
+        let mut fields = line.split('\t');
+        let mut next = || fields.next().unwrap_or_default();
+        let (name, commit, upstream, upstream_ref) = (next(), next(), next(), next());
+        let checkout = repo.checkout_of(name)?;
+        let landing: Vec<&str> = workspaces
+            .iter()
+            .filter(|w| w.target == name)
+            .map(|w| w.name.as_str())
+            .collect();
+
+        let mut text = format!("{name}  {}", short(commit));
+        let (mut ahead, mut behind) = (None, None);
+        if !upstream.is_empty() {
+            match repo.git.commit_id(upstream_ref) {
+                Ok(theirs) => {
+                    let (a, b) = (
+                        repo.git.count_ahead(&theirs, commit)?,
+                        repo.git.count_ahead(commit, &theirs)?,
+                    );
+                    text += &format!("  {a} ahead, {b} behind {upstream}");
+                    (ahead, behind) = (Some(a), Some(b));
+                }
+                Err(_) => text += &format!("  ({upstream} is gone)"),
+            }
+        }
+        if !landing.is_empty() {
+            text += &format!("  workspaces: {}", landing.join(", "));
+        }
+        text.push('\n');
+        let row = json!({
+            "name": name,
+            "commit": commit,
+            "upstream": Some(upstream).filter(|u| !u.is_empty()),
+            "ahead": ahead,
+            "behind": behind,
+            "checked_out_at": checkout,
+            "workspaces": landing,
+        });
+        Ok((row, text))
+    })?;
+    let (rows, texts): (Vec<Value>, Vec<String>) = found.into_iter().unzip();
+    report(json!({ "branches": rows }), texts.concat())
+}
+
+fn tracked(repo: &Repo, remote: &str) -> Result<BTreeMap<String, String>> {
+    let out = repo.git.run(&[
+        "for-each-ref",
+        "--format=%(refname:strip=2)%09%(objectname)",
+        &format!("refs/remotes/{remote}/"),
+    ])?;
+    Ok(out
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(name, _)| *name != format!("{remote}/HEAD"))
+        .map(|(name, id)| (name.to_string(), id.to_string()))
+        .collect())
+}
+
+pub fn fetch(repo: &Repo, remote: Option<String>) -> Result<Report> {
+    let remote = pick_remote(repo, remote, &[])?;
+    let _lock = repo.lock(REMOTE_LOCK)?;
+    let before = tracked(repo, &remote)?;
+    repo.git
+        .remote(&["fetch", "--quiet", "--no-write-fetch-head", "--", &remote])?;
+    let after = tracked(repo, &remote)?;
+
+    let mut text = String::new();
+    let mut updated = Vec::new();
+    for (name, id) in &after {
+        let old = before.get(name);
+        if old != Some(id) {
+            text += &format!(
+                "{name}  {} -> {}\n",
+                old.map_or("new", |o| short(o)),
+                short(id)
+            );
+            updated.push(json!({ "branch": name, "from": old, "to": id }));
+        }
+    }
+    if updated.is_empty() {
+        text = format!("nothing new on {remote}");
+    }
+    report(json!({ "remote": remote, "updated": updated }), text)
+}
+
+pub fn pull(
+    repo: &Repo,
+    cwd: &Path,
+    branch: Option<String>,
+    remote: Option<String>,
+) -> Result<Report> {
+    let branch = branch_or_default(repo, cwd, branch)?;
+    check_branch_name(repo, &branch)?;
+    let upstream_key = format!("branch.{branch}.remote");
+    let remote = pick_remote(repo, remote, std::slice::from_ref(&upstream_key))?;
+    let mut theirs_ref = format!("refs/heads/{branch}");
+    if config(repo, &upstream_key)?.as_ref() == Some(&remote)
+        && let Some(merge) = config(repo, &format!("branch.{branch}.merge"))?
+    {
+        theirs_ref = merge;
+    }
+    let theirs_name = theirs_ref.trim_start_matches("refs/heads/").to_string();
+
+    let theirs = fetch_one(repo, &remote, &theirs_ref, &theirs_name)?;
+    let _lock = repo.lock_repo()?;
+    let done = |how: &str, commit: &str, new: u64, text: String| {
+        report(
+            json!({
+                "branch": branch,
+                "remote": remote,
+                "commit": commit,
+                "result": how,
+                "new_commits": new,
+            }),
+            text,
+        )
+    };
+
+    let Ok(tip) = repo.branch_tip(&branch) else {
+        if repo.checkout_of(&branch)?.is_some() {
+            return Err(Error::new(
+                "unknown_branch",
+                format!("'{branch}' is checked out but has no commits yet; use git pull"),
+            ));
+        }
+        repo.git
+            .run(&["branch", "--no-track", "--", &branch, &theirs])?;
+        set_upstream(repo, &branch, &remote)?;
+        let text = format!(
+            "created {branch} from {remote} at {}\n  to work on it: fit spawn <workspace> --onto {branch}",
+            short(&theirs)
+        );
+        return done("created", &theirs, 0, text);
+    };
+    if repo.git.is_ancestor(&theirs, &tip)? {
+        let text = format!("{branch} already has everything on {remote}");
+        return done("up_to_date", &tip, 0, text);
+    }
+    let new = repo.git.count_ahead(&tip, &theirs)?;
+    let (how, commit) = if repo.git.is_ancestor(&tip, &theirs)? {
+        ("fast_forward", theirs)
+    } else {
+        let merge = repo.git.merge(&tip, &theirs)?;
+        if !merge.conflicts.is_empty() {
+            return Err(pull_conflict(
+                repo,
+                &branch,
+                &remote,
+                &theirs,
+                merge.conflicts,
+            )?);
+        }
+        let message = format!("Merge branch '{theirs_name}' of {remote}\n");
+        let commit = repo
+            .git
+            .commit_tree(&merge.tree, &[&tip, &theirs], &message, By::User)?;
+        ("merged", commit)
+    };
+    repo.advance_branch(&branch, &tip, &commit)?;
+    let text = format!(
+        "{branch} is now at {}, with {new} new commits from {remote}{}\n  to bring them into a workspace: fit sync",
+        short(&commit),
+        if how == "merged" { " merged in" } else { "" },
+    );
+    done(how, &commit, new, text)
+}
+
+/// Not the usual `conflict`: that one is between a workspace and its target, and
+/// `fit conflicts` and `fit resolve` know how to settle it.
+fn pull_conflict(
+    repo: &Repo,
+    branch: &str,
+    remote: &str,
+    theirs: &str,
+    files: Vec<String>,
+) -> Result<Error> {
+    let place = repo.checkout_of(branch)?;
+    let how = match &place {
+        Some(dir) => format!("run `git merge {}` in {}", short(theirs), dir.display()),
+        None => format!("check out {branch} and run `git merge {}`", short(theirs)),
+    };
+    let message = format!(
+        "nothing was changed: {branch} and {remote} conflict in: {} (to settle it, {how})",
+        files.join(", ")
+    );
+    Ok(Error::new("pull_conflict", message).with(json!({
+        "files": files, "branch": branch, "remote_commit": theirs, "checked_out_at": place,
+    })))
+}
+
+/// Fetch one branch and return its commit.
+fn fetch_one(repo: &Repo, remote: &str, theirs: &str, name: &str) -> Result<String> {
+    // Which remote-tracking branch git updates, if any, depends on configuration,
+    // and FETCH_HEAD is shared with everyone. So fetch into a ref of our own.
+    let temporary = format!("refs/fit/fetch/{}", std::process::id());
+    let _lock = repo.lock(REMOTE_LOCK)?;
+    repo.git
+        .remote(&[
+            "fetch",
+            "--quiet",
+            "--no-write-fetch-head",
+            "--",
+            remote,
+            &format!("+{theirs}:{temporary}"),
+        ])
+        .map_err(|e| {
+            if e.message.contains("couldn't find remote ref") {
+                Error::new("unknown_branch", format!("{remote} has no branch '{name}'"))
+            } else {
+                e
+            }
+        })?;
+    let id = repo.git.commit_id(&temporary);
+    repo.git.run(&["update-ref", "-d", &temporary])?;
+    id
+}
+
+pub fn push(
+    repo: &Repo,
+    cwd: &Path,
+    branch: Option<String>,
+    remote: Option<String>,
+) -> Result<Report> {
+    let branch = branch_or_default(repo, cwd, branch)?;
+    let tip = repo
+        .branch_tip(&branch)
+        .map_err(|_| Error::new("unknown_branch", format!("there is no branch '{branch}'")))?;
+    let keys = [
+        format!("branch.{branch}.pushRemote"),
+        "remote.pushDefault".into(),
+        format!("branch.{branch}.remote"),
+    ];
+    let remote = pick_remote(repo, remote, &keys)?;
+
+    // Always to the same name. The upstream can be another branch, such as the
+    // main one that this branch started from. And push the commit, not the
+    // branch, which may move meanwhile: then we know what was sent.
+    let theirs = format!("refs/heads/{branch}");
+    let lock = repo.lock(REMOTE_LOCK)?;
+    let args = [
+        "push",
+        "--porcelain",
+        "--",
+        &remote,
+        &format!("{tip}:{theirs}"),
+    ];
+    let out = repo.git.remote_output(&args)?;
+    // "<flag>\t<from>:<to>\t<summary>", possibly among the output of hooks.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let sent = format!("{tip}:{theirs}");
+    let status = stdout.lines().find_map(|line| {
+        let mut fields = line.splitn(3, '\t');
+        let flag = fields.next()?;
+        (fields.next()? == sent).then(|| (flag, fields.next().unwrap_or_default()))
+    });
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim_end().to_string();
+        let details = json!({ "branch": branch, "remote": remote, "output": stderr });
+        return Err(match status {
+            Some(("!", why)) if why.contains("(fetch first)") || why.contains("(non-fast-forward)") => {
+                Error::new(
+                    "behind_remote",
+                    format!(
+                        "nothing was pushed: {remote} has commits that {branch} lacks; run fit pull {branch}"
+                    ),
+                )
+            }
+            Some(("!", why)) => Error::new(
+                "push_rejected",
+                format!("nothing was pushed: {why}\n{stderr}"),
+            ),
+            _ => Error::new("remote_failed", format!("nothing was pushed: {stderr}")),
+        }
+        .with(details));
+    }
+    set_upstream(repo, &branch, &remote)?;
+    drop(lock);
+
+    let pushed = status.is_none_or(|(flag, _)| flag != "=");
+    let mut text = if pushed {
+        format!("pushed {branch} to {remote} at {}", short(&tip))
+    } else {
+        format!("{remote} already has {branch} at {}", short(&tip))
+    };
+    // Easy to forget, and otherwise nothing would tell.
+    let unlanded = unlanded_files(repo, &branch).unwrap_or_default();
+    if !unlanded.is_empty() {
+        text += &format!(
+            "\nnot included, because this workspace has not landed them: {}",
+            unlanded.join(", ")
+        );
+    }
+    report(
+        json!({
+            "pushed": pushed,
+            "branch": branch,
+            "remote": remote,
+            "commit": tip,
+            "unlanded_files": unlanded,
+        }),
+        text,
+    )
+}
+
+/// What the workspace we are in, if it lands on `branch`, has yet to land.
+fn unlanded_files(repo: &Repo, branch: &str) -> Result<Vec<String>> {
+    let Some(ws) = repo.current()?.filter(|ws| ws.target == branch) else {
+        return Ok(Vec::new());
+    };
+    let _lock = repo.lock(&ws.name)?;
+    let base = repo.head(&ws)?.meta.base;
+    let tree = repo.snapshot(&ws)?;
+    repo.git.changed_files(&base, &tree)
+}

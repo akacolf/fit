@@ -305,6 +305,17 @@ impl Repo {
         Git::at(&ws.path).with_index(self.index_file(&ws.name), guard)
     }
 
+    /// The branch new work belongs on: the target of the workspace we are in, or
+    /// the branch checked out at `cwd`. `None` if HEAD is detached.
+    pub fn default_branch(&self, cwd: &Path) -> Result<Option<String>> {
+        if let Some(ws) = self.current()? {
+            return Ok(Some(ws.target));
+        }
+        Ok(Git::at(cwd)
+            .run(&["symbolic-ref", "--short", "--quiet", "HEAD"])
+            .ok())
+    }
+
     pub fn branch_tip(&self, branch: &str) -> Result<String> {
         self.git.commit_id(&format!("refs/heads/{branch}"))
     }
@@ -319,12 +330,15 @@ impl Repo {
                 .run(&["merge", "--ff-only", "--no-autostash", "--quiet", new])
                 .map(drop)
                 .map_err(|e| {
-                    Error::new("target_busy", format!("nothing was landed: {}", e.message))
+                    Error::new(
+                        "target_busy",
+                        format!("{branch} was not moved: {}", e.message),
+                    )
                 }),
             None => {
                 let name = format!("refs/heads/{branch}");
                 self.git
-                    .run(&["update-ref", "-m", "fit land", &name, new, old])
+                    .run(&["update-ref", "-m", "fit", &name, new, old])
                     .map(drop)
             }
         }

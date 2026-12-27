@@ -1341,5 +1341,5 @@ fn a_search_for_plain_text_finds_what_a_pattern_finds() {
     assert_eq!(found(&["one two"]).as_array().unwrap().len(), 1);
     assert_eq!(found(&["two$"]).as_array().unwrap().len(), 0);
     assert_eq!(found(&["three "]).as_array().unwrap().len(), 1);
-    fit_err(&ws, &["grep", "e {"], "bad_arguments");
+    fit_err(&ws, &["grep", "e ("], "bad_arguments");
 }

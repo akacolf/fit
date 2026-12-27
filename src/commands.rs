@@ -35,14 +35,17 @@ pub fn short(id: &str) -> &str {
 
 /// `target_commit` is the version of the target that the files conflict with.
 pub fn conflict(what: &str, files: Vec<String>, target_commit: &str) -> Error {
-    Error::new(
-        "conflict",
-        format!(
-            "{what} conflicts in: {} (see `fit conflicts`)",
-            files.join(", ")
-        ),
-    )
-    .with(json!({ "files": files, "target_commit": target_commit }))
+    let why = format!("{what} conflicts in: {}", files.join(", "));
+    Error::new("conflict", why).with(json!({ "files": files, "target_commit": target_commit }))
+}
+
+/// Say where to look at a conflict. This is for whoever ran the command, who can be
+/// somewhere else than the process that found it.
+pub fn see_conflicts(repo: &Repo, ws: &Workspace, mut e: Error) -> Error {
+    if e.code == "conflict" {
+        e.message += &format!(" (see `fit conflicts{}`)", repo.flag(ws));
+    }
+    e
 }
 
 /// Apply `f` to every item on a few threads, keeping the order. Each workspace
@@ -145,7 +148,10 @@ fn spawn_locked(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
     let tip = repo.branch_tip(&target).map_err(|_| {
         Error::new(
             "unknown_branch",
-            format!("branch '{target}' does not exist or has no commits yet"),
+            format!(
+                "branch '{target}' does not exist or has no commits yet; to create it: fit \
+                 branch {target}"
+            ),
         )
     })?;
 
@@ -722,11 +728,9 @@ pub fn sync(repo: &Repo, ws: &Workspace) -> Result<Report> {
     }
     let merge = repo.merge_change(&tip, &head.tree, &head.meta.base)?;
     if !merge.conflicts.is_empty() {
-        return Err(conflict(
-            &format!("nothing was changed: syncing with {}", ws.target),
-            merge.conflicts,
-            &tip,
-        ));
+        let what = format!("nothing was changed: syncing with {}", ws.target);
+        let found = conflict(&what, merge.conflicts, &tip);
+        return Err(see_conflicts(repo, ws, found));
     }
     let new = move_to(repo, ws, &head, &merge.tree, &tip)?;
     report(
@@ -908,7 +912,8 @@ fn land_tested(
         } => {
             let output = details["output"].as_str().unwrap_or_default();
             show_failure(output, details["log"].as_str());
-            return Err(Answer::into_error(&code, message, details));
+            let refused = Answer::into_error(&code, message, details);
+            return Err(see_conflicts(repo, ws, refused));
         }
     };
     let _lock = repo.lock(&ws.name)?;
@@ -933,7 +938,7 @@ fn land_tested(
         }),
         None => Ok(()), // dropped meanwhile
     };
-    landed(ws, &head, &commit, advanced, Some((verify, batch)))
+    landed(repo, ws, &head, &commit, advanced, Some((verify, batch)))
 }
 
 /// Move a workspace whose files `sent` have landed as `commit` with files `tree`
@@ -950,7 +955,8 @@ fn follow(
     if now.tree != sent {
         let merge = repo.merge_trees(sent, tree, &now.tree)?;
         if !merge.conflicts.is_empty() {
-            return Err(conflict("newer edits", merge.conflicts, commit));
+            let found = conflict("newer edits", merge.conflicts, commit);
+            return Err(see_conflicts(repo, ws, found));
         }
         goal = merge.tree;
     }
@@ -960,6 +966,7 @@ fn follow(
 
 /// The work has landed. Trouble after that is a warning, not a failure.
 fn landed(
+    repo: &Repo,
     ws: &Workspace,
     head: &Checkpoint,
     commit: &str,
@@ -968,7 +975,8 @@ fn landed(
 ) -> Result<Report> {
     let warning = advanced.err().map(|e| {
         format!(
-            "landed, but the workspace was not moved forward (run sync): {}",
+            "landed, but the workspace was not moved forward (run fit sync{}): {}",
+            repo.flag(ws),
             e.message
         )
     });
@@ -1023,10 +1031,12 @@ fn land_now(
     if verified {
         // Only exact matches count: what was tested is what gets landed.
         if tip != *base {
+            let flag = repo.flag(ws);
             return Err(Error::new(
                 "not_verified",
                 format!(
-                    "{} has moved on; run sync, then checkpoint --verify again",
+                    "{} has moved on; run fit sync{flag}, then fit checkpoint{flag} --verify \
+                     <command> again",
                     ws.target
                 ),
             ));
@@ -1040,18 +1050,20 @@ fn land_now(
         if proof.is_none() {
             return Err(Error::new(
                 "not_verified",
-                "these exact files have no passing checkpoint --verify",
+                format!(
+                    "these exact files have no passing test; run fit checkpoint{} --verify \
+                     <command> first",
+                    repo.flag(ws)
+                ),
             ));
         }
     }
 
     let merge = repo.merge_change(&tip, &head.tree, base)?;
     if !merge.conflicts.is_empty() {
-        return Err(conflict(
-            &format!("nothing was landed: merging into {}", ws.target),
-            merge.conflicts,
-            &tip,
-        ));
+        let what = format!("nothing was landed: merging into {}", ws.target);
+        let found = conflict(&what, merge.conflicts, &tip);
+        return Err(see_conflicts(repo, ws, found));
     }
     if merge.tree == repo.git.tree_of(&tip)? {
         return nothing_to_land(ws);
@@ -1066,7 +1078,7 @@ fn land_now(
         return Err(e);
     }
     let advanced = follow(repo, ws, &head, &head.tree, &commit, &merge.tree);
-    landed(ws, &head, &commit, advanced, None)
+    landed(repo, ws, &head, &commit, advanced, None)
 }
 
 pub fn drop_workspace(repo: &Repo, ws: &Workspace) -> Result<Report> {

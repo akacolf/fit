@@ -21,15 +21,23 @@ use std::path::Path;
 pub const REMOTE_LOCK: &str = "_remote";
 
 /// The branch a command is about if none is named: the one this workspace lands
-/// on, or the one that is checked out.
-pub fn branch_or_default(repo: &Repo, cwd: &Path, name: Option<String>) -> Result<String> {
+/// on, or the one that is checked out. `how` is what to do if there is none.
+pub fn branch_or_default(
+    repo: &Repo,
+    cwd: &Path,
+    name: Option<String>,
+    how: &str,
+) -> Result<String> {
     match name {
         Some(name) => Ok(name),
         None => repo
             .default_branch(cwd)?
-            .ok_or_else(|| Error::new("no_branch", "HEAD is detached; name a branch")),
+            .ok_or_else(|| Error::new("no_branch", format!("HEAD is detached; {how}"))),
     }
 }
+
+/// For commands that take the branch as an argument.
+pub const NAME_IT: &str = "name a branch";
 
 pub fn check_branch_name(name: &str) -> Result<()> {
     let full = format!("refs/heads/{name}");
@@ -117,7 +125,10 @@ pub fn make_branch(repo: &Repo, cwd: &Path, name: &str, from: Option<String>) ->
     }
     let start = match &from {
         Some(rev) => repo.git.commit_id(rev)?,
-        None => repo.branch_tip(&branch_or_default(repo, cwd, None)?)?,
+        None => {
+            let how = "say where the branch starts with --from <commit>";
+            repo.branch_tip(&branch_or_default(repo, cwd, None, how)?)?
+        }
     };
     repo.git.create_branch(name, &start)?;
     Ok(start)
@@ -437,7 +448,7 @@ pub fn pull(
     branch: Option<String>,
     remote: Option<String>,
 ) -> Result<Report> {
-    let branch = branch_or_default(repo, cwd, branch)?;
+    let branch = branch_or_default(repo, cwd, branch, NAME_IT)?;
     check_branch_name(&branch)?;
     let upstream_key = format!("branch.{branch}.remote");
     let remote = pick_remote(repo, remote, std::slice::from_ref(&upstream_key))?;
@@ -600,7 +611,7 @@ pub fn push(
     remote: Option<String>,
     replacing: Option<String>,
 ) -> Result<Report> {
-    let branch = branch_or_default(repo, cwd, branch)?;
+    let branch = branch_or_default(repo, cwd, branch, NAME_IT)?;
     let replacing = replacing.map(|rev| repo.git.commit_id(&rev)).transpose()?;
     let tip = repo
         .branch_tip(&branch)

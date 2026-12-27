@@ -23,7 +23,7 @@ pub fn merge(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
     let branch = match (args.into, &args.workspace) {
         (Some(name), _) => name,
         (None, Some(ws)) => ws.target.clone(),
-        (None, None) => branch_or_default(repo, cwd, None)?,
+        (None, None) => branch_or_default(repo, cwd, None, "say which with --into <branch>")?,
     };
     let theirs = Git::at(&repo.cwd_top).commit_id(&args.from)?;
     // The workspace first, then the repo: that is the order of locks.
@@ -54,7 +54,10 @@ pub fn merge(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
         return Err(Error::new(
             "target_moved",
             format!(
-                "nothing was changed: {branch} has moved on; run fit conflicts --with {} again",
+                "nothing was changed: {branch} has moved on; run fit conflicts{} --with {} again",
+                args.workspace
+                    .as_ref()
+                    .map_or("".into(), |ws| repo.flag(ws)),
                 short(&theirs)
             ),
         )

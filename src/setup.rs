@@ -319,12 +319,13 @@ pub fn switch(repo: &Repo, branch: &str) -> Result<Report> {
     }
     crate::remote::check_branch_name(branch)?;
     let commit = repo.branch_tip(branch).map_err(|_| {
+        let get = match repo.git.remotes() {
+            Ok(remotes) if !remotes.is_empty() => format!("get it with fit pull {branch}, or "),
+            _ => String::new(),
+        };
         Error::new(
             "unknown_branch",
-            format!(
-                "there is no branch '{branch}' here; get it with fit pull {branch}, or create it \
-                 with fit branch {branch}"
-            ),
+            format!("there is no branch '{branch}' here; {get}create it with fit branch {branch}"),
         )
     })?;
     let saved = save_first(repo)?;

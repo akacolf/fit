@@ -5,7 +5,7 @@ use super::{Body, Hub, Which, done, encoded, indented, names, remote_for, site_o
 use crate::commands::{Report, short};
 use crate::error::{Error, Result};
 use crate::git::Git;
-use crate::remote::{self, branch_or_default};
+use crate::remote::{self, NAME_IT, branch_or_default};
 use crate::repo::Repo;
 use crate::settings;
 use clap::{Args, Subcommand, ValueEnum};
@@ -338,7 +338,7 @@ impl Context<'_> {
     fn find(&self, given: Option<String>) -> Result<Value> {
         let given = match given {
             Some(given) => given,
-            None => branch_or_default(self.repo()?, self.cwd, None)?,
+            None => branch_or_default(self.repo()?, self.cwd, None, NAME_IT)?,
         };
         self.hub.get(&self.at(self.number(&given)?))
     }
@@ -612,7 +612,7 @@ struct New {
 
 fn open(context: &Context, new: New) -> Result<Report> {
     let (hub, repo) = (&context.hub, context.repo()?);
-    let branch = branch_or_default(repo, context.cwd, new.branch)?;
+    let branch = branch_or_default(repo, context.cwd, new.branch, NAME_IT)?;
     let tip = repo.branch_tip(&branch).map_err(|_| {
         Error::new(
             "unknown_branch",

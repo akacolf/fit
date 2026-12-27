@@ -155,7 +155,10 @@ pub fn change(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
         None => {
             let id = match wanted {
                 Some(id) => id,
-                None => repo.branch_tip(&branch_or_default(repo, cwd, None)?)?,
+                None => {
+                    let how = "say what to tag with --at <commit>";
+                    repo.branch_tip(&branch_or_default(repo, cwd, None, how)?)?
+                }
             };
             let target = match &args.message {
                 Some(message) => annotate(repo, &args.name, &id, message)?,

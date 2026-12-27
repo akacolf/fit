@@ -74,9 +74,10 @@ pub fn transfer(
                     code,
                     format!(
                         "nothing was changed: {} conflicts in: {} (write the merged versions into \
-                         the workspace, then: fit {verb} {} --resolved {})",
+                         the workspace, then: fit {verb}{} {} --resolved {})",
                         short(&id),
                         open.join(", "),
+                        repo.flag(ws),
                         short(&id),
                         open.join(" "),
                     ),

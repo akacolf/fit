@@ -16,7 +16,7 @@
 use crate::commands::{check_warm, clone_path, conflict, short};
 use crate::crash::step;
 use crate::error::{Error, Result};
-use crate::git::{By, Git};
+use crate::git::{By, Git, renew_file};
 use crate::repo::{Lock, Repo, Verify, Workspace};
 use crate::verify::{Outcome, run_logged};
 use serde::{Deserialize, Serialize};
@@ -489,6 +489,8 @@ struct TestSite<'a> {
     path: PathBuf,
     /// Something was tested here before.
     used: bool,
+    /// It was made from clones, which have old times.
+    cloned: bool,
     /// Every command that ran here is over, along with all it started.
     quiet: bool,
     _in_use: Lock,
@@ -538,6 +540,7 @@ impl<'a> TestSite<'a> {
                 repo,
                 path,
                 used: true,
+                cloned: false,
                 quiet: true,
                 _in_use: in_use,
             }),
@@ -568,14 +571,18 @@ impl<'a> TestSite<'a> {
         let in_use = repo.lock(&name)?;
         let path = home.join(name);
         let shown = path.to_string_lossy();
-        if let Err(e) = repo.git.add_worktree(&shown, commit) {
-            remove(repo, &path);
-            return Err(e);
-        }
+        let cloned = match repo.git.add_worktree(&shown, commit, &repo.root) {
+            Ok(cloned) => cloned,
+            Err(e) => {
+                remove(repo, &path);
+                return Err(e);
+            }
+        };
         Ok(Self {
             repo,
             path,
             used: false,
+            cloned,
             quiet: true,
             _in_use: in_use,
         })
@@ -605,11 +612,10 @@ impl<'a> TestSite<'a> {
         let git = Git::at(&self.path);
         git.run(&["checkout", "--quiet", "--force", "--detach", commit])?;
         git.run(&["clean", "-ffdxq"])?;
-        if self.used {
-            // Git leaves files alone that stay the same. Build tools compare
-            // times, and would take what was built from other versions of these
-            // files, in a warm path or a shared cache, for up to date.
-            renew(&self.path, SystemTime::now())?;
+        // Git leaves files alone that stay the same. In a new checkout it has just
+        // written all of them.
+        if self.used || self.cloned {
+            renew_all(&self.path)?;
         }
         Ok(())
     }
@@ -656,6 +662,19 @@ impl Drop for TestSite<'_> {
     }
 }
 
+/// Give every tracked file of a checkout a new time. Build tools compare times, and would
+/// take what was built from other versions of these files, in a warm path or a shared
+/// cache, for up to date. Files that are clones have the times of the main working tree.
+pub fn renew_all(path: &Path) -> Result<()> {
+    let now = SystemTime::now();
+    // Git would take files with a new time for changed, and read all of them during
+    // the next steps, unless its index knows the new times.
+    if !Git::at(path).renew_files(now)? {
+        renew(path, now)?;
+    }
+    Ok(())
+}
+
 /// Set the time of every file in `dir`, except git's own.
 fn renew(dir: &Path, now: SystemTime) -> Result<()> {
     for entry in fs::read_dir(dir)? {
@@ -667,7 +686,7 @@ fn renew(dir: &Path, now: SystemTime) -> Result<()> {
         if kind.is_dir() {
             renew(&entry.path(), now)?;
         } else if kind.is_file() {
-            File::open(entry.path())?.set_modified(now)?;
+            renew_file(&entry.path(), now)?;
         }
     }
     Ok(())

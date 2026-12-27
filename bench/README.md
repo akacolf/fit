@@ -6,6 +6,7 @@ bench/bench.py land --agents 1 5 20    # throughput and test runs
 bench/bench.py break                   # does the branch ever break?
 bench/bench.py lose                    # what survives a wiped working tree?
 bench/bench.py kill                    # what survives kill -9 during a landing?
+bench/bench.py scale --files 20000     # how long do commands take in a big repository?
 ```
 
 This needs Python 3 and git. Jujutsu is included if `jj` is installed, or with
@@ -88,7 +89,38 @@ again. A trial fails if work is missing, a landing is stuck or `git fsck` compla
 
 16 trials, of which 9 were killed after something had landed: no failures.
 
+## Big repositories
+
+`scale --files 10000`, CPU seconds of fit and all it starts, on GitHub's `ubuntu-latest`
+and `macos-latest` runners on 2026-12-27. The median of three runs of the script per
+version, in turns on the same machine. Runners differ, so compare only within a system.
+The workflow `bench.yml`, started by hand, makes such a comparison.
+
+| Command | Ubuntu, 0.4.0 | Ubuntu, now | macOS, 0.4.0 | macOS, now |
+| --- | ---: | ---: | ---: | ---: |
+| `git worktree add`, for comparison | 0.55 | 0.55 | 0.93 | 0.95 |
+| `fit spawn` | 0.55 | 0.55 | 0.92 | 0.24 |
+| `fit save`, no change | 0.05 | 0.05 | 0.05 | 0.04 |
+| `fit checkpoint`, one edit | 0.05 | 0.05 | 0.05 | 0.05 |
+| `fit land` | 0.10 | 0.11 | 0.12 | 0.13 |
+| `git status` after `fit land` | 0.14 | 0.03 | 0.24 | 0.04 |
+| `fit sync`, the first | 0.24 | 0.35 | 0.29 | 0.08 |
+| `git status` after `fit sync` | 0.15 | 0.03 | 0.23 | 0.04 |
+| `fit land --verify`, first | 1.13 | 1.10 | 1.46 | 1.18 |
+| `fit land --verify`, later | 0.62 | 0.69 | 0.81 | 1.06 |
+
+- `spawn` and the first `land --verify` clone directories of the main working tree, which
+  only works on macOS. On Linux git writes all files, as before. The more files are edited
+  or ignored in the main working tree's directories, the less can be cloned.
+- Git reads files again that are as new as its index. After a spawn, that can be all of
+  them, once. 0.4.0 left this to the next `git status`; now the first `sync` does it, so
+  the two belong together. Later syncs take 0.07 on Ubuntu in both versions.
+- A later `land --verify` takes more CPU time here than in 0.4.0. The time that passes
+  is about the same: 0.57 and 0.55 seconds on Ubuntu, 0.83 and 0.92 on macOS.
+
+Saving still looks at every file, so it takes longer the more files there are.
+
 ## Not measured
 
 - GitButler, and real agents on real tasks, for example with CooperBench.
-- Large repositories and real test suites.
+- Repositories with more than 10,000 files, and real test suites.

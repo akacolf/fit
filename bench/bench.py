@@ -5,6 +5,7 @@
     bench/bench.py break   # does the target branch ever break?
     bench/bench.py lose    # what survives a wiped working tree?
     bench/bench.py kill    # what survives kill -9 during a landing?
+    bench/bench.py scale   # how long do commands take in a big repository?
 
 Needs only Python 3, git and fit; Jujutsu is included if there is a `jj`.
 No AI is involved: the agents are scripts, so anyone can repeat this.
@@ -15,6 +16,7 @@ import json
 import os
 import random
 import re
+import resource
 import shutil
 import signal
 import statistics
@@ -392,6 +394,84 @@ def bench_kill(opts):
     return rows
 
 
+def big_repo(home, files):
+    """100 files of 2 KB to a directory, made by fast-import."""
+    repo = home / "proj"
+    git(home, "init", "-q", "-b", "main", repo)
+    for key, value in {
+        "user.name": "Bench", "user.email": "bench@example.com",
+        "commit.gpgsign": "false", "gc.auto": "0",
+    }.items():
+        git(repo, "config", key, value)
+    p = subprocess.Popen(["git", "fast-import", "--quiet"], cwd=repo, stdin=subprocess.PIPE)
+    write = p.stdin.write
+    write(b"commit refs/heads/main\ncommitter Bench <bench@example.com> 1 +0000\n"
+          b"data 4\ninit\n")
+    for i in range(files):
+        text = f"value {i}\n".encode() * 170
+        write(f"M 100644 inline p{i // 5000}/m{i // 100 % 50}/{i}.txt\n"
+              f"data {len(text)}\n".encode() + text)
+    p.stdin.close()
+    if p.wait():
+        raise RuntimeError("git fast-import failed")
+    git(repo, "checkout", "-q", "main")
+    time.sleep(1.1)  # git does not trust files as new as its index
+    git(repo, "status")
+    return repo
+
+
+def bench_scale(opts):
+    """The least of a few runs. CPU time is what other programs disturb least."""
+    home = Path(tempfile.mkdtemp(prefix="fit-bench-")).resolve()
+    rows = []
+
+    def cpu():
+        used = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return used.ru_utime + used.ru_stime
+
+    def measure(what, cwd, *args, runs=1, before=lambda: None):
+        times = []
+        for _ in range(runs):
+            before()
+            start, used = time.monotonic(), cpu()
+            run(cwd, *args)
+            times.append((time.monotonic() - start, cpu() - used))
+        rows.append({
+            "command": what, "files": opts.files,
+            "seconds": round(min(t for t, _ in times), 2),
+            "cpu_seconds": round(min(c for _, c in times), 2),
+        })
+        show(rows[-1:], len(rows) == 1)
+
+    try:
+        repo, fit = big_repo(home, opts.files), opts.fit
+        a, b = (home / "proj.fit" / name for name in "ab")
+        count = iter(range(1000))
+
+        def edit(ws):
+            return lambda: (ws / "p0/m1/100.txt").write_text(f"edit {next(count)}\n")
+
+        plain = ["git", "-c", "checkout.workers=0", "worktree", "add", "-q", "--detach"]
+        measure("git worktree add", repo, *plain, home / "plain", "main")
+        shutil.rmtree(home / "plain")
+        git(repo, "worktree", "prune")
+        measure("fit spawn", repo, fit, "spawn", "a")
+        run(repo, fit, "spawn", "b")
+        measure("fit save, no change", a, fit, "save", runs=3)
+        measure("fit checkpoint, one edit", a, fit, "checkpoint", runs=3, before=edit(a))
+        measure("fit land", a, fit, "land", "-m", "x", runs=3, before=edit(a))
+        measure("git status after fit land", a, "git", "status")
+        measure("fit sync", b, fit, "sync")
+        # What sync leaves undone, git does here.
+        measure("git status after fit sync", b, "git", "status")
+        verify = [fit, "land", "-m", "x", "--verify", "true"]
+        measure("fit land --verify, first", a, *verify, before=edit(a))
+        measure("fit land --verify, later", a, *verify, runs=3, before=edit(a))
+        return rows
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def show(rows, header):
     if header:
         print("| " + " | ".join(k.replace("_", " ") for k in rows[0]) + " |")
@@ -402,7 +482,7 @@ def show(rows, header):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    p.add_argument("what", choices=["land", "break", "lose", "kill"])
+    p.add_argument("what", choices=["land", "break", "lose", "kill", "scale"])
     p.add_argument("--fit", default=str(ROOT / "target/release/fit"))
     p.add_argument("--jj", default=shutil.which("jj"))
     p.add_argument("--agents", type=int, nargs="+", default=[1, 5, 20])
@@ -410,6 +490,7 @@ def main():
     p.add_argument("--only", help="strategies whose name contains this (land)")
     p.add_argument("--test-seconds", type=float, default=1)
     p.add_argument("--trials", type=int, default=12)
+    p.add_argument("--files", type=int, default=20000, help="size of the repository (scale)")
     p.add_argument("--json", help="also write the results to this file")
     opts = p.parse_args()
     opts.fit = str(Path(opts.fit).resolve())

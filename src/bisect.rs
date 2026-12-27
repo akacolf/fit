@@ -3,7 +3,7 @@
 use crate::commands::{Report, check_warm, clone_path, report, short};
 use crate::error::{Error, Result};
 use crate::git::{Git, text};
-use crate::queue::remove;
+use crate::queue::{remove, renew_all};
 use crate::repo::{Lock, Repo};
 use crate::verify::{Outcome, run_logged};
 use serde_json::json;
@@ -41,8 +41,12 @@ impl<'a> Site<'a> {
             path: home.join(&name),
             _in_use: repo.lock(&name)?,
         };
-        repo.git
-            .add_worktree(&site.path.to_string_lossy(), commit)?;
+        let shown = site.path.to_string_lossy();
+        if repo.git.add_worktree(&shown, commit, &repo.root)? {
+            // Only now: from here on, git gives a new time to the files that differ
+            // between commits, and what was built from the others can be used again.
+            renew_all(&site.path)?;
+        }
         Ok(site)
     }
 

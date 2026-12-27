@@ -215,6 +215,22 @@ impl Git {
             .cloned())
     }
 
+    /// Create a working tree with the files of `commit`.
+    pub fn add_worktree(&self, path: &str, commit: &str) -> Result<()> {
+        let mut args = vec!["worktree", "add", "--quiet", "--detach", "--", path, commit];
+        // By default git writes one file at a time. Zero means one worker per
+        // core; git still uses a single one if there are few files.
+        let key = "checkout.workers";
+        let chosen = match self.fast(|r| Ok(r.config()?.get_string(key).is_ok())) {
+            Some(chosen) => chosen,
+            None => self.config(key)?.is_some(),
+        };
+        if !chosen {
+            args.splice(0..0, ["-c", "checkout.workers=0"]);
+        }
+        self.run(&args).map(drop)
+    }
+
     /// The branch that is checked out here. `None` if HEAD is detached.
     pub fn current_branch(&self) -> Option<String> {
         let found = self.fast(|r| {

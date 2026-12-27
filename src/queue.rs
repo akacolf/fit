@@ -517,10 +517,7 @@ impl<'a> TestSite<'a> {
         let in_use = repo.lock(&name)?;
         let path = home.join(name);
         let shown = path.to_string_lossy();
-        let args = [
-            "worktree", "add", "--quiet", "--detach", "--", &shown, commit,
-        ];
-        if let Err(e) = repo.git.run(&args) {
+        if let Err(e) = repo.git.add_worktree(&shown, commit) {
             remove(repo, &path);
             return Err(e);
         }

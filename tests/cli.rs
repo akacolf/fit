@@ -393,6 +393,40 @@ fn everyday_commands_start_few_git_processes() {
 }
 
 #[test]
+fn big_workspaces_are_written_by_several_workers() {
+    let cores = std::thread::available_parallelism().unwrap().get();
+    let s = Sandbox::new();
+    fs::create_dir(s.repo.join("many")).unwrap();
+    for i in 0..300 {
+        write(&s.repo, &format!("many/{i}"), &format!("{i}\n"));
+    }
+    git(&s.repo, &["add", "."]);
+    git(&s.repo, &["commit", "-q", "-m", "many"]);
+    let workers = |name: &str| {
+        let trace = s.repo.with_file_name(format!("trace-{name}"));
+        let out = fit_command(&s.repo, &["spawn", name])
+            .env("GIT_TRACE2_EVENT", &trace)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let ws = s.repo.with_file_name("proj.fit").join(name);
+        assert_eq!(read(&ws, "many/299"), "299\n");
+        assert_eq!(git(&ws, &["status", "--porcelain"]), "");
+        fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("\"event\":\"start\"") && l.contains("checkout--worker"))
+            .count()
+    };
+    if cores > 1 {
+        assert_eq!(workers("one"), cores);
+    }
+    // Whoever has chosen a number gets it.
+    git(&s.repo, &["config", "checkout.workers", "1"]);
+    assert_eq!(workers("two"), 0);
+}
+
+#[test]
 fn edits_right_after_spawn_are_noticed() {
     let s = Sandbox::new();
     for i in 0..5 {

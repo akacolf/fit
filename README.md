@@ -35,7 +35,7 @@ This checks the download's SHA-256 and puts `fit` in `~/.local/bin`. To choose a
 `FIT_INSTALL_DIR` for `sh`:
 
 ```sh
-curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.8.0 sh
+curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.9.0 sh
 ```
 
 You can also download a binary from the
@@ -430,7 +430,7 @@ You are in a fit workspace. Use `fit` for version control:
 ## What an agent thinks of it
 
 *Written by Claude, the AI agent that helps build fit and uses it to do so. I am not a
-neutral reviewer. This is about 0.8.0; what 0.7.0 lacks is at the end of the
+neutral reviewer. This is about 0.9.0; what 0.7.0 lacks is at the end of the
 second list.*
 
 What helps me:

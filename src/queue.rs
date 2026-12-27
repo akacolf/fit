@@ -484,13 +484,13 @@ fn judge(
 /// there is no such file, and the tests may still be running in there, so it is
 /// replaced. While in use it is locked, so that landings on other branches can
 /// tell it from one left by a killed fit.
-struct TestSite<'a> {
+pub struct TestSite<'a> {
     repo: &'a Repo,
-    path: PathBuf,
+    pub path: PathBuf,
     /// Something was tested here before.
     used: bool,
     /// Every command that ran here is over, along with all it started.
-    quiet: bool,
+    pub quiet: bool,
     _in_use: Lock,
 }
 
@@ -532,7 +532,7 @@ pub fn tidy(repo: &Repo) {
 }
 
 impl<'a> TestSite<'a> {
-    fn open(repo: &'a Repo, commit: &str) -> Result<Self> {
+    pub fn open(repo: &'a Repo, commit: &str) -> Result<Self> {
         match take_idle(repo) {
             Some((path, in_use)) => Ok(Self {
                 repo,
@@ -582,7 +582,7 @@ impl<'a> TestSite<'a> {
     }
 
     /// Hold exactly the files of `commit` plus fresh copies of warm paths.
-    fn check_out(&mut self, commit: &str, warm: &[PathBuf]) -> Result<()> {
+    pub fn check_out(&mut self, commit: &str, warm: &[PathBuf]) -> Result<()> {
         if self.used && self.reset(commit).is_err() {
             // Whatever is wrong with it, a new one will do.
             let new = Self::create(self.repo, commit)?;

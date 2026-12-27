@@ -20,7 +20,7 @@ const REMOTE_LOCK: &str = "_remote";
 
 /// The branch a command is about if none is named: the one this workspace lands
 /// on, or the one that is checked out.
-fn branch_or_default(repo: &Repo, cwd: &Path, name: Option<String>) -> Result<String> {
+pub fn branch_or_default(repo: &Repo, cwd: &Path, name: Option<String>) -> Result<String> {
     match name {
         Some(name) => Ok(name),
         None => repo

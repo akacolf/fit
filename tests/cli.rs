@@ -1252,6 +1252,12 @@ fn long_files_do_not_fill_the_answer() {
         assert!(d["patch"].as_str().unwrap().len() > 100_000);
     }
 
+    // A directory does not name the files in it.
+    let d = fit(&one, &["diff", "--path", "."]);
+    assert_eq!(d["omitted"][0]["path"], "a.txt");
+    let d = fit(&one, &["diff", "--path", ".", "--path", "./a.txt"]);
+    assert_eq!(d["truncated"], false);
+
     let landed = fit(&one, &["land", "-m", "one"]);
     let id = landed["commit"].as_str().unwrap();
     let shown = fit(&one, &["show", id]);

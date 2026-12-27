@@ -251,6 +251,7 @@ fn short_patch(
     patch: &str,
     all: bool,
     options: &[&str],
+    named: &[String],
 ) -> Result<(String, Vec<Value>)> {
     if all || !limit::is_long(patch) {
         return Ok((patch.to_string(), Vec::new()));
@@ -270,7 +271,7 @@ fn short_patch(
         }
         changes.push((status, path));
     }
-    Ok(limit::patch(patch, &changes))
+    Ok(limit::patch(patch, &changes, named))
 }
 
 /// A commit with its changes or, as `<commit>:<path>`, a file or directory in it.
@@ -295,7 +296,7 @@ pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
     let before = here.tree_before(&id)?;
     let patch = here.run(&["diff-tree", "-r", "-p", "-M", "--no-ext-diff", &before, &id])?;
     commit["files"] = as_rows(&here.changes(&before, &id)?).into();
-    let (kept, omitted) = short_patch(&here, &patch, all, &[&before, &id])?;
+    let (kept, omitted) = short_patch(&here, &patch, all, &[&before, &id], &[])?;
     commit["patch"] = kept.into();
     let landing = repo.checkpoint(&Repo::landed_ref(&id)).ok();
     commit["landing"] = json!(landing);
@@ -430,13 +431,18 @@ pub fn diff(
     } else {
         let mut options = vec![base.as_str(), new.as_str(), "--"];
         options.extend(args.paths.iter().map(String::as_str));
-        let all = args.all || !args.paths.is_empty();
-        let (kept, omitted) = short_patch(&repo.git, &shown, all, &options)?;
+        // A directory does not name the files in it.
+        let named = args
+            .paths
+            .iter()
+            .map(|p| p.trim_start_matches("./").to_string());
+        let named: Vec<String> = named.collect();
+        let (kept, omitted) = short_patch(&repo.git, &shown, args.all, &options, &named)?;
         facts["patch"] = kept.into();
         limit::note(
             &mut facts,
             omitted,
-            "the patch leaves out the files in `omitted`: add --path <path> for all of one, \
+            "the patch leaves out the files in `omitted`: add --path <file> for all of one, \
              or --all for everything",
         );
     }

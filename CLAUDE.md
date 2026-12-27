@@ -18,7 +18,18 @@ Use fit for version control in this repository, with the released version from
 - To learn why a line is there: `fit --json why <file>:<line>`
 - When done: `fit drop`. It deletes git-ignored files in the workspace.
 
-Use git for what fit does not do, such as fetching, pushing and tagging. Landing
-only moves the local branch; push when the user asks.
+Landing only moves the local `main`. GitHub's `main` takes pull requests whose tests
+pass, so publish what landed like this:
+
+```sh
+git push origin main:refs/heads/<name>
+gh pr create --base main --head <name> --title "<title>" --body "<what and why>"
+gh pr checks <name> --watch
+gh pr merge <name> --merge --author-email "$(git config user.email)"
+git fetch origin && git merge --ff-only origin/main   # in the main working tree
+```
+
+Use a merge commit, not squash or rebase: those would leave the local `main` with
+different commits. `--author-email` keeps private addresses out of the merge commit.
 
 Commit messages and pull requests carry no AI attribution.

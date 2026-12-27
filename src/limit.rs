@@ -42,8 +42,8 @@ pub fn is_long(text: &str) -> bool {
 
 /// Leave files out of a patch until it is short enough. `changes` are the status and
 /// path of each file in it, in the same order. Returns the rest of the patch, and what
-/// was left out.
-pub fn patch(whole: &str, changes: &[(String, String)]) -> (String, Vec<Value>) {
+/// was left out. Files in `named` were asked for, and always stay.
+pub fn patch(whole: &str, changes: &[(String, String)], named: &[String]) -> (String, Vec<Value>) {
     let starts: Vec<usize> = std::iter::once(0)
         .chain(whole.match_indices("\ndiff --git ").map(|(i, _)| i + 1))
         .collect();
@@ -63,7 +63,7 @@ pub fn patch(whole: &str, changes: &[(String, String)]) -> (String, Vec<Value>) 
     let (mut kept, mut omitted) = (String::new(), Vec::new());
     for (status, path) in changes {
         let part: String = parts.by_ref().take(count(status)).collect();
-        if budget.takes(part.len()) {
+        if named.contains(path) || budget.takes(part.len()) {
             kept += &part;
         } else {
             omitted.push(left_out(path, Some(part.len())));
@@ -114,7 +114,9 @@ mod tests {
         let last = part("c", 5) + "+diff --git a/x b/x\n";
         let whole = part("a", 5) + &part("b", LIMIT) + &last;
         let changes = ["a", "b", "c"].map(|path| change("M", path));
-        let (kept, omitted) = patch(&whole, &changes);
+        let (kept, omitted) = patch(&whole, &changes, &[]);
+        let (all, none) = patch(&whole, &changes, &["b".into()]);
+        assert_eq!((all, none.len()), (whole.clone(), 0));
         assert_eq!(kept, part("a", 5) + &last);
         assert_eq!(omitted, [left_out("b", Some(part("b", LIMIT).len()))]);
     }
@@ -122,7 +124,7 @@ mod tests {
     #[test]
     fn both_parts_of_a_changed_type_belong_together() {
         let whole = part("a", 5) + &part("a", LIMIT) + &part("b", 5);
-        let (kept, omitted) = patch(&whole, &[change("T", "a"), change("M", "b")]);
+        let (kept, omitted) = patch(&whole, &[change("T", "a"), change("M", "b")], &[]);
         assert_eq!(kept, part("b", 5));
         let size = part("a", 5).len() + part("a", LIMIT).len();
         assert_eq!(omitted, [left_out("a", Some(size))]);
@@ -131,7 +133,7 @@ mod tests {
     #[test]
     fn names_that_do_not_match_the_patch_are_not_guessed() {
         let whole = part("a", 5) + &part("b", LIMIT);
-        let (kept, omitted) = patch(&whole, &[change("M", "a")]);
+        let (kept, omitted) = patch(&whole, &[change("M", "a")], &[]);
         assert_eq!((kept.as_str(), omitted), ("", vec![left_out("a", None)]));
     }
 }

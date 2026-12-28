@@ -1139,8 +1139,6 @@ fn outside_a_workspace_errors_name_what_works() {
     let start = "to create a workspace: fit spawn <name>";
     for (args, way) in [
         (&["diff"][..], "add --main"),
-        (&["log"], "add --main"),
-        (&["log"], "for commits: fit history"),
         (&["undo"], "add --main"),
         (&["checkpoint"], "fit save"),
         (&["land", "-m", "x"], "fit commit -m <message>"),
@@ -1162,7 +1160,7 @@ fn outside_a_workspace_errors_name_what_works() {
         // There is none that could be named.
         assert!(!said.contains("--workspace"), "{args:?}: {said}");
         let main = said.contains("--main");
-        let has_main = ["diff", "log", "undo"].contains(&args[0]);
+        let has_main = ["diff", "undo"].contains(&args[0]);
         assert_eq!(main, has_main, "{args:?}: {said}");
     }
     // What it says is true.

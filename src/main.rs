@@ -938,13 +938,11 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             all,
             ..
         } => {
+            // People who know git expect to list commits, also of a range, which is no valid name.
             let ws = repo.select(Some(&name), Outside::Workspaces);
-            // People who know git expect to list commits.
-            let ws = ws.map_err(|mut e| {
-                if e.code == "unknown_workspace" {
-                    e.message += "; fit log is about checkpoints; for commits: fit history";
-                }
-                e
+            let ws = ws.map_err(|e| match e.code {
+                "unknown_workspace" | "invalid_name" => habits::not_a_workspace("log", &name, e),
+                _ => e,
             })?;
             commands::log(&repo, &ws, limit, all)
         }
@@ -991,7 +989,8 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             if let (Some(name), None, None, false) =
                 (&from, &to, &place.target.workspace, place.main)
                 && repo.git_here().commit_id(name).is_err()
-                && repo.find(name)?.is_some()
+                // A range such as a..b is not even a valid name, which `diff` explains.
+                && matches!(repo.find(name), Ok(Some(_)))
             {
                 place.target.workspace = from.take();
             }

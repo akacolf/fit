@@ -621,6 +621,9 @@ pub fn log_of_each(repo: &Repo, limit: Option<usize>, all: bool) -> Result<Repor
         text += "there are no workspaces, and so no checkpoints\n";
     }
     text += "for commits: fit history\n";
+    if !repo.is_bare() {
+        text += "for the main working tree: fit log --main\n";
+    }
     report(json!({ "workspaces": rows }), text)
 }
 

@@ -402,7 +402,7 @@ impl Repo {
             .find(|w| fs::canonicalize(&w.path).is_ok_and(|p| p == self.cwd_top)))
     }
 
-    fn is_bare(&self) -> bool {
+    pub fn is_bare(&self) -> bool {
         !self.root.join(".git").exists()
     }
 

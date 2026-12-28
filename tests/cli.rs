@@ -4106,9 +4106,13 @@ fn status_diff_and_log_take_the_name_of_a_workspace() {
     let log = fit(&s.repo, &["log", "one"]);
     assert_eq!(log["checkpoints"][0]["message"], "a step");
     assert_eq!(fit(&ws, &["log"]), log);
-    let e = fit_err(&s.repo, &["log", "main"], "unknown_workspace");
-    let message = e["error"]["message"].as_str().unwrap();
-    assert!(message.contains("for commits: fit history"), "{message}");
+    // Neither is a workspace, and the second not even a name that one can have.
+    for given in ["main", "main~1..main"] {
+        let (code, _, err) = plain(&s.repo, &["log", given]);
+        assert_eq!(code, 2, "{err}");
+        assert!(err.starts_with("error[unknown_option]: "), "{err}");
+        assert!(err.contains("for commits: fit history"), "{err}");
+    }
 }
 
 #[test]
@@ -4117,6 +4121,7 @@ fn log_outside_a_workspace_shows_some_of_each() {
     let (code, out, _) = plain(&s.repo, &["log"]);
     assert!(code == 0 && out.contains("no workspaces"), "{out}");
     assert!(out.contains("for commits: fit history"), "{out}");
+    assert!(out.contains("fit log --main"), "{out}");
 
     let one = s.spawn("one");
     s.spawn("two");

@@ -760,6 +760,7 @@ pub struct Land {
     pub verify: Option<String>,
     pub timeout_secs: u64,
     pub reruns: u32,
+    pub jobs: usize,
 }
 
 fn nothing_to_land(ws: &Workspace) -> Result<Report> {
@@ -789,7 +790,7 @@ pub fn land(repo: &Repo, ws: &Workspace, args: Land) -> Result<Report> {
     let checked = checked.as_deref();
     let landed = match args.verify {
         Some(command) => {
-            let limits = (args.timeout_secs, args.reruns);
+            let limits = (args.timeout_secs, args.reruns, args.jobs);
             land_tested(repo, ws, message, command, limits, checked)
         }
         None => land_now(repo, ws, &message, args.verified, checked),
@@ -873,7 +874,7 @@ fn land_tested(
     ws: &Workspace,
     message: String,
     command: String,
-    (timeout_secs, reruns): (u64, u32),
+    (timeout_secs, reruns, jobs): (u64, u32, usize),
     checked: Option<&str>,
 ) -> Result<Report> {
     let head = {
@@ -896,6 +897,7 @@ fn land_tested(
             command: command.clone(),
             timeout_secs,
             reruns,
+            jobs,
             author: repo.git.identity("AUTHOR")?,
             committer: repo.git.identity("COMMITTER")?,
         },

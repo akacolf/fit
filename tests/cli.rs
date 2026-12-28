@@ -1071,6 +1071,78 @@ fn a_batch_shares_runs_and_singles_out_the_bad_change() {
 }
 
 #[test]
+fn the_bad_change_can_be_looked_for_in_several_places_at_once() {
+    let s = Sandbox::new();
+    let (runs, go) = (s.repo.with_file_name("runs"), s.repo.with_file_name("go"));
+    // After the first run and that of the batch, four have to be there at the same time.
+    let command = format!(
+        "echo run >> '{0}'; count() {{ wc -l < '{0}'; }}; n=$(count)
+         while [ ! -e '{1}' ]; do sleep 0.05; done
+         if [ $n -gt 2 ]; then
+           for i in $(seq 600); do [ $(count) -ge 6 ] && break; sleep 0.05; done
+           [ $(count) -ge 6 ] || exit 9
+         fi
+         test ! -e bad.txt",
+        runs.display(),
+        go.display()
+    );
+    fit_err(&s.repo, &["config", "fit.job", "4"], "bad_arguments");
+    fit(&s.repo, &["config", "fit.jobs", "4"]);
+    let spaces: Vec<PathBuf> = (0..11).map(|i| s.spawn(&format!("w{i}"))).collect();
+    let file = |i| match i {
+        6 => "bad.txt".into(),
+        _ => format!("{i}.txt"),
+    };
+    let mut lands = Vec::new();
+    for (i, ws) in spaces.iter().enumerate() {
+        write(ws, &file(i), "x");
+        let mut args = vec!["land", "-m", "x", "--verify", &command];
+        if i == 3 {
+            args.extend(["--jobs", "8"]); // the others allow only four
+        }
+        lands.push(start(ws, &args));
+        if i == 0 {
+            wait_until("the first is being tested", || runs.exists());
+        }
+    }
+    wait_until("all are queued", || queued(&s) == 11);
+    fs::write(&go, "").unwrap();
+
+    for (i, child) in lands.into_iter().enumerate() {
+        let (code, json) = finish(child);
+        assert_eq!(code, if i == 6 { 4 } else { 0 }, "{i}: {json}");
+        if i == 6 {
+            assert_eq!(json["error"]["code"], "verify_failed", "{json}");
+            assert_eq!(json["error"]["details"]["exit_code"], 1, "{json}");
+        }
+        assert_eq!(s.repo.join(file(i)).exists(), i != 6);
+    }
+    assert_eq!(git(&s.repo, &["rev-list", "--count", "main"]), "11");
+    // Only one of the checkouts is kept.
+    let kept = fs::read_dir(s.repo.with_file_name("proj.fit")).unwrap();
+    let kept = kept.filter(|e| {
+        let name = e.as_ref().unwrap().file_name();
+        name.to_string_lossy().starts_with("_verify-")
+    });
+    assert_eq!(kept.count(), 1);
+}
+
+#[test]
+fn the_number_of_tests_at_once_has_to_make_sense() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "n.txt", "n");
+    fit_err(&ws, &["land", "-m", "n", "--jobs", "2"], "bad_arguments");
+    let land = ["land", "-m", "n", "--verify", "true"];
+    for wrong in ["0", "many"] {
+        fit(&s.repo, &["config", "fit.jobs", wrong]);
+        fit_err(&ws, &land, "bad_setting");
+    }
+    // Without a test, the setting does not matter.
+    assert_eq!(fit(&ws, &["land", "-m", "n"])["landed"], true);
+}
+
+#[test]
 fn a_change_that_only_conflicts_with_a_failing_one_still_lands() {
     let s = Sandbox::new();
     let go = s.repo.with_file_name("go");

@@ -7,8 +7,9 @@
 //! their own lock and never wait for this one.
 //!
 //! A batch is merged into one candidate and tested once, in a checkout of its
-//! own. If that fails, the batch is split in two and each half is tried, which
-//! singles out the bad change in a few runs and lands the others.
+//! own. If that fails, the first half is tried, and so on, which singles out the
+//! bad change in a few runs and lands the others. With `jobs`, several beginnings
+//! of the batch are tried at once, each in a checkout of its own.
 //!
 //! A request file stays locked while its process lives, so requests of killed
 //! processes are recognised and thrown away.
@@ -44,8 +45,16 @@ pub struct Request {
     /// How often to run a failing command again before believing it.
     #[serde(default)]
     pub reruns: u32,
+    /// How many tests may run at once while looking for what fails.
+    #[serde(default = "one")]
+    pub jobs: usize,
     pub author: String,
     pub committer: String,
+}
+
+/// What requests of older versions mean.
+fn one() -> usize {
+    1
 }
 
 impl Request {
@@ -213,15 +222,19 @@ fn serve(repo: &Repo, target: &str) -> Result<()> {
     let first = all
         .next()
         .ok_or_else(|| Error::new("io", "the landing request disappeared"))?;
-    let request = first.request.clone();
+    let mut request = first.request.clone();
     let mut batch = vec![first];
     batch.extend(all.filter(|w| w.request.shares_a_run_with(&request)));
+    // Whoever allows fewer may know that these tests get in each other's way.
+    let fewest = batch.iter().map(|w| w.request.jobs).min();
+    request.jobs = fewest.unwrap_or(1).max(1);
     let tip = repo.branch_tip(&request.ws.target)?;
     let mut round = Round {
         repo,
-        site: TestSite::open(repo, &tip)?,
+        sites: vec![TestSite::open(repo, &tip)?],
         request,
         known: HashMap::new(),
+        failed: false,
     };
     round.settle(batch)
 }
@@ -242,19 +255,31 @@ enum Advance {
 
 struct Round<'a> {
     repo: &'a Repo,
-    site: TestSite<'a>,
+    /// At least one, and more once tests ran at the same time.
+    sites: Vec<TestSite<'a>>,
     /// Target, command and so on, which the whole batch has in common.
     request: Request,
     /// Results by tree, so that splitting never repeats a run.
     known: HashMap<String, Tested>,
+    /// Something failed, so more may.
+    failed: bool,
 }
+
+/// Why the tests did not pass, if they did not.
+type Verdict = std::result::Result<(), Error>;
 
 /// What came of testing one tree.
 #[derive(Clone)]
 struct Tested {
-    verdict: std::result::Result<(), Error>,
+    verdict: Verdict,
     /// How many runs failed.
     failures: u32,
+}
+
+/// Up to `count` numbers between 0 and `end`, without these two, evenly spread.
+fn spread(count: usize, end: usize) -> Vec<usize> {
+    let count = count.min(end - 1);
+    (1..=count).map(|i| i * end / (count + 1)).collect()
 }
 
 impl Round<'_> {
@@ -268,22 +293,18 @@ impl Round<'_> {
             }
             let tip = self.repo.branch_tip(&self.request.ws.target)?;
             let (mut chosen, mut later) = self.combine(&tip, list)?;
-            let Some(last) = chosen.last() else {
+            if chosen.is_empty() {
                 return Ok(()); // each was answered without a test
-            };
+            }
 
-            let tree = last.tree.clone();
-            // Reruns are for the change that would be blamed. A larger batch is
-            // split instead, which tests everything in it again anyway.
-            let reruns = match chosen.len() {
-                1 => self.request.reruns,
-                _ => 0,
-            };
-            let tested = self.test(&tip, &tree, reruns)?;
-            let failed_before = tested.failures;
-            let verdict = match tested.verdict {
-                Ok(()) => match self.advance(&tip, &chosen, failed_before)? {
+            // How many of them, from the first, pass together, and with how many they fail.
+            let (passed, failing) = self.search(&tip, &chosen)?;
+            let mut rest = chosen.split_off(passed);
+            if let Some(last) = chosen.last() {
+                let failed_before = self.known.get(&last.tree).map_or(0, |t| t.failures);
+                match self.advance(&tip, &chosen, failed_before)? {
                     Advance::Done(commits) => {
+                        outdated = 0;
                         let batch = chosen.len();
                         for (c, commit) in chosen.into_iter().zip(commits) {
                             c.waiting.reply(&Answer::Landed {
@@ -293,31 +314,40 @@ impl Round<'_> {
                                 failed_before,
                             })?;
                         }
-                        list = later;
-                        continue;
                     }
                     Advance::Outdated => {
                         outdated += 1;
-                        list = chosen.into_iter().map(|c| c.waiting).collect();
+                        list = requests(chosen);
+                        list.extend(requests(rest));
                         list.append(&mut later);
                         continue;
                     }
-                    Advance::Blocked(e) => e,
-                },
-                Err(e) => e,
-            };
-
-            if chosen.len() == 1 {
+                    Advance::Blocked(e) if passed == 1 => {
+                        chosen.remove(0).waiting.reply(&Answer::refuse(e))?;
+                    }
+                    Advance::Blocked(_) => {
+                        let second = chosen.split_off(passed / 2);
+                        self.settle(requests(chosen))?;
+                        self.settle(requests(second))?;
+                    }
+                }
+            } else if failing == 1 {
                 // On its own, on top of the real target: this one is to blame.
-                chosen.remove(0).waiting.reply(&Answer::refuse(verdict))?;
-                list = later;
+                let first = rest.remove(0);
+                let verdict = self.known.get(&first.tree).map(|t| t.verdict.clone());
+                let Some(Err(e)) = verdict else {
+                    return Err(Error::new("io", "the result of a test disappeared"));
+                };
+                first.waiting.reply(&Answer::refuse(e))?;
+                list = requests(rest);
+                list.append(&mut later);
                 continue;
             }
-            let second = chosen.split_off(chosen.len() / 2);
-            self.settle(chosen.into_iter().map(|c| c.waiting).collect())?;
-            list = second.into_iter().map(|c| c.waiting).collect();
+            // Those up to the failure are few, and what comes after may be fine.
+            let after = rest.split_off(failing - passed);
+            self.settle(requests(rest))?;
+            list = requests(after);
             list.append(&mut later);
-            return self.settle(list);
         }
         for w in list.iter().filter(|w| !w.answered()) {
             w.reply(&Answer::refuse(Error::new(
@@ -362,51 +392,97 @@ impl Round<'_> {
         Ok((chosen, later))
     }
 
-    /// Whether these files pass, as they would be on the target. Failing is only
-    /// believed after `reruns` more runs, also if it was seen in an earlier batch.
-    fn test(&mut self, tip: &str, tree: &str, reruns: u32) -> Result<Tested> {
-        loop {
-            let failures = match self.known.get(tree) {
-                None => 0,
-                Some(t) => match &t.verdict {
-                    // Running out of time again would take as long again.
-                    Err(e)
-                        if t.failures <= reruns
-                            && e.code == "verify_failed"
-                            && e.details["timed_out"] != true =>
-                    {
-                        t.failures
-                    }
-                    _ => return Ok(t.clone()),
-                },
-            };
-            let verdict = self.run(tip, tree)?;
-            let failures = failures + u32::from(verdict.is_err());
-            let tested = Tested { verdict, failures };
-            self.known.insert(tree.to_string(), tested);
+    /// Test the changes together, and if they fail, some of their beginnings. Returns the
+    /// most that passed, and the fewest above that which failed, or all if none did.
+    fn search(&mut self, tip: &str, chosen: &[Candidate]) -> Result<(usize, usize)> {
+        let (all, jobs) = (chosen.len(), self.request.jobs);
+        if all == 1 {
+            let passed = self.test_alone(tip, &chosen[0].tree)?;
+            return Ok((usize::from(passed), 1));
         }
+        // Where one failed there are often more, so do not wait to be told.
+        let mut sizes = match self.failed {
+            true => spread(jobs - 1, all),
+            false => Vec::new(),
+        };
+        sizes.push(all);
+        // If all are known to fail, only the beginnings are of interest, which come next.
+        if !self.known.contains_key(&chosen[all - 1].tree) {
+            self.test(tip, chosen, &sizes)?;
+        }
+        if self.passes(&chosen[all - 1]) == Some(false)
+            && !chosen[..all - 1].iter().any(|c| self.passes(c).is_some())
+        {
+            self.test(tip, chosen, &spread(jobs, all))?;
+        }
+        let with = |size: &usize, result| self.passes(&chosen[size - 1]) == Some(result);
+        let passed = (1..=all).rev().find(|n| with(n, true)).unwrap_or(0);
+        let failing = (passed + 1..=all).find(|n| with(n, false)).unwrap_or(all);
+        Ok((passed, failing))
     }
 
-    fn run(&mut self, tip: &str, tree: &str) -> Result<std::result::Result<(), Error>> {
-        let commit = self.repo.as_change(tree, tip)?;
-        if self.site.left_running {
-            // It could change files during the next tests.
-            self.site = TestSite::open(self.repo, tip)?;
+    /// What is known about a candidate along with all before it.
+    fn passes(&self, candidate: &Candidate) -> Option<bool> {
+        self.known
+            .get(&candidate.tree)
+            .map(|tested| tested.verdict.is_ok())
+    }
+
+    /// Test the first `sizes` changes, each number of them at the same time as the others.
+    fn test(&mut self, tip: &str, chosen: &[Candidate], sizes: &[usize]) -> Result<()> {
+        let mut trees: Vec<&str> = Vec::new();
+        for size in sizes {
+            let tree = chosen[size - 1].tree.as_str();
+            if !self.known.contains_key(tree) && !trees.contains(&tree) {
+                trees.push(tree);
+            }
         }
-        self.site.check_out(&commit, &self.request.ws.warm)?;
-        step("checked-out");
-        let command = &self.request.command;
-        let quiet = std::mem::replace(&mut self.site.quiet, false);
-        let outcome = run_logged(
-            &self.site.path,
-            command,
-            Duration::from_secs(self.request.timeout_secs),
-            &self.repo.state.join("logs"),
-        )?;
-        self.site.quiet = quiet && outcome.quiet;
-        self.site.left_running = outcome.left_running;
-        let changed = self.site.changed_files(&commit)?;
-        Ok(judge(command, &outcome, changed, tip))
+        while self.sites.len() < trees.len() {
+            self.sites.push(TestSite::open(self.repo, tip)?);
+        }
+        let (repo, request) = (self.repo, &self.request);
+        let verdicts: Vec<Result<Verdict>> = std::thread::scope(|scope| {
+            let runs: Vec<_> = trees
+                .iter()
+                .zip(&mut self.sites)
+                .map(|(tree, site)| scope.spawn(move || run(repo, request, site, tip, tree)))
+                .collect();
+            runs.into_iter()
+                .map(|r| r.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                .collect()
+        });
+        for (tree, verdict) in trees.into_iter().zip(verdicts) {
+            self.learn(tree, verdict?);
+        }
+        Ok(())
+    }
+
+    fn learn(&mut self, tree: &str, verdict: Verdict) {
+        self.failed |= verdict.is_err();
+        let before = self.known.get(tree).map_or(0, |t| t.failures);
+        let failures = before + u32::from(verdict.is_err());
+        let tested = Tested { verdict, failures };
+        self.known.insert(tree.to_string(), tested);
+    }
+
+    /// Whether one change passes on top of the target. Failing is only believed after
+    /// `reruns` more runs, also if it was seen in an earlier batch: this is the change that
+    /// would be blamed. More of them are split instead, which tests them again anyway.
+    fn test_alone(&mut self, tip: &str, tree: &str) -> Result<bool> {
+        loop {
+            if let Some(t) = self.known.get(tree) {
+                match &t.verdict {
+                    // Running out of time again would take as long again.
+                    Err(e)
+                        if t.failures <= self.request.reruns
+                            && e.code == "verify_failed"
+                            && e.details["timed_out"] != true => {}
+                    verdict => return Ok(verdict.is_ok()),
+                }
+            }
+            let verdict = run(self.repo, &self.request, &mut self.sites[0], tip, tree)?;
+            self.learn(tree, verdict);
+        }
     }
 
     /// Commit the tested candidates and move the target to the last of them.
@@ -445,12 +521,40 @@ impl Round<'_> {
     }
 }
 
-fn judge(
-    command: &str,
-    outcome: &Outcome,
-    changed: Vec<String>,
+fn requests(candidates: Vec<Candidate>) -> Vec<Waiting> {
+    candidates.into_iter().map(|c| c.waiting).collect()
+}
+
+/// Test the files `tree` as they would be on the target.
+fn run<'a>(
+    repo: &'a Repo,
+    request: &Request,
+    site: &mut TestSite<'a>,
     tip: &str,
-) -> std::result::Result<(), Error> {
+    tree: &str,
+) -> Result<Verdict> {
+    let commit = repo.as_change(tree, tip)?;
+    if site.left_running {
+        // It could change files during the next tests.
+        *site = TestSite::open(repo, tip)?;
+    }
+    site.check_out(&commit, &request.ws.warm)?;
+    step("checked-out");
+    let command = &request.command;
+    let quiet = std::mem::replace(&mut site.quiet, false);
+    let outcome = run_logged(
+        &site.path,
+        command,
+        Duration::from_secs(request.timeout_secs),
+        &repo.state.join("logs"),
+    )?;
+    site.quiet = quiet && outcome.quiet;
+    site.left_running = outcome.left_running;
+    let changed = site.changed_files(&commit)?;
+    Ok(judge(command, &outcome, changed, tip))
+}
+
+fn judge(command: &str, outcome: &Outcome, changed: Vec<String>, tip: &str) -> Verdict {
     let details = json!({
         "command": command,
         "exit_code": outcome.exit_code,

@@ -128,6 +128,7 @@ Say once what is the same every time:
 ```sh
 fit config fit.verify "npm test"          # what `land` and `check` run
 fit config fit.warm node_modules          # what to copy to new workspaces
+fit config fit.jobs 4                     # tests `land` may run at once
 fit config fit.signoff true               # sign off your commits
 fit config fit.authorEmail me@example.com # for the commits of `pr merge`
 fit config fit.deleteBranch true          # `pr merge` deletes the branch on GitHub
@@ -166,6 +167,12 @@ a clean checkout, and moves the branch only if it passes.
 When several agents land at once, fit tests their changes together in one run. If
 that fails, it splits the group to find the change to blame, refuses that one and
 lands the rest. There is no server to run: the waiting commands do the work.
+
+Finding the change to blame takes several runs, one after another. If your tests can run
+next to themselves, without sharing a port or a database, allow more at once with
+`--jobs 4`, or `fit config fit.jobs 4`. Then a failing group is tested at several places at
+the same time, each in a checkout of its own. This uses more of the computer, and only after
+something failed. If those that land together allow different numbers, the smallest counts.
 
 Landings on different branches do not wait for each other. Their tests can run at
 the same time, so they should not need the same port or database.

@@ -227,6 +227,13 @@ class FitVerify(FitPlain):
         return ("--verify", check)
 
 
+class FitJobs(FitPlain):
+    name = "fit land --verify --jobs"
+
+    def args(self, check):
+        return ("--verify", check, "--jobs", str(self.s.opts.jobs))
+
+
 def race(opts, strategy, files, seconds):
     """All agents finish at the same moment and want to land."""
     s = Setup(opts)
@@ -258,6 +265,7 @@ def race(opts, strategy, files, seconds):
 
 def bench_land(opts):
     ways = [GitRetry, GitLock] + ([JjLock] if opts.jj else []) + [FitVerify]
+    ways += [FitJobs] if opts.jobs else []
     ways = [w for w in ways if not opts.only or opts.only in w.name]
     rows = []
     for n in opts.agents:
@@ -531,6 +539,7 @@ def main():
     p.add_argument("--jj", default=shutil.which("jj"))
     p.add_argument("--agents", type=int, nargs="+", default=[1, 5, 20])
     p.add_argument("--bad", type=int, default=0, help="changes that fail the tests (land)")
+    p.add_argument("--jobs", type=int, help="also land with this many tests at once (land)")
     p.add_argument("--only", help="strategies whose name contains this (land)")
     p.add_argument("--test-seconds", type=float, default=1)
     p.add_argument("--trials", type=int, default=12)

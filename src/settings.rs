@@ -17,7 +17,10 @@ pub const SIGNOFF: &str = "fit.signoff";
 pub const AUTHOR_EMAIL: &str = "fit.authorEmail";
 pub const DELETE_BRANCH: &str = "fit.deleteBranch";
 
-const ALL: [&str; 5] = [VERIFY, WARM, SIGNOFF, AUTHOR_EMAIL, DELETE_BRANCH];
+/// How many tests `land` may run at once.
+pub const JOBS: &str = "fit.jobs";
+
+const ALL: [&str; 6] = [VERIFY, WARM, JOBS, SIGNOFF, AUTHOR_EMAIL, DELETE_BRANCH];
 
 /// A misspelled setting would be ignored, and work would land untested.
 pub fn check_key(key: &str) -> Result<()> {
@@ -43,6 +46,20 @@ pub fn is_on(git: &Git, key: &str) -> Result<bool> {
             format!("{key} is '{value}'; it must be true or false"),
         )),
     }
+}
+
+/// How many tests may run at once. One, unless someone says that they do not get in each
+/// other's way.
+pub fn jobs(git: &Git) -> Result<usize> {
+    let Some(value) = git.config(JOBS)? else {
+        return Ok(1);
+    };
+    value.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
+        Error::new(
+            "bad_setting",
+            format!("{JOBS} is '{value}'; it must be a number from 1"),
+        )
+    })
 }
 
 /// The paths to copy: those given, or else those of the setting that exist. A setting

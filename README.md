@@ -139,12 +139,12 @@ fit drop                              # remove the workspace, keep its history
 | `save` | Save the working tree you are in, even the main one, as a safety net. |
 | `watch` | Keep saving all workspaces and the main working tree until stopped. |
 | `status [<name>]` | Show where you are, or how a workspace is doing: what changed and how far the remote is. |
-| `diff [<from>] [<to>] [<path>...]` | Show everything changed since the base, or between any two commits. `diff <name>` does it for a workspace, and `diff main <name>` compares with its files. A branch or commit called that goes first, with a note if the workspace has more. |
+| `diff [<from>] [<to>] [<path>...]` | Show everything changed since the base, or between any two commits. `diff <name>` does it for a workspace, and `diff main <name>` compares with its files. A branch or commit called that goes first, with a note if the workspace has more. `--name-only` lists the files, `--stat` counts the lines. |
 | `history [<range>] [<path>...]` | List commits, for the name of a workspace those of the branch it lands on, filtered by `--path`, `--author`, `--grep`, `--since` or `--until`. |
 | `base <commit> [<commit>]` | Print the newest commit that two branches have in common, as in `fit diff $(fit base main search) search`. |
-| `show <commit>[:<path>]` | Show a commit, or a file as it was in it. `show <commit> <path>...` shows what it changed there. `--output <file>` writes a file of any kind. |
+| `show <commit>[:<path>]` | Show a commit, or a file as it was in it. `show <commit> <path>...` shows what it changed there. `--output <file>` writes a file of any kind. `--name-only` lists the files it changed. |
 | `files [<path>...]` | List the files that are not ignored, or those `--at` a commit. |
-| `grep <pattern> [<path>...]` | Find lines in those files, now or `--at` a commit. |
+| `grep <pattern> [<path>...]` | Find lines in those files, now or `--at` a commit. `-A`, `-B` and `-C <lines>` also show what is around them, `-c` only counts. |
 | `claim <task>...` | Say what a workspace works on. Fails if another one has claimed it. Without a task, list all claims. |
 | `overlaps` | Find workspaces that edit the same files, and which would really conflict. |
 | `evolve` | Prepare [a change that ends what keeps going wrong](#getting-better), and tell later whether it did. |
@@ -157,7 +157,7 @@ fit drop                              # remove the workspace, keep its history
 | `only [<dir>...]` | Bring more directories into a workspace made with `--only`; also `--remove` and `--all`. |
 | `land` | Squash the workspace into one commit. `--verify` tests the merged result first; `--verified` accepts an earlier passing `checkpoint --verify` on the same files. |
 | `check [<branch>]` | Test a branch as it is. If it fails, find the commit that broke it, and with `--revert` take it back. |
-| `why <file>:<line>` | Show the commit, agent, model, prompt and test run behind a line. |
+| `why <file>:<line>` | Show the commit, agent, model, prompt and test run behind a line, or behind each of several: `why <file>:<first>-<last>`. |
 | `bisect --good <commit> --run <command>` | Find the commit that broke something, in a checkout of its own. |
 | `branch [<name>]` | Create a branch, `--from` any commit; also `--rename` and `--delete`. Without a name, list branches and how far they are from the remote. |
 | `switch <branch>` | Check out another branch in the main working tree. |
@@ -549,7 +549,7 @@ fit pull                                                # get the merged result
 | `release` | `list`, `show`, `create`, `upload`, `download`, `delete` |
 | `run` | `list`, `show` with the logs of failed jobs, `watch`, `rerun`, `cancel` |
 | `repo` | `show`, `create`, `fork` |
-| `api <method> <path>` | Anything else, as in `fit api GET repos/{owner}/{repo}/labels` |
+| `api [<method>] <path>` | Anything else, as in `fit api repos/{owner}/{repo}/labels`. Without a method it is GET. |
 
 - `api` prints JSON, or text such as the log of a job:
   `fit api GET repos/{owner}/{repo}/actions/jobs/<job>/logs`. Anything else, such as a zip,
@@ -563,8 +563,9 @@ fit pull                                                # get the merged result
 - Name a pull request by its number, its URL or its branch.
 - `pr merge` only merges the commit that it looked at, so not one that was pushed in
   the same moment. To fix the commit yourself, use `--at`.
-- `pr checks` exits with 4 if a check failed, and shows the end of the log of up to three failed jobs
-  of GitHub Actions. It exits with 1 and `no_checks` if there are
+- `pr checks` exits with 4 if a check failed, and shows what failed in the log of up to three failed
+  jobs of GitHub Actions. Given several, as in `fit pr checks 12 13 --watch`, it waits for all of them
+  at once, and shows one log of each. It exits with 1 and `no_checks` if there are
   none: that nothing failed does not mean that something was tested. While some are
   still running, `--watch` waits, and without it the `state` is `pending`.
 - `run watch <run>` waits for one run, such as that of a release, and then shows it. It exits

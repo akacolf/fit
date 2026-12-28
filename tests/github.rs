@@ -751,6 +751,46 @@ fn anything_else_can_be_asked_for() {
 }
 
 #[test]
+fn api_looks_unless_told_otherwise() {
+    let s = Sandbox::new();
+    s.answer("GET repos/o/n/labels", 200, json!([{ "name": "bug" }]));
+    let out = s.fit(&["api", "repos/{owner}/{repo}/labels"]);
+    assert_eq!(out["response"][0]["name"], "bug");
+    // What to do with data is not guessed, and a method alone is no path.
+    s.err(
+        &["api", "repos/o/n/labels", "--data", "{}"],
+        "bad_arguments",
+    );
+    s.err(&["api", "post"], "bad_arguments");
+    assert_eq!(s.sent().len(), 0);
+}
+
+#[test]
+fn api_says_what_it_did_not_find() {
+    let s = Sandbox::new();
+    let said = |path: &str| {
+        let e = s.err(&["api", "GET", path], "not_found")["error"].clone();
+        let message = e["message"].as_str().unwrap().to_string();
+        assert!(!message.contains("is it in"), "{message}");
+        (message, e["details"]["use"].clone())
+    };
+    let (message, meant) = said("repos/x/y/nothing");
+    assert!(message.contains("at repos/x/y/nothing"), "{message}");
+    assert_eq!(meant, Value::Null);
+    for (typed, right) in [
+        ("pulls/7", "repos/{owner}/{repo}/pulls/7"),
+        ("/labels?page=2", "repos/{owner}/{repo}/labels?page=2"),
+        ("o/n/labels", "repos/o/n/labels"),
+        ("{owner}/{repo}", "repos/o/n"),
+    ] {
+        let (message, meant) = said(typed);
+        assert_eq!(meant, right);
+        let way = format!("fit api GET {right}");
+        assert!(message.contains(&way), "{message}");
+    }
+}
+
+#[test]
 fn answers_that_are_not_json_can_be_had_too() {
     let s = Sandbox::new();
     let answer = |name: &str, bytes: &[u8]| {
@@ -1316,5 +1356,39 @@ fn failed_checks_show_what_failed() {
             .as_str()
             .unwrap()
             .contains("test: no log")
+    );
+}
+
+#[test]
+fn several_pull_requests_are_checked_at_once() {
+    let s = Sandbox::new();
+    let commits = ["a".repeat(40), "b".repeat(40), "c".repeat(40)];
+    for (number, commit) in (7..).zip(&commits) {
+        let mut one = pull(number, "x");
+        one["head"]["sha"] = commit.as_str().into();
+        s.answer(&format!("GET repos/o/n/pulls/{number}"), 200, one);
+        s.checked(commit, "success");
+    }
+    let out = s.fit(&["pr", "checks", "7", "8", "7", "--watch"]);
+    assert_eq!(out["state"], "passed");
+    let numbers = |rows: &Value| -> Vec<Value> {
+        let rows = rows.as_array().unwrap();
+        rows.iter().map(|row| row["number"].clone()).collect()
+    };
+    assert_eq!(numbers(&out["pull_requests"]), [7, 8]);
+
+    // One that failed counts, and the others are still there.
+    s.checked(&commits[1], "failure");
+    let (code, out) = s.raw(&["pr", "checks", "7", "8", "9", "--watch"]);
+    assert_eq!((code, &out["error"]["code"]), (4, &"checks_failed".into()));
+    let rows = &out["error"]["details"]["pull_requests"];
+    assert_eq!(numbers(rows), [7, 8, 9]);
+    let states: Vec<&Value> = (0..3).map(|i| &rows[i]["state"]).collect();
+    assert_eq!(states, ["passed", "failed", "passed"]);
+    let said = out["error"]["message"].as_str().unwrap();
+    assert!(said.contains("#7 passed\n"), "{said}");
+    assert!(
+        said.contains("#8 at bbbbbbbbbb has failed checks"),
+        "{said}"
     );
 }

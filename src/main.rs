@@ -401,6 +401,9 @@ enum Cmd {
         /// Only count the lines
         #[arg(long)]
         stat: bool,
+        /// Only list the files that changed
+        #[arg(long, conflicts_with_all = ["stat", "all"])]
+        name_only: bool,
         /// Unless in a terminal, long files are left out: show them too
         #[arg(long)]
         all: bool,
@@ -454,11 +457,15 @@ enum Cmd {
         /// Only count the lines
         #[arg(long)]
         stat: bool,
+        /// Only list the files that changed
+        #[arg(long, conflicts_with_all = ["stat", "all"])]
+        name_only: bool,
         /// Unless in a terminal, long files are left out: show them too
         #[arg(long)]
         all: bool,
         /// Write the file here, of any size and kind, instead of showing it
-        #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "more", "paths", "stat"])]
+        #[arg(long, value_name = "FILE",
+              conflicts_with_all = ["all", "more", "name_only", "paths", "stat"])]
         output: Option<PathBuf>,
     },
     /// Make the changes of a commit again, in a workspace
@@ -573,6 +580,7 @@ enum Cmd {
     },
     /// Show the agent, prompt and test run behind a line
     Why {
+        /// Or several lines, as in src/main.rs:42-50
         #[arg(value_name = "FILE:LINE", value_parser = names::Name)]
         spot: String,
     },
@@ -736,6 +744,18 @@ Settings of fit, which options override:
         /// Only show the names of the files
         #[arg(short = 'l', long)]
         names: bool,
+        /// Only show how many lines match in each file
+        #[arg(short, long, conflicts_with = "names")]
+        count: bool,
+        /// Also show this many lines after each match
+        #[arg(short = 'A', long, value_name = "LINES", conflicts_with_all = ["names", "count"])]
+        after_context: Option<usize>,
+        /// Also show this many lines before each match
+        #[arg(short = 'B', long, value_name = "LINES", conflicts_with_all = ["names", "count"])]
+        before_context: Option<usize>,
+        /// Also show this many lines on both sides
+        #[arg(short = 'C', long, value_name = "LINES", conflicts_with_all = ["names", "count"])]
+        context: Option<usize>,
     },
     /// Make the repository smaller and faster; never deletes what could be wanted back
     Gc,
@@ -760,9 +780,10 @@ Settings of fit, which options override:
     /// Repositories on GitHub
     Repo(github::repos::Repos),
     /// Ask GitHub for anything else
+    #[command(allow_missing_positional = true)]
     Api {
-        /// GET, POST, PUT, PATCH or DELETE
-        method: String,
+        /// GET, POST, PUT, PATCH or DELETE [default: GET]
+        method: Option<String>,
         /// As in repos/{owner}/{repo}/labels, where the braces are filled in; or graphql
         path: String,
         /// JSON to send, or @<file>, or @- for standard input
@@ -1010,7 +1031,14 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
         } => {
             let repo = maybe_repo()?;
             let (data, output) = (data.as_deref(), output.as_deref());
-            return github::api(repo.as_ref(), &which, &method, &path, data, output);
+            return github::api(
+                repo.as_ref(),
+                &which,
+                method.as_deref(),
+                &path,
+                data,
+                output,
+            );
         }
         other => other,
     };
@@ -1143,6 +1171,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             mut place,
             mut paths,
             stat,
+            name_only,
             all,
         } => {
             let typed = from.into_iter().chain(to).chain(more).collect();
@@ -1162,6 +1191,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                     to,
                     paths,
                     stat,
+                    name_only,
                     all,
                 },
             )
@@ -1198,13 +1228,20 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             more,
             mut paths,
             stat,
+            name_only,
             all,
             output,
         } => {
             inspect::without_paths(&repo, more, 0, &mut paths)?;
+            let part = inspect::Part {
+                paths,
+                stat,
+                name_only,
+                all,
+            };
             match output {
                 Some(file) => inspect::write_file(&repo, &cwd, &what, &file),
-                None => inspect::show(&repo, &what, inspect::Part { paths, stat, all }),
+                None => inspect::show(&repo, &what, part),
             }
         }
         Cmd::Commit {
@@ -1237,6 +1274,10 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             at,
             ignore_case,
             names,
+            count,
+            after_context,
+            before_context,
+            context,
         } => search::grep(
             &repo,
             search::Grep {
@@ -1245,6 +1286,9 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 paths,
                 ignore_case,
                 names,
+                count,
+                before: before_context.or(context).unwrap_or(0),
+                after: after_context.or(context).unwrap_or(0),
             },
         ),
         Cmd::Gc => gc::run(&repo),

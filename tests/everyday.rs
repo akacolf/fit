@@ -171,8 +171,13 @@ fn status_tells_where_you_are() {
         { "path": "b.txt", "status": "deleted" }, { "path": "new.txt", "status": "added" },
     ]);
     assert_eq!(out["changes"], changes);
+    assert_eq!(out["recent"][0]["id"], out["head"]);
+    assert_eq!(out["workspaces"], json!([]));
 
     let ws = s.spawn("one");
+    fit(&ws, &["claim", "issue 12"]);
+    let expected = json!([{ "name": "one", "target": "main", "claims": ["issue 12"] }]);
+    assert_eq!(fit(&s.repo, &["status"])["workspaces"], expected);
     commit(&s.repo, "d.txt", "d\n");
     write(&ws, "a.txt", "x\n");
     let out = fit(&ws, &["status"]);
@@ -1072,7 +1077,7 @@ fn options_of_git_that_change_nothing_are_accepted_by_what_only_looks() {
     for typed in [
         "status -uno",
         "status -s --porcelain",
-        "grep -n -c Bee",
+        "grep -n --frob Bee",
         "commit -a -m x",
     ] {
         let args: Vec<&str> = typed.split(' ').collect();
@@ -1848,6 +1853,53 @@ fn files_and_lines_can_be_found() {
     assert_eq!(out["matches"].as_array().unwrap().len(), 200);
 }
 
+#[test]
+fn lines_around_matches_can_be_seen_and_matches_counted() {
+    let s = Sandbox::new();
+    write(&s.repo, "x", "1\n2 hit\n3\n4\n5\n6\n7 hit\n8 hit\n9\n");
+    write(&s.repo, "y", "hit\n");
+    let text = |line: &str| {
+        let args: Vec<&str> = line.split(' ').collect();
+        let out = command(&s.repo, &args).output().unwrap();
+        assert!(out.status.success(), "fit {line}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Lines between matches are shown once, and a gap is marked.
+    assert_eq!(
+        text("grep -C1 hit"),
+        "x-1-1\nx:2:2 hit\nx-3-3\n--\nx-6-6\nx:7:7 hit\nx:8:8 hit\nx-9-9\n--\ny:1:hit\n"
+    );
+    assert_eq!(text("grep -A 1 2 x"), "x:2:2 hit\nx-3-3\n");
+    assert_eq!(text("grep -B 1 2 x"), "x-1-1\nx:2:2 hit\n");
+    assert_eq!(text("grep -A 1 1 x"), "x:1:1\nx-2-2 hit\n");
+    // The option for one side goes before the one for both.
+    assert_eq!(text("grep -C 1 -A 0 2 x"), "x-1-1\nx:2:2 hit\n");
+    assert_eq!(text("grep -c hit"), "x:3\ny:1\n");
+    assert_eq!(text("grep hit y"), "y:1:hit\n");
+
+    let out = fit(&s.repo, &["grep", "-A1", "2", "x"]);
+    assert_eq!(out["count"], 1);
+    assert_eq!(
+        out["matches"],
+        json!([
+            { "path": "x", "line": 2, "text": "2 hit", "match": true },
+            { "path": "x", "line": 3, "text": "3", "match": false },
+        ])
+    );
+    let out = fit(&s.repo, &["grep", "-c", "hit"]);
+    assert_eq!(out["count"], 4);
+    assert_eq!(out["files"][0], json!({ "path": "x", "count": 3 }));
+
+    // The limit is about all lines, and what was left out are matches.
+    write(&s.repo, "z", &"same\nother\n".repeat(150));
+    let out = fit(&s.repo, &["grep", "-A1", "same", "z"]);
+    assert_eq!(out["matches"].as_array().unwrap().len(), 200);
+    assert_eq!(
+        (&out["count"], &out["truncated"]),
+        (&json!(150), &json!(true))
+    );
+}
+
 /// Old tools wrote directories with permissions, as in `40755`.
 #[test]
 fn directories_with_permissions_are_directories() {
@@ -2201,6 +2253,37 @@ fn what_agents_try_first_works() {
     assert!(counted.contains("b.txt") && counted.contains("dir/x.txt"));
     assert_eq!(stat["commit"]["patch"], Value::Null);
     fit_err(&s.repo, &["show", "main:b.txt", "--stat"], "bad_arguments");
+
+    // Nothing but the names, to use in other commands.
+    let text = |line: &str| {
+        let args: Vec<&str> = line.split(' ').collect();
+        let out = command(&s.repo, &args).output().unwrap();
+        assert!(out.status.success(), "fit {line}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(text("show --name-only main"), "b.txt\ndir/x.txt\n");
+    assert_eq!(text("show main --name-only --path dir"), "dir/x.txt\n");
+    assert_eq!(text("diff --name-only main~1 main"), "b.txt\ndir/x.txt\n");
+    assert_eq!(text("diff --name-only main main"), "");
+    let names = fit(&s.repo, &["show", "main", "--name-only"]);
+    assert_eq!(names["commit"]["files"][0]["status"], "modified");
+    assert_eq!(names["commit"]["files"][1]["status"], "added");
+    assert_eq!(names["commit"]["patch"], Value::Null);
+    let names = fit(&s.repo, &["diff", "main~1", "main", "--name-only"]);
+    assert_eq!(names["files"], json!(["b.txt", "dir/x.txt"]));
+    assert_eq!(names["patch"], Value::Null);
+    fit_err(
+        &s.repo,
+        &["show", "main:b.txt", "--name-only"],
+        "bad_arguments",
+    );
+    // In a workspace, with a file that is not saved yet.
+    let ws = s.spawn("names");
+    write(&ws, "new.txt", "new\n");
+    assert_eq!(
+        fit(&ws, &["diff", "--name-only"])["files"],
+        json!(["new.txt"])
+    );
 
     let at = fit(&s.repo, &["files", "--at", "main~1"]);
     assert_eq!(fit(&s.repo, &["files", "main~1"])["files"], at["files"]);

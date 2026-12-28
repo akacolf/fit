@@ -102,11 +102,69 @@ pub fn log_of(hub: &Hub, job: &Value) -> Result<String> {
 
 /// The last lines up to the error that ended a job, without the time before each. What comes
 /// after that error is only GitHub cleaning up.
+///
+/// Many test runners go on after a failure. If those lines are too late to show the first one,
+/// most of the room goes to the places that look like failures instead.
 pub fn end_of(log: &str, most: usize) -> String {
     let lines: Vec<&str> = log.lines().map(without_time).collect();
     let error = lines.iter().rposition(|line| line.starts_with("##[error]"));
     let end = error.map_or(lines.len(), |at| at + 1);
-    lines[end.saturating_sub(most)..end].join("\n")
+    let lines = &lines[..end];
+    let tail = end.saturating_sub(most);
+    let failures: Vec<usize> = (0..end).filter(|at| tells_of_failure(lines[*at])).collect();
+    if failures.first().is_none_or(|first| *first >= tail) {
+        return lines[tail..].join("\n");
+    }
+
+    let last = end.saturating_sub(END);
+    let mut room = most.saturating_sub(END);
+    let mut wanted = vec![false; end];
+    wanted[last..].fill(true);
+    'all: for at in failures {
+        let before = at.saturating_sub(BEFORE);
+        let near = wanted[..last].iter_mut().take(at + AFTER + 1).skip(before);
+        for wanted in near.filter(|wanted| !**wanted) {
+            if room == 0 {
+                break 'all;
+            }
+            *wanted = true;
+            room -= 1;
+        }
+    }
+    let mut shown = Vec::new();
+    let mut next = 0;
+    for at in (0..end).filter(|at| wanted[*at]) {
+        if at > next {
+            shown.push("[...]");
+        }
+        shown.push(lines[at]);
+        next = at + 1;
+    }
+    shown.join("\n")
+}
+
+/// How many lines to show before and after one that tells of a failure, and at the end.
+const BEFORE: usize = 1;
+const AFTER: usize = 6;
+const END: usize = 4;
+
+/// Whether a line looks like what compilers and test runners print about a failure.
+fn tells_of_failure(line: &str) -> bool {
+    let line = line.trim_start().trim_start_matches("##[error]");
+    [
+        "error:", "error[", "Error:", "FAIL ", "FAIL:", "FAILED ", "--- FAIL",
+    ]
+    .iter()
+    .any(|start| line.starts_with(start))
+        || [
+            "panicked at ",
+            "... FAILED",
+            ": error: ",
+            ": error TS",
+            "AssertionError",
+        ]
+        .iter()
+        .any(|part| line.contains(part))
 }
 
 /// GitHub begins each line like this: `2026-12-28T19:07:01.1234567Z `.
@@ -262,5 +320,47 @@ pub fn run(repo: Option<&Repo>, args: Run) -> Result<Report> {
                 format!("asked GitHub to stop run {run}"),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_long_before_the_end_is_shown() {
+        let passed = |n: usize| {
+            (0..n)
+                .map(|i| format!("test t{i} ... ok\n"))
+                .collect::<String>()
+        };
+        let failure = "thread 'x' panicked at src/x.rs:1:2:\nleft: 1\nright: 2\n";
+        let end = "error: 1 target failed:\n    `--bin fit`\n##[error]Process completed\n";
+        let log = format!("{}{failure}{}{end}Cleaning up\n", passed(300), passed(300));
+        let shown = end_of(&log, 40);
+        assert!(
+            shown.starts_with("[...]\ntest t299 ... ok\nthread 'x' panicked"),
+            "{shown}"
+        );
+        assert!(shown.contains("left: 1\nright: 2\n"), "{shown}");
+        assert!(
+            shown.ends_with("`--bin fit`\n##[error]Process completed"),
+            "{shown}"
+        );
+        assert!(shown.lines().count() <= 42, "{shown}");
+
+        // What the last lines show already is not cut up.
+        let log = format!("{}{failure}{}{end}", passed(300), passed(5));
+        let shown = end_of(&log, 40);
+        assert_eq!(shown.lines().count(), 40);
+        assert!(
+            !shown.contains("[...]") && shown.contains("right: 2"),
+            "{shown}"
+        );
+
+        // However much fails, there is a limit.
+        let shown = end_of(&format!("{}{end}", failure.repeat(500)), 40);
+        assert!(shown.lines().count() <= 42, "{shown}");
+        assert!(shown.ends_with("##[error]Process completed"), "{shown}");
     }
 }

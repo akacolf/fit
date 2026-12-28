@@ -48,7 +48,7 @@ If fit says that a newer version is available, tell the user. Run `fit update` w
 ## A change from beginning to end
 
 ```sh
-fit status                              # where am I, what changed?
+fit status                              # where am I, what changed, who else works here?
 fit start login                         # new branch `login`, and a workspace that lands on it
 cd ../<repo>.fit/login                  # edit files here, with your usual tools
 fit checkpoint -m "form works"          # after each step that works
@@ -81,12 +81,13 @@ fit deliver -m "Add login form" --merge # then merge and pull: only when asked t
 fit deliver --landed                    # go on after a failure, or with what landed before
 ```
 
-It takes the options of `land` and of `pr open`. If the checks fail, repair the change and run it
+Do not ask for the checks again and again: `deliver` and `--watch` wait, and `fit pr checks 12 13 --watch`
+waits for several at once. `deliver` takes the options of `land` and of `pr open`. If the checks fail, repair the change and run it
 again. With `--merge --drop` it also deletes the branch and this workspace. The steps one by one:
 
 ```sh
 fit pr open login --title "Add login form" --body "What and why"   # pushes too
-fit pr checks login --watch             # waits; exits with 4 if a check failed
+fit pr checks login --watch             # waits; exits with 4 if a check failed; takes several
 fit pr comments login --unresolved      # what reviewers want
 fit pr merge login --delete-branch      # only when asked to
 fit pull main                           # then get the merged result
@@ -128,8 +129,8 @@ Leave workspaces that are not yours alone, and do not use `fit drop --landed` or
 fit history main --limit 10             # commits; also --path, --author, --grep, --since
 fit show <commit>                       # or <commit>:<path> for a file as it was
 fit diff main login                     # between two branches or commits
-fit why src/app.ts:40                   # who changed this line, when and why
-fit grep "TODO"                         # find lines; fit files lists the files
+fit why src/app.ts:40                   # who changed this line, when and why; or :40-55
+fit grep "TODO" -C 3                    # find lines, with 3 around each; fit files lists the files
 ```
 
 ## When something went wrong

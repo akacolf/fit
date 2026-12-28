@@ -1,5 +1,6 @@
 //! Looking at the repository: where you are, and what is in its history.
 
+use crate::claims;
 use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
 use crate::files;
@@ -28,6 +29,11 @@ fn as_rows(changes: &[(String, String)]) -> Vec<Value> {
             json!({ "path": path, "status": status })
         })
         .collect()
+}
+
+/// Only the paths, to print one on each line for use in other commands.
+fn names_of(changes: Vec<(String, String)>) -> Vec<String> {
+    changes.into_iter().map(|(_, path)| path).collect()
 }
 
 fn list_changes(rows: &[Value]) -> String {
@@ -101,13 +107,77 @@ pub fn status(repo: &Repo, ws: Option<Workspace>) -> Result<Report> {
     if rows.is_empty() {
         text += "no changes\n";
     }
+    let recent = recent(here, head.as_deref())?;
+    if !recent.is_empty() {
+        text += "newest commits:\n";
+    }
+    for commit in &recent {
+        let id = commit["id"].as_str().unwrap_or_default();
+        text += &format!("  {}  {}\n", short(id), subject(commit));
+    }
+    let (workspaces, lines) = who_is_here(repo)?;
+    text += &lines;
     report(
         json!({
             "workspace": null, "branch": branch, "head": head, "remote": remote,
-            "changes": rows, "in_progress": busy,
+            "changes": rows, "in_progress": busy, "recent": recent, "workspaces": workspaces,
         }),
         text,
     )
+}
+
+/// How many commits and workspaces `status` names. It is to say where one is, not everything.
+const RECENT: usize = 3;
+const WORKSPACES: usize = 10;
+
+fn recent(here: &Git, head: Option<&str>) -> Result<Vec<Value>> {
+    let Some(head) = head else {
+        return Ok(Vec::new());
+    };
+    let wanted = history::Wanted {
+        limit: RECENT,
+        paths: Vec::new(),
+        author: None,
+        grep: None,
+        since: None,
+        until: None,
+    };
+    here.with(|r| {
+        let found = history::find(r, head, &wanted)?;
+        let row = |id: &store::Oid| {
+            let commit = history::describe(r, &id.to_string())?;
+            Ok(json!({ "id": commit["id"], "message": commit["message"] }))
+        };
+        found.iter().map(row).collect()
+    })
+}
+
+/// The workspaces and what they claim. Unlike `list`, this does not look at their files, which
+/// takes longer.
+fn who_is_here(repo: &Repo) -> Result<(Vec<Value>, String)> {
+    let all = repo.workspaces()?;
+    if all.is_empty() {
+        return Ok((Vec::new(), String::new()));
+    }
+    let claims = claims::all(repo)?;
+    let mut text = "workspaces:\n".to_string();
+    let mut rows = Vec::new();
+    for (i, ws) in all.iter().enumerate() {
+        let of_this = claims.iter().filter(|c| c.workspace == ws.name);
+        let claimed: Vec<&str> = of_this.map(|c| c.task.as_str()).collect();
+        if i < WORKSPACES {
+            text += &format!("  {}, lands on {}", ws.name, ws.target);
+            if !claimed.is_empty() {
+                text += &format!("  (claimed: {})", claimed.join(", "));
+            }
+            text.push('\n');
+        }
+        rows.push(json!({ "name": ws.name, "target": ws.target, "claims": claimed }));
+    }
+    if all.len() > WORKSPACES {
+        text += &format!("  and {} more: fit list\n", all.len() - WORKSPACES);
+    }
+    Ok((rows, text))
 }
 
 /// The files that differ from the newest commit, each with a letter for how.
@@ -420,11 +490,18 @@ pub struct Part {
     pub paths: Vec<String>,
     /// Only count the lines.
     pub stat: bool,
+    /// Only list the files.
+    pub name_only: bool,
     pub all: bool,
 }
 
 pub fn show(repo: &Repo, what: &str, part: Part) -> Result<Report> {
-    let Part { paths, stat, all } = part;
+    let Part {
+        paths,
+        stat,
+        name_only,
+        all,
+    } = part;
     let here = repo.git_here();
     not_an_option(what)?;
     // A search such as `HEAD^{/fix: x}` or `:/text` has a colon of its own.
@@ -435,10 +512,12 @@ pub fn show(repo: &Repo, what: &str, part: Part) -> Result<Report> {
             .map(|(rest, path)| (&what[..braces + rest.len()], path))
             .filter(|(rev, _)| !rev.is_empty())
             .ok_or_else(|| Error::new("unknown_revision", format!("no such commit: {what}")))?;
-        if stat || !paths.is_empty() {
+        if stat || name_only || !paths.is_empty() {
             return Err(Error::new(
                 "bad_arguments",
-                format!("--stat and --path are about the changes of a commit: fit show {rev}"),
+                format!(
+                    "--stat, --name-only and --path are about the changes of a commit: fit show {rev}"
+                ),
             ));
         }
         return show_file(here, rev, path.trim_end_matches('/'));
@@ -450,6 +529,9 @@ pub fn show(repo: &Repo, what: &str, part: Part) -> Result<Report> {
     let files = here.compare(&before, &id, &paths, false, letters)?;
     let nothing = files.is_empty() && !paths.is_empty();
     commit["files"] = as_rows(&files).into();
+    if name_only {
+        return report(json!({ "commit": commit }), names_of(files).join("\n"));
+    }
     let mut omitted = Vec::new();
     let shown;
     if stat {
@@ -551,6 +633,7 @@ pub struct Diff {
     pub to: Option<String>,
     pub paths: Vec<String>,
     pub stat: bool,
+    pub name_only: bool,
     pub all: bool,
 }
 
@@ -629,13 +712,15 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
     let files = repo
         .git
         .compare(ends.0, ends.1, &args.paths, false, letters)?;
-    let files: Vec<String> = files.into_iter().map(|(_, path)| path).collect();
-    let mut facts = json!({ "base": base, "files": files });
+    let files = names_of(files);
+    let mut facts = json!({ "base": base, "files": &files });
     if !notes.is_empty() {
         facts["notes"] = notes.into();
     }
     let shown;
-    if args.stat {
+    if args.name_only {
+        shown = files.join("\n");
+    } else if args.stat {
         shown = repo
             .git
             .compare(ends.0, ends.1, &args.paths, true, crate::git::stat)?;

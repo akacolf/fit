@@ -3882,3 +3882,55 @@ fn what_came_of_commands_is_recorded_without_what_was_typed() {
     fit(&s.repo, &["status"]);
     assert_eq!(journal(&s).len(), before);
 }
+
+/// Put back the time of everything that was recorded, as if it had happened earlier.
+fn age_journal(s: &Sandbox, secs: u64) {
+    let mut events = journal(s);
+    for event in &mut events {
+        event["at_unix"] = (event["at_unix"].as_u64().unwrap() - secs).into();
+    }
+    let lines: Vec<String> = events.iter().map(|e| format!("{e}\n")).collect();
+    fs::write(s.repo.join(".git/fit/journal.jsonl"), lines.concat()).unwrap();
+}
+
+#[test]
+fn what_keeps_going_wrong_is_found_and_told_once() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    for time in 1..=3 {
+        fit_raw(&ws, &["diff", "--zoom"]);
+        fit_raw(&ws, &["diff", "--zoom"]);
+        write(&ws, "n.txt", &format!("{time}"));
+        let landed = fit(&ws, &["land", "-m", "x"]);
+        let id = match time {
+            3 => Value::from("option:diff --zoom"),
+            _ => Value::Null,
+        };
+        assert_eq!(landed["noticed"]["id"], id, "{landed}");
+        age_journal(&s, 3600);
+    }
+    write(&ws, "n.txt", "again");
+    let again = fit(&ws, &["land", "-m", "x"]);
+    assert_eq!(again["noticed"], Value::Null);
+
+    let retro = fit(&s.repo, &["retro"]);
+    let found = &retro["findings"][0];
+    assert_eq!(found["id"], "option:diff --zoom");
+    assert_eq!(found["occasions"], 3);
+    assert_eq!(found["times"], 6);
+    assert_eq!(found["about"], "fit");
+    assert_eq!(retro["effort"]["landed"], 4);
+    assert_eq!(retro["unused"], Value::Null);
+
+    // Together with another repository, once is enough to make it more.
+    let other = Sandbox::new();
+    fit(&other.repo, &["status"]);
+    fit_raw(&other.repo, &["diff", "--zoom"]);
+    let dir = other.repo.to_str().unwrap();
+    let both = fit(&s.repo, &["retro", "--in", dir]);
+    assert_eq!(both["findings"][0]["occasions"], 4, "{both}");
+    assert_eq!(
+        fit(&other.repo, &["retro"])["findings"],
+        serde_json::json!([])
+    );
+}

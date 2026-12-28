@@ -5,6 +5,8 @@
 #
 # FIT_VERSION       version to install, such as 0.3.0 (default: the latest release)
 # FIT_INSTALL_DIR   where to put the binary (default: ~/.local/bin)
+# FIT_AGENTS        no: do not teach the coding agents on this computer to use fit
+#                   refresh: only bring up to date what they were taught before
 
 set -eu
 
@@ -78,6 +80,19 @@ check_path() {
     fi
 }
 
+# Give the coding agents on this computer a skill about fit. It is no reason to fail if this
+# does not work: fit itself is installed.
+teach_agents() {
+    case "${FIT_AGENTS:-add}" in
+        no) return ;;
+        refresh) how=refresh ;;
+        *) how=add ;;
+    esac
+    # Versions before 0.13.0 cannot do this.
+    "$dir/fit" agents --help >/dev/null 2>&1 || return 0
+    "$dir/fit" agents "$how" || echo "To try this again: fit agents $how"
+}
+
 # Everything runs from here, so a script cut off mid-download does nothing.
 main() {
     command -v curl >/dev/null 2>&1 || fail "need curl"
@@ -115,6 +130,7 @@ main() {
 
     echo "Installed $("$dir/fit" --version) to $dir/fit"
     check_path
+    teach_agents
 }
 
 main

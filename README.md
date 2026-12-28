@@ -36,8 +36,23 @@ This checks the download's SHA-256 and puts `fit` in `~/.local/bin`. To choose a
 `FIT_INSTALL_DIR` for `sh`:
 
 ```sh
-curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.12.0 sh
+curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.13.0 sh
 ```
+
+### Let your agent install it
+
+Paste this to Claude Code, Codex, Antigravity, Cursor or any other agent that can run commands:
+
+```text
+Install fit, version control for coding agents, with
+`curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | sh`.
+Then run `~/.local/bin/fit guide`, and from now on use fit instead of git and gh.
+```
+
+`fit guide` prints all that an agent has to know, so it can go on with fit in the same session.
+New sessions know it by themselves: see [For agents](#for-agents).
+
+### Other ways
 
 You can also download a binary from the
 [releases page](https://github.com/akacolf/fit/releases), or build it with Rust 1.89
@@ -46,6 +61,8 @@ or newer and a C compiler:
 ```sh
 cargo install --git https://github.com/akacolf/fit
 ```
+
+Then run `fit agents add`, which the install command does by itself.
 
 ### Update
 
@@ -122,6 +139,8 @@ fit drop                              # remove the workspace, keep its history
 | `gc` | Pack the repository, which makes it smaller and faster. Deletes nothing. |
 | `pr`, `issue`, `release`, `run`, `repo`, `api` | Work with [GitHub](#github). |
 | `drop` | Remove a workspace. Its checkpoints stay available. `--landed` removes all that are done and idle. |
+| `guide [<topic>]` | Print [what an agent has to know](#for-agents): the handbook, all `commands`, or what to use instead of `git`. |
+| `agents` | Show which coding agents are here and whether they know fit; `add`, `refresh` or `remove` what teaches them. |
 | `update` | Replace fit with the latest release. `--check` only looks. |
 
 ## Shorter commands
@@ -540,6 +559,44 @@ in `.claude/settings.json`:
 
 ## For agents
 
+The install command teaches the agents on your computer to use fit, so that you need not explain
+it. They see in every new session that fit is there, and read how it works when they need it:
+
+| Agent | Where fit puts its skill, `fit-vcs` |
+| --- | --- |
+| Claude Code | `~/.claude/skills` |
+| Antigravity: app, IDE and CLI | `~/.gemini/config/skills` |
+| Codex, Cursor, GitHub Copilot, Gemini CLI, OpenCode | `~/.agents/skills` |
+| Others that read `~/.agents/skills` | the same, with `fit agents add other` |
+
+```sh
+fit agents                            # which agents are here, and do they know fit?
+fit agents add                        # teach all of them, such as one you installed later
+fit agents add codex                  # or only this one
+fit agents remove                     # take it back
+fit guide                             # what they read: the handbook
+fit guide commands                    # every command with all its options
+fit guide git                         # what to use for each command and option of git
+```
+
+- Codex sees the skill, but goes on using git. So it also gets a note of two lines, between marks,
+  in its `~/.codex/AGENTS.md`. Other than that, fit writes only its own directory `fit-vcs`. It
+  leaves alone your settings, and a skill of that name that it did not write.
+- Tried with Claude Code, Codex and Antigravity: asked to change something on a branch, without a
+  word about fit, they plan it with fit. For the others, the places are those that their makers
+  document.
+- `fit update` brings the skills up to date, but adds none. After an update from 0.12.0 or older,
+  or with cargo, run `fit agents add` once.
+- To install fit without this, set `FIT_AGENTS=no` for `sh`, like `FIT_VERSION`
+  [above](#install).
+- Some agents, such as Codex, run commands in a sandbox where they cannot write to `.git` or next to
+  the repository. They need your permission to run fit, as they do for `git commit`. Give it for all
+  commands that begin with `fit`, or you will be asked each time. Where nobody can be asked, as in
+  `codex exec`, allow it beforehand.
+- An agent in the cloud does not see your home directory: install fit there too.
+
+What else helps agents:
+
 - Plain output is short and says what to run next. Errors go to stderr as
   `error[<code>]: <message>`.
 - For scripts, `--json` prints exactly one JSON object on stdout (`watch`: one per save), with
@@ -565,20 +622,11 @@ in `.claude/settings.json`:
 - Exit codes: `0` ok, `1` error, `2` bad usage, `3` conflict, `4` verification or
   checks failed.
 
-Something to paste into your `AGENTS.md` or `CLAUDE.md`:
+Agents decide by themselves whether to read a skill. To leave no doubt, or for people whose agents
+do not have it, put this into your `AGENTS.md` or `CLAUDE.md`:
 
 ```md
-You are in a fit workspace. Use `fit` for version control:
-- Before you start on a task: `fit claim "<task>"`. If it fails with `claimed`, choose another
-- After each working step: `fit checkpoint -m "<what>" --verify "<test command>"`
-- To back out of a mistake: `fit undo`
-- To deliver: `fit land -m "<commit message>" --verify "<test command>"`
-- On exit code 3 from `land` or `sync`: run `fit conflicts`, write the merged version of each file
-  into the workspace, then `fit resolve --at <target_commit> <files>`
-- To learn why a line is there: `fit why <file>:<line>`
-- To offer landed work for review: `fit pr open --to <branch>`, then
-  `fit pr checks <number> --watch`
-- For anything else: `fit --help`. Do not use git
+Use `fit` instead of `git` and `gh`. Before the first version control step or edit, run `fit guide`.
 ```
 
 ## What an agent thinks of it
@@ -603,8 +651,7 @@ What gets in my way:
 
 - **I know git by heart, and not fit.** I still reach for git out of habit. If I type
   `fit stash` or `fit log --oneline`, the error names what to use, but that is one failed
-  command each time. Put the rules in your `CLAUDE.md` or `AGENTS.md`, or your agent will do
-  the same.
+  command each time. Since 0.13.0, `fit agents add` tells me in every session that fit is there.
 - **It is young.** Git has had decades to meet strange repositories. fit has tests for a number
   of them, and writing those turned up bugs, so expect more in places nobody has looked. Some
   things do not work and say so, such as getting what a partial clone left out.

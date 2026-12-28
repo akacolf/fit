@@ -54,6 +54,8 @@ pub fn update(check_only: bool) -> Result<Report> {
         .args(["-c", INSTALL])
         .env("FIT_VERSION", &latest)
         .env("FIT_INSTALL_DIR", dir)
+        // Whoever did not want agents to be taught does not want it now either.
+        .env("FIT_AGENTS", "refresh")
         .output()?;
     if !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr).trim().to_string();

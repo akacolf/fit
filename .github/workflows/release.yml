@@ -88,10 +88,10 @@ jobs:
           - { os: ubuntu-latest, container: "debian:12" }
           - { os: ubuntu-latest }
           - { os: ubuntu-latest, container: "alpine:3" }
-          - { os: ubuntu-latest, container: "debian:11" }
+          - { os: ubuntu-latest, container: "ubuntu:20.04" }
           - { os: ubuntu-24.04-arm, container: "ubuntu:22.04" }
           - { os: ubuntu-24.04-arm, container: "debian:12" }
-          - { os: ubuntu-24.04-arm, container: "debian:11" }
+          - { os: ubuntu-24.04-arm, container: "ubuntu:20.04" }
           - { os: macos-latest }
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
@@ -140,7 +140,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, with: apt, container: "debian:11" }
+          - { os: ubuntu-latest, with: apt, container: "ubuntu:20.04" }
           - { os: ubuntu-24.04-arm, with: apt, container: "ubuntu:24.04" }
           - { os: ubuntu-latest, with: dnf, container: "fedora:latest" }
           - { os: ubuntu-24.04-arm, with: dnf, container: "fedora:latest" }
@@ -183,11 +183,11 @@ jobs:
           mkdir files | Out-Null
           Get-ChildItem all -Recurse -Filter *.zip | Copy-Item -Destination files
           Start-Process python -ArgumentList '-m', 'http.server', '8123', '--directory', 'files' -NoNewWindow
-          (Get-Content -Raw all/manifests/fit.json) -replace 'https://github.com/[^"]*/', 'http://localhost:8123/' | Set-Content fit.json
+          (Get-Content -Raw all/manifests/fit.json) -replace 'https://github.com/[^"]*/', 'http://localhost:8123/' | Set-Content files/fit.json
           Invoke-RestMethod get.scoop.sh -OutFile scoop.ps1
           ./scoop.ps1 -RunAsAdmin
           $env:Path = "$HOME\scoop\shims;$env:Path"
-          scoop install ./fit.json
+          scoop install http://localhost:8123/fit.json
           fit --version
           if ($LASTEXITCODE -ne 0) { throw 'fit does not run' }
       - if: matrix.with == 'winget'

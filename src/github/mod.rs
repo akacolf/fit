@@ -3,6 +3,7 @@
 //! Requests go through curl, like those of `update`. It gets the token on its
 //! standard input, because other users can see the arguments of a process.
 
+pub mod deliver;
 pub mod issue;
 pub mod pr;
 pub mod release;
@@ -21,7 +22,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// Which repository on GitHub a command is about.
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct Which {
     /// Repository, as [HOST/]OWNER/NAME [default: that of the remote `upstream`,
     /// the only remote, or origin]

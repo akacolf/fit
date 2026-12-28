@@ -182,12 +182,12 @@ revert -m --mainline
 
 show -p --patch --no-pager --no-color
     leave it out: this is what fit does anyway
-show --stat --name-only --name-status --oneline --format --pretty
-    leave it out; `files` in fit show --json has the names of the files
+show --name-only --name-status --oneline --format --pretty
+    for the names of the files: --stat, or `files` in fit show --json
 show -s --no-patch
     to see only messages: fit history
 show <more>
-    one at a time: fit show <commit>, or fit show <commit>:<path> for a file
+    one at a time: fit show <commit>, with --path <path> for only some files, or fit show <commit>:<path> for a file as it was
 
 stash pop apply
     to get it back: fit undo

@@ -132,7 +132,7 @@ pub fn transfer(
 }
 
 /// A path as git has it, from the top of the workspace. Empty for all of it.
-fn from_top(ws: &Workspace, given: &str) -> Result<String> {
+pub fn from_top(ws: &Workspace, given: &str) -> Result<String> {
     let path = names::path(given);
     let inside = path.strip_prefix(&ws.path).unwrap_or(&path);
     let mut parts = Vec::new();

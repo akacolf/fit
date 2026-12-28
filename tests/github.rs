@@ -1124,3 +1124,197 @@ fn lists_go_on_after_the_first_page() {
     };
     assert_eq!((count("150"), count("1000"), count("5")), (150, 203, 5));
 }
+
+impl Sandbox {
+    fn in_dir(&self, dir: &Path, args: &[&str]) -> (i32, Value) {
+        let out = self.command(args).current_dir(dir).output().unwrap();
+        let json = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("fit {args:?}: {e}: {out:?}"));
+        (out.status.code().unwrap(), json)
+    }
+
+    /// The branch `x` with a workspace that has a change, and GitHub ready for a pull request.
+    fn ready_to_deliver(&self) -> PathBuf {
+        self.fit(&["push", "main"]);
+        let out = self.fit(&["start", "x"]);
+        let ws = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+        fs::write(ws.join("x.txt"), "x\n").unwrap();
+        self.answer("GET repos/o/n", 200, json!({ "default_branch": "main" }));
+        self.list("repos/o/n/pulls?state=open&head=o%3Ax", json!([]));
+        self.answer("POST repos/o/n/pulls", 201, pull(7, "x"));
+        ws
+    }
+
+    /// One check of a commit, from a job of GitHub Actions.
+    fn checked(&self, commit: &str, conclusion: &str) {
+        let at = format!("repos/o/n/commits/{commit}");
+        self.list(
+            &format!("{at}/check-runs"),
+            json!({ "check_runs": [{
+                "id": 2, "name": "test", "status": "completed", "conclusion": conclusion,
+                "app": { "slug": "github-actions" },
+                "details_url": "https://github.com/o/n/actions/runs/3/job/2",
+            }] }),
+        );
+        self.list(&format!("{at}/status"), json!({ "statuses": [] }));
+    }
+}
+
+#[test]
+fn deliver_goes_from_a_change_to_the_merged_result() {
+    let s = Sandbox::new();
+    let ws = s.ready_to_deliver();
+    // It has no way to know the checks of a commit that is yet to be made.
+    let (code, out) = s.in_dir(&ws, &["deliver", "-m", "Add x\n\nWhy.", "--no-wait"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["landed"], true);
+    assert_eq!(out["pull_request"]["number"], 7);
+    assert_eq!(
+        (&out["checks_state"], &out["merged"]),
+        (&Value::Null, &false.into())
+    );
+    let tip = git(&s.repo, &["rev-parse", "x"]);
+    assert_eq!(out["commit"], tip);
+    assert_eq!(git(&s.hub, &["rev-parse", "x"]), tip);
+    let sent = body(&s.sent()[0]);
+    assert_eq!(
+        (&sent["title"], &sent["body"], &sent["base"]),
+        (&"Add x".into(), &"Why.".into(), &"main".into())
+    );
+
+    // What GitHub will do.
+    let main = git(&s.repo, &["rev-parse", "main"]);
+    let tree = format!("{tip}^{{tree}}");
+    let merge = git(
+        &s.repo,
+        &["commit-tree", &tree, "-p", &main, "-p", &tip, "-m", "Merge"],
+    );
+    let to = format!("{merge}:refs/heads/main");
+    git(&s.repo, &["push", "-q", s.hub.to_str().unwrap(), &to]);
+    let mut opened = pull(7, "x");
+    opened["head"]["sha"] = tip.clone().into();
+    s.list("repos/o/n/pulls?state=open&head=o%3Ax", json!([opened]));
+    s.answer("GET repos/o/n/pulls/7", 200, opened);
+    s.answer(
+        "mergePullRequest",
+        200,
+        json!({ "data": { "mergePullRequest": { "pullRequest": {
+            "merged": true, "mergeCommit": { "oid": merge },
+        } } } }),
+    );
+    let head = json!({ "object": { "sha": tip } });
+    s.answer("GET repos/o/n/git/ref/heads/x", 200, head);
+    s.answer("DELETE repos/o/n/git/refs/heads/x", 204, Value::Null);
+    s.list("repos/o/n/pulls?state=open&base=x", json!([]));
+
+    // Nothing is merged that failed, or that nothing has checked.
+    let on = ["deliver", "--landed", "--merge", "--drop"];
+    let at = format!("repos/o/n/commits/{tip}");
+    s.list(&format!("{at}/check-runs"), json!({ "check_runs": [] }));
+    s.list(&format!("{at}/status"), json!({ "statuses": [] }));
+    let (code, out) = s.in_dir(&ws, &on);
+    assert_eq!((code, &out["error"]["code"]), (1, &"no_checks".into()));
+    s.checked(&tip, "failure");
+    let (code, out) = s.in_dir(&ws, &on);
+    assert_eq!((code, &out["error"]["code"]), (4, &"checks_failed".into()));
+    assert_eq!(out["error"]["details"]["done"]["pull_request"]["number"], 7);
+    assert!(!s.sent().iter().any(|(name, _)| name == "mergePullRequest"));
+    assert!(ws.exists());
+
+    s.checked(&tip, "success");
+    let (code, out) = s.in_dir(&ws, &on);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["warnings"], json!([]));
+    for step in ["merged", "pulled", "dropped"] {
+        assert_eq!(out[step], true, "{step}: {out}");
+    }
+    assert_eq!(out["landed"], false);
+    let order = s.sent();
+    let order = order.iter().rfind(|(name, _)| name == "mergePullRequest");
+    assert_eq!(
+        body(order.unwrap())["variables"]["input"]["expectedHeadOid"],
+        tip
+    );
+    assert_eq!(git(&s.repo, &["rev-parse", "main"]), merge);
+    assert_eq!(fs::read_to_string(s.repo.join("x.txt")).unwrap(), "x\n");
+    assert!(!ws.exists());
+    assert_eq!(git(&s.repo, &["branch", "--list", "x"]), "");
+}
+
+#[test]
+fn deliver_says_what_was_done_before_it_stopped() {
+    let s = Sandbox::new();
+    let ws = s.ready_to_deliver();
+    let before = git(&s.repo, &["rev-parse", "x"]);
+
+    // What makes no sense is said before anything lands.
+    let (_, out) = s.in_dir(&ws, &["deliver", "-m", "Add x", "--base", "x"]);
+    assert_eq!(out["error"]["code"], "same_branch");
+    let (_, out) = s.in_dir(&ws, &["deliver", "--landed"]);
+    assert_eq!(out["error"]["code"], "nothing_to_deliver");
+    for args in [
+        &["deliver"][..],
+        &["deliver", "-m", "x", "--landed"],
+        &["deliver", "-m", "x", "--drop"],
+        &["deliver", "-m", "x", "--merge", "--no-wait"],
+    ] {
+        assert_eq!(s.in_dir(&ws, args).0, 2, "{args:?}");
+    }
+    let (code, out) = s.in_dir(&ws, &["deliver", "-m", "Add x", "--verify", "false"]);
+    assert_eq!((code, &out["error"]["code"]), (4, &"verify_failed".into()));
+    assert_eq!(git(&s.repo, &["rev-parse", "x"]), before);
+    assert!(s.sent().is_empty());
+
+    s.answer("POST repos/o/n/pulls", 403, json!({ "message": "no" }));
+    let (code, out) = s.in_dir(&ws, &["deliver", "-m", "Add x"]);
+    assert_ne!(code, 0);
+    let error = &out["error"];
+    assert_eq!(error["details"]["done"]["landed"], true);
+    let said = error["message"].as_str().unwrap();
+    assert!(said.contains("landed "), "{said}");
+    assert!(said.contains("fit deliver --landed"), "{said}");
+    assert_ne!(git(&s.repo, &["rev-parse", "x"]), before);
+    // It counts as a change that landed.
+    assert_eq!(s.fit(&["retro"])["effort"]["landed"], 1);
+
+    // Without checks there is nothing to wait for, and without --merge that is fine.
+    let tip = git(&s.repo, &["rev-parse", "x"]);
+    s.answer("POST repos/o/n/pulls", 201, pull(7, "x"));
+    let at = format!("repos/o/n/commits/{tip}");
+    s.list(&format!("{at}/check-runs"), json!({ "check_runs": [] }));
+    s.list(&format!("{at}/status"), json!({ "statuses": [] }));
+    let (code, out) = s.in_dir(&ws, &["deliver", "--landed"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["checks_state"], "none");
+}
+
+#[test]
+fn failed_checks_show_what_failed() {
+    let s = Sandbox::new();
+    s.answer("GET repos/o/n/pulls/7", 200, pull(7, "x"));
+    s.checked(&"a".repeat(40), "failure");
+    let time = "2026-12-28T19:07:01.1234567Z";
+    let mut log: String = (0..300).map(|i| format!("{time} line {i}\n")).collect();
+    log += &format!("{time} ##[error]Process completed with exit code 1.\n");
+    log += &format!("{time} Cleaning up orphan processes\n");
+    let file = s.fake.join("GET repos_o_n_actions_jobs_2_logs");
+    fs::write(&file, format!("200\n{log}")).unwrap();
+    let out = s.err(&["pr", "checks", "7"], "checks_failed");
+    let said = out["error"]["message"].as_str().unwrap();
+    assert!(said.contains("\ntest:\n    line 261\n"), "{said}");
+    assert!(said.contains("    ##[error]Process completed"), "{said}");
+    assert!(!said.contains("Cleaning up"), "{said}");
+    assert!(said.contains("fit run show 3 --log"), "{said}");
+    let log = out["error"]["details"]["checks"][0]["log"].as_str();
+    assert!(log.unwrap().starts_with("line 261\n"));
+
+    // Logs do not stay forever.
+    fs::remove_file(file).unwrap();
+    let out = s.err(&["pr", "checks", "7"], "checks_failed");
+    assert!(
+        out["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("test: no log")
+    );
+}

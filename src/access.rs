@@ -54,7 +54,15 @@ pub const LOCAL: &[&str] = &[
 ];
 
 /// These run whatever command they are given, as with `--verify`, `--setup` or `--run`.
-pub const RUNNING: &[&str] = &["start", "spawn", "checkpoint", "land", "check", "bisect"];
+pub const RUNNING: &[&str] = &[
+    "start",
+    "spawn",
+    "checkpoint",
+    "land",
+    "deliver",
+    "check",
+    "bisect",
+];
 
 /// These only look if nothing comes after them.
 const LISTING: &[&str] = &["branch", "tag", "claim", "remote", "agents"];

@@ -1,7 +1,10 @@
 //! Pull requests.
 
 use super::issue::{Changes, change_comment, comment_text, conversation, number_in, post_comment};
-use super::{Body, Hub, Which, done, encoded, indented, names, pause, remote_for, site_of, str_of};
+use super::{
+    Body, Hub, Which, done, encoded, harmless_text, indented, names, pause, remote_for, site_of,
+    str_of,
+};
 use crate::commands::{Report, short};
 use crate::error::{Error, Result};
 use crate::git::Git;
@@ -231,7 +234,7 @@ enum State {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum Method {
+pub enum Method {
     Merge,
     Squash,
     Rebase,
@@ -298,10 +301,10 @@ fn from_branch(hub: &Hub, branch: &str, state: &str) -> Result<Vec<Value>> {
     hub.list(&path, None, usize::MAX, |_| true)
 }
 
-struct Context<'a> {
-    hub: Hub,
-    repo: Option<&'a Repo>,
-    cwd: &'a Path,
+pub struct Context<'a> {
+    pub hub: Hub,
+    pub repo: Option<&'a Repo>,
+    pub cwd: &'a Path,
 }
 
 impl Context<'_> {
@@ -601,17 +604,17 @@ pub fn run(repo: Option<&Repo>, cwd: &Path, args: Pr) -> Result<Report> {
     }
 }
 
-struct New {
-    branch: Option<String>,
-    title: Option<String>,
-    body: Option<String>,
-    base: Option<String>,
-    to: Option<String>,
-    remote: Option<String>,
-    draft: bool,
+pub struct New {
+    pub branch: Option<String>,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub base: Option<String>,
+    pub to: Option<String>,
+    pub remote: Option<String>,
+    pub draft: bool,
 }
 
-fn open(context: &Context, new: New) -> Result<Report> {
+pub fn open(context: &Context, new: New) -> Result<Report> {
     let (hub, repo) = (&context.hub, context.repo()?);
     let branch = branch_or_default(repo, context.cwd, new.branch)?;
     let tip = repo.branch_tip(&branch).map_err(|_| {
@@ -722,6 +725,7 @@ fn open(context: &Context, new: New) -> Result<Report> {
             "pull_request": facts(&pull),
             "created": created,
             "pushed": pushed.json["pushed"],
+            "commit": pushed.json["commit"],
             "unlanded_files": unlanded,
         }),
         text,
@@ -826,6 +830,8 @@ fn checks(hub: &Hub, commit: &str) -> Result<(Vec<Value>, &'static str)> {
         all.push(json!({
             "name": run["name"], "state": state, "conclusion": run["conclusion"],
             "url": run["details_url"],
+            // Of a job of GitHub Actions, this is the number of the job too.
+            "job": (run["app"]["slug"] == "github-actions").then_some(&run["id"]),
         }));
     }
     // An older way to report results, which some services still use.
@@ -890,11 +896,49 @@ fn check_lines(checks: &[Value]) -> String {
         .collect()
 }
 
+/// Of how many failed checks to show the log. With many systems, most fail for one reason.
+const LOGS: usize = 3;
+/// How many lines of each.
+const LINES: usize = 40;
+
+/// Add to failed checks where their log says what failed, and return that as text too.
+fn failed_logs(hub: &Hub, mut checks: Vec<Value>) -> (Vec<Value>, String) {
+    let mut text = String::new();
+    let failed = checks
+        .iter_mut()
+        .filter(|check| check["state"] == "failed" && check["job"].is_u64());
+    for (i, check) in failed.enumerate() {
+        if i == LOGS {
+            text += "\nmore failed; see the log of one with: fit run show <run>\n";
+            break;
+        }
+        let name = str_of(&check["name"]);
+        // Without its log, that it failed is still worth to know.
+        match super::run::log_of(hub, &check["job"]) {
+            Ok(log) => {
+                let log = harmless_text(&super::run::end_of(&log, LINES));
+                text += &format!("\n{name}:\n{}", indented(&log));
+                // As in https://github.com/o/n/actions/runs/<run>/job/<job>
+                let run = str_of(&check["url"])
+                    .split_once("/actions/runs/")
+                    .and_then(|(_, rest)| rest.split('/').next())
+                    .filter(|run| run.parse::<u64>().is_ok());
+                if let Some(run) = run {
+                    text += &format!("  for all of it: fit run show {run} --log\n");
+                }
+                check["log"] = log.into();
+            }
+            Err(e) => text += &format!("\n{name}: no log: {}\n", e.message),
+        }
+    }
+    (checks, text)
+}
+
 /// How often to look again if there are no checks yet, which GitHub may take a
 /// while to start. Not a time, which slow answers alone could use up.
 const PATIENCE: u32 = 6;
 
-fn wait_for_checks(hub: &Hub, pull: &Value, limit: Option<Duration>) -> Result<Report> {
+pub fn wait_for_checks(hub: &Hub, pull: &Value, limit: Option<Duration>) -> Result<Report> {
     let commit = str_of(&pull["head"]["sha"]);
     let start = Instant::now();
     let pause = pause();
@@ -927,10 +971,13 @@ fn wait_for_checks(hub: &Hub, pull: &Value, limit: Option<Duration>) -> Result<R
         }
         let lines = check_lines(&all);
         if overall == "failed" {
+            let (all, logs) = failed_logs(hub, all);
+            let mut facts = facts;
+            facts["checks"] = all.into();
             return Err(Error::new(
                 "checks_failed",
                 format!(
-                    "#{} at {} has failed checks\n{lines}",
+                    "#{} at {} has failed checks\n{lines}{logs}",
                     pull["number"],
                     short(commit)
                 ),
@@ -1119,18 +1166,18 @@ fn resolve(hub: &Hub, number: u64, comment: u64, undo: bool) -> Result<Report> {
     )
 }
 
-struct Merge {
-    method: Method,
-    title: Option<String>,
-    body: Option<String>,
-    author_email: Option<String>,
-    at: Option<String>,
-    auto: bool,
-    cancel_auto: bool,
-    delete_branch: bool,
+pub struct Merge {
+    pub method: Method,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub author_email: Option<String>,
+    pub at: Option<String>,
+    pub auto: bool,
+    pub cancel_auto: bool,
+    pub delete_branch: bool,
 }
 
-fn merge(context: &Context, given: &str, order: Merge) -> Result<Report> {
+pub fn merge(context: &Context, given: &str, order: Merge) -> Result<Report> {
     let hub = &context.hub;
     let pull = context.find(Some(given.to_string()))?;
     let number = &pull["number"];

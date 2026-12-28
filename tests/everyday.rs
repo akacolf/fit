@@ -2071,3 +2071,87 @@ fn a_remote_on_this_computer_has_a_say() {
     fit(&s.repo, &delete);
     assert_eq!(git(&hub, &["for-each-ref"]), "");
 }
+
+#[test]
+fn a_part_of_the_changes_can_land() {
+    for verify in [&[][..], &["--verify", "test ! -e later.txt"]] {
+        let s = Sandbox::new();
+        let ws = s.spawn("one");
+        let land = |more: &[&'static str]| [&["land", "-m", "x"], verify, more].concat();
+        commit(&s.repo, "other.txt", "of others\n");
+        fs::create_dir(ws.join("dir")).unwrap();
+        write(&ws, "dir/new.txt", "new\n");
+        write(&ws, "later.txt", "later\n");
+        fs::remove_file(ws.join("a.txt")).unwrap();
+        fit_err(&ws, &land(&["--path", "nothing"]), "unknown_file");
+        fit_err(&ws, &land(&["--path", "../x"]), "unknown_file");
+
+        // Hooks see only that part as staged.
+        hook(
+            &s.repo,
+            "pre-commit",
+            "git diff --cached --name-only | tr '\\n' ' ' >&2; exit 1",
+        );
+        let args = land(&["--path", "dir", "--path", "a.txt"]);
+        let out = fit_err(&ws, &args, "hook_failed");
+        let said = out["error"]["message"].as_str().unwrap();
+        assert!(said.trim_end().ends_with("\na.txt dir/new.txt"), "{said}");
+        hook(&s.repo, "pre-commit", "exit 0");
+
+        let out = fit(&ws, &args);
+        assert_eq!(out["landed"], true);
+        assert_eq!(out["warning"], Value::Null);
+        assert_eq!(out["unlanded_files"], json!(["later.txt"]));
+        let files = git(&s.repo, &["show", "--format=", "--name-status", "main"]);
+        assert_eq!(files, "D\ta.txt\nA\tdir/new.txt");
+        // The workspace has what others landed, and the rest is still its own.
+        assert_eq!(read(&ws, "later.txt"), "later\n");
+        assert_eq!(read(&ws, "other.txt"), "of others\n");
+        let status = fit(&ws, &["status"]);
+        assert_eq!(status["behind"], 0);
+        assert_eq!(status["changes"].as_array().unwrap().len(), 1);
+        let out = fit(&ws, &["land", "-m", "rest", "--no-verify", "--path", "."]);
+        assert_eq!(out["unlanded_files"], json!([]));
+        assert_eq!(git(&s.repo, &["show", "main:later.txt"]), "later");
+    }
+}
+
+#[test]
+fn what_agents_try_first_works() {
+    let s = Sandbox::new();
+    fs::create_dir(s.repo.join("dir")).unwrap();
+    write(&s.repo, "dir/x.txt", "x\n");
+    commit(&s.repo, "b.txt", "one\ntwo\n");
+
+    let one = fit(&s.repo, &["show", "main", "--path", "dir"]);
+    let changed = one["commit"]["files"].as_array().unwrap();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0]["path"], "dir/x.txt");
+    let patch = one["commit"]["patch"].as_str().unwrap();
+    assert!(patch.contains("dir/x.txt") && !patch.contains("b.txt"));
+    let none = command(&s.repo, &["show", "main", "--path", "a.txt"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&none.stdout).contains("changed nothing at a.txt"));
+    let stat = fit(&s.repo, &["show", "--stat", "main"]);
+    let counted = stat["commit"]["stat"].as_str().unwrap();
+    assert!(counted.contains("b.txt") && counted.contains("dir/x.txt"));
+    assert_eq!(stat["commit"]["patch"], Value::Null);
+    fit_err(&s.repo, &["show", "main:b.txt", "--stat"], "bad_arguments");
+
+    let at = fit(&s.repo, &["files", "--at", "main~1"]);
+    assert_eq!(fit(&s.repo, &["files", "main~1"])["files"], at["files"]);
+    let below = fit(&s.repo, &["files", "main", "dir"]);
+    assert_eq!(below["files"], json!(["dir/x.txt"]));
+    fit_err(&s.repo, &["files", "nothing"], "unknown_file");
+    // A file goes before a commit of the same name.
+    fit(&s.repo, &["branch", "same"]);
+    write(&s.repo, "same", "");
+    assert_eq!(fit(&s.repo, &["files", "same"])["files"], json!(["same"]));
+
+    let ws = s.spawn("one");
+    fit_err(&s.repo, &["drop", "two"], "unknown_workspace");
+    assert_eq!(raw(&s.repo, &["drop", "one", "--landed"]).0, 2);
+    assert_eq!(fit(&s.repo, &["drop", "one"])["dropped"], "one");
+    assert!(!ws.exists());
+}

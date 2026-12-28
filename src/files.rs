@@ -768,7 +768,7 @@ fn surely_same(entry: &IndexEntry, meta: &fs::Metadata, stamp: (i32, u32)) -> bo
 /// libgit2 looks at one file after the other, and most of the time nothing or little has
 /// changed. This does the same comparison of times and sizes on all cores, so that libgit2
 /// only has to look where something may have happened. It alone decides what did.
-fn suspects(repo: &Repository, index: &Index) -> Result<Option<Vec<Vec<u8>>>> {
+pub fn suspects(repo: &Repository, index: &Index) -> Result<Option<Vec<Vec<u8>>>> {
     let (top, stamp) = (top_of(repo)?, stamp_of(index));
     let entries: Vec<IndexEntry> = index.iter().collect();
     let mut dirs: HashMap<&[u8], Known> = HashMap::from([(&b""[..], Known::default())]);
@@ -1207,6 +1207,8 @@ mod tests {
         };
         let look = || {
             let repo = Repository::open(dir).unwrap();
+            let [narrow, everywhere] = crate::inspect::tests::both_ways(&repo);
+            assert_eq!(narrow, everywhere);
             let index = index_of(&repo).unwrap();
             let places = suspects(&repo, &index).unwrap();
             let few = differences(&repo, &index, places.as_deref(), false).unwrap();

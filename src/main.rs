@@ -1,6 +1,7 @@
 mod bisect;
 mod change;
 mod check;
+mod claims;
 mod clone;
 mod commands;
 mod conflicts;
@@ -329,6 +330,20 @@ enum Cmd {
         /// Seconds that one run of the command may take
         #[arg(long, value_name = "SECONDS", default_value_t = 1800)]
         timeout: u64,
+    },
+    /// Say what a workspace works on, so that no other agent does the same
+    Claim {
+        /// Any text that agents agree on, such as an issue number; without one, list all claims
+        #[arg(value_name = "TASK")]
+        tasks: Vec<String>,
+        /// Even if another workspace has it
+        #[arg(long, requires = "tasks", conflicts_with = "release")]
+        take: bool,
+        /// Give these up, or all of the workspace
+        #[arg(long)]
+        release: bool,
+        #[command(flatten)]
+        target: Target,
     },
     /// Find workspaces that touch the same files or would conflict
     Overlaps,
@@ -938,6 +953,21 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 limit: Duration::from_secs(timeout),
             };
             bisect::bisect(&repo, args)
+        }
+        Cmd::Claim {
+            tasks,
+            take,
+            release,
+            target,
+        } => {
+            if tasks.is_empty() && !release {
+                return claims::list(&repo);
+            }
+            let ws = select(target, Outside::Workspaces)?;
+            match release {
+                true => claims::release(&repo, &ws, &tasks),
+                false => claims::claim(&repo, &ws, &tasks, take),
+            }
         }
         Cmd::Overlaps => commands::overlaps(&repo),
         Cmd::Sync { target } => {

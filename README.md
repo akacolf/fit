@@ -92,6 +92,7 @@ fit drop                              # remove the workspace, keep its history
 | `show <commit>[:<path>]` | Show a commit, or a file as it was in it. `--output <file>` writes a file of any kind. |
 | `files [<path>...]` | List the files that are not ignored, or those `--at` a commit. |
 | `grep <pattern> [<path>...]` | Find lines in those files, now or `--at` a commit. |
+| `claim <task>...` | Say what a workspace works on. Fails if another one has claimed it. Without a task, list all claims. |
 | `overlaps` | Find workspaces that edit the same files, and which would really conflict. |
 | `sync` | Bring newly landed work into a workspace. |
 | `pick`, `revert` | Make the changes of a commit again, or take them back, in a workspace. |
@@ -156,6 +157,25 @@ fit pr merge login
 - These are settings of git on your computer, not a file in the repository: a command from
   such a file could be changed by anyone whose work you pull. Everyone sets their own, once
   per repository, or with `--global` for all.
+
+## Sharing out the work
+
+Agents that choose their own tasks tend to choose the same one. Have them claim it first:
+
+```sh
+fit claim "issue 12"                  # fails with `claimed` if another workspace has it
+fit claim                             # who works on what
+fit claim "issue 12" --release        # give it up; without a task, all of them
+fit claim "issue 12" --take           # take it over from an agent that is gone
+```
+
+- A task is any text. Capitals and the number of spaces do not matter. Of several agents
+  that ask at the same moment, one gets it. Of several tasks at once, you get all or none.
+- A claim stays after `land`, and goes with `--release` or `fit drop`. It never runs out, as
+  fit cannot tell a long test from a dead agent. The error says when the holder last saved a
+  checkpoint, so that others can judge.
+- Claims stay on this computer, and nothing enforces them. What really collides is for
+  `fit overlaps` to find.
 
 ## Landing without breaking the branch
 
@@ -424,6 +444,7 @@ Something to paste into your `AGENTS.md` or `CLAUDE.md`:
 
 ```md
 You are in a fit workspace. Use `fit` for version control:
+- Before you start on a task: `fit claim "<task>"`. If it fails with `claimed`, choose another
 - After each working step: `fit checkpoint -m "<what>" --verify "<test command>"`
 - To back out of a mistake: `fit undo`
 - To deliver: `fit land -m "<commit message>" --verify "<test command>"`

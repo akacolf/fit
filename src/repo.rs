@@ -395,6 +395,19 @@ impl Repo {
         }
     }
 
+    /// The workspace that is meant where a commit can be given too. A commit goes first: a
+    /// workspace is often called like its branch.
+    pub fn instead_of_commit(&self, rev: &str) -> Result<Option<Workspace>> {
+        // A range such as a..b is not even a valid name.
+        if validate_name(rev).is_err()
+            || !self.has_workspace(rev)
+            || self.git_here().commit_id(rev).is_ok()
+        {
+            return Ok(None);
+        }
+        self.find(rev)
+    }
+
     /// The workspace the command was run from, if any.
     pub fn current(&self) -> Result<Option<Workspace>> {
         Ok(self

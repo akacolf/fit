@@ -4116,6 +4116,50 @@ fn status_diff_and_log_take_the_name_of_a_workspace() {
 }
 
 #[test]
+fn history_and_both_sides_of_diff_take_the_name_of_a_workspace() {
+    let s = Sandbox::new();
+    fit(&s.repo, &["branch", "topic"]);
+    let out = fit(&s.repo, &["spawn", "one", "--onto", "topic"]);
+    let one = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    write(&one, "one.txt", "1\n");
+    fit(&one, &["land", "-m", "Add one"]);
+    let two = s.spawn("two");
+    write(&two, "two.txt", "2\n");
+
+    // The same as inside of it.
+    let of = |range: &str| fit(&s.repo, &["history", range])["commits"].clone();
+    assert_eq!(of("one"), fit(&one, &["history"])["commits"]);
+    assert_eq!(of("one")[0]["message"], "Add one");
+    for range in ["main..one", "two..one", "main...one"] {
+        assert_eq!(of(range).as_array().unwrap().len(), 1, "{range}");
+    }
+    assert_eq!(of("one..main"), json!([]));
+    let (_, out, _) = plain(&s.repo, &["history", "one"]);
+    assert!(out.contains("one lands on topic"), "{out}");
+    assert!(out.contains("fit log one"), "{out}");
+    fit_err(&s.repo, &["history", "nope"], "unknown_revision");
+    fit_err(&s.repo, &["history", "main..nope"], "unknown_revision");
+
+    // Files that were never saved count too.
+    write(&one, "new.txt", "new\n");
+    let whole = fit(&s.repo, &["diff", "main", "-w", "one"]);
+    assert_eq!(whole["files"], json!(["new.txt", "one.txt"]));
+    assert_eq!(fit(&s.repo, &["diff", "main", "one"]), whole);
+    let files = |from, to| fit(&s.repo, &["diff", from, to])["files"].clone();
+    assert_eq!(files("one", "main"), json!(["new.txt", "one.txt"]));
+    assert_eq!(
+        files("one", "two"),
+        json!(["new.txt", "one.txt", "two.txt"])
+    );
+    fit_err(&s.repo, &["diff", "main", "nope"], "unknown_revision");
+
+    // A branch of that name goes first.
+    fit(&s.repo, &["branch", "two"]);
+    assert_eq!(files("main", "two"), json!([]));
+    assert!(fit(&s.repo, &["history", "two"])["workspaces"].is_null());
+}
+
+#[test]
 fn log_outside_a_workspace_shows_some_of_each() {
     let s = Sandbox::new();
     let (code, out, _) = plain(&s.repo, &["log"]);

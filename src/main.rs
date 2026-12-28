@@ -353,7 +353,8 @@ enum Cmd {
         /// Compare with this commit instead of the base; or the name of a workspace, to see
         /// what it changed
         from: Option<String>,
-        /// Compare up to this commit instead of the files as they are now
+        /// Compare up to this commit, or the files of this workspace, instead of the files as
+        /// they are now
         to: Option<String>,
         #[command(flatten)]
         place: Place,
@@ -369,7 +370,8 @@ enum Cmd {
     },
     /// List the commits of a branch, or of a range such as v1..main
     History {
-        /// [default: the branch you are on or land on]
+        /// The name of a workspace stands for the branch it lands on [default: the branch you
+        /// are on or land on]
         range: Option<String>,
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
@@ -1029,12 +1031,9 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             stat,
             all,
         } => {
-            // A commit goes first: a workspace is often called like its branch.
             if let (Some(name), None, None, false) =
                 (&from, &to, &place.target.workspace, place.main)
-                && repo.git_here().commit_id(name).is_err()
-                // A range such as a..b is not even a valid name, which `diff` explains.
-                && matches!(repo.find(name), Ok(Some(_)))
+                && repo.instead_of_commit(name)?.is_some()
             {
                 place.target.workspace = from.take();
             }

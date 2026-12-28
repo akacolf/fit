@@ -206,6 +206,30 @@ fn not_an_option(rev: &str) -> Result<()> {
     Ok(())
 }
 
+/// Put the branch that a workspace lands on where a range names the workspace.
+fn with_targets(repo: &Repo, range: &str) -> Result<(String, Vec<Workspace>)> {
+    let mut named = Vec::new();
+    // A search such as `:/a..b` is not a range.
+    if range.starts_with(":/") {
+        return Ok((range.into(), named));
+    }
+    let mut end = |rev: &str| match repo.instead_of_commit(rev)? {
+        Some(ws) => {
+            let tip = repo.branch_tip(&ws.target)?;
+            named.push(ws);
+            Ok::<_, Error>(tip)
+        }
+        None => Ok(rev.to_string()),
+    };
+    for dots in ["...", ".."] {
+        if let Some((from, to)) = range.split_once(dots) {
+            let range = format!("{}{dots}{}", end(from)?, end(to)?);
+            return Ok((range, named));
+        }
+    }
+    Ok((end(range)?, named))
+}
+
 pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
     let here = repo.git_here();
     let range = match args.range {
@@ -216,6 +240,7 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
         },
     };
     not_an_option(&range)?;
+    let (commits_of, named) = with_targets(repo, &range)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
@@ -229,7 +254,7 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
         until: read(args.until)?,
     };
     let commits = here.with(|r| {
-        history::find(r, &range, &wanted)
+        history::find(r, &commits_of, &wanted)
             .map_err(|e| {
                 let is_path = std::fs::symlink_metadata(repo.cwd_top.join(&range)).is_ok();
                 if is_path {
@@ -253,12 +278,23 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
             )
         })
         .collect();
-    let text = if text.is_empty() {
-        "no such commits".into()
+    let mut text = if text.is_empty() {
+        "no such commits\n".into()
     } else {
         text
     };
-    report(json!({ "range": range, "commits": commits }), text)
+    let mut facts = json!({ "range": range, "commits": commits });
+    for ws in &named {
+        text += &format!(
+            "(workspace {0} lands on {1}; for its checkpoints: fit log {0})\n",
+            ws.name, ws.target
+        );
+    }
+    if !named.is_empty() {
+        let row = |ws: &Workspace| json!({ "workspace": ws.name, "target": ws.target });
+        facts["workspaces"] = named.iter().map(row).collect();
+    }
+    report(facts, text)
 }
 
 /// Where two lines of history parted. Prints nothing but the id, to use in other commands.
@@ -463,17 +499,23 @@ pub struct Diff {
 /// `place` is the working tree to compare, if two commits are not given.
 pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) -> Result<Report> {
     let here = repo.git_here();
-    let commit = |rev: &str| {
+    // Of a workspace, the files as they are now.
+    let state = |rev: &str| {
+        if let Some(ws) = repo.instead_of_commit(rev)? {
+            let _lock = repo.lock(&ws.name)?;
+            repo.head(&ws)?; // finishes a move that was interrupted
+            return repo.snapshot(&ws);
+        }
         let is_path = std::fs::symlink_metadata(repo.cwd_top.join(rev)).is_ok();
         here.commit_id(rev)
             .map_err(|e| not_a_commit(e, rev, is_path))
     };
     let from = match &args.from {
-        Some(rev) => Some(commit(rev)?),
+        Some(rev) => Some(state(rev)?),
         None => None,
     };
     let (base, new) = match (from, &args.to) {
-        (Some(from), Some(to)) => (from, commit(to)?),
+        (Some(from), Some(to)) => (from, state(to)?),
         (from, _) => {
             let ws = place()?;
             let _lock = repo.lock(&ws.name)?;

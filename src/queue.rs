@@ -776,9 +776,12 @@ impl Drop for TestSite<'_> {
                 .is_ok()
         };
         // One is enough to keep, however many branches were landed on at once.
+        // Look again after tidying, which takes a while, and let nobody else in between.
         if self.quiet
             && idle(self.repo).is_empty()
             && tidy()
+            && let Ok(_choosing) = self.repo.lock("_idle")
+            && idle(self.repo).is_empty()
             && let Some(name) = self.path.file_name()
             && fs::create_dir_all(idle_dir(self.repo)).is_ok()
             && fs::write(idle_dir(self.repo).join(name), "").is_ok()

@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::git::{By, CHECKPOINT_PREFIX, Expect, Git, Merge, SKIP_WORKTREE, oid, tree_at};
 use crate::names;
 use crate::store;
-use crate::{files, hooks, worktree};
+use crate::{files, hooks, journal, worktree};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::ffi::OsStr;
@@ -274,13 +274,15 @@ impl Repo {
         } else {
             (Git::at(&root), Some(Git::keeping(&top, r)))
         };
-        Ok(Self {
+        let repo = Self {
             git,
             root,
             state,
             cwd_top: top,
             elsewhere,
-        })
+        };
+        journal::open(&repo);
+        Ok(repo)
     }
 
     /// Git in the working tree the command was run from.

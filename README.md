@@ -134,6 +134,7 @@ fit config fit.jobs 4                     # tests `land` may run at once
 fit config fit.signoff true               # sign off your commits
 fit config fit.authorEmail me@example.com # for the commits of `pr merge`
 fit config fit.deleteBranch true          # `pr merge` deletes the branch on GitHub
+fit config fit.journal false              # keep no record of what came of each command
 ```
 
 Then this is a change from beginning to end:
@@ -257,6 +258,18 @@ the same time, so they should not need the same port or database: use `$FIT_PORT
   that with `--verify-timeout`. Everything it started is stopped too. If something
   cannot be, such as a program of another user, the message says so, `left_running`
   is true, and fit does not use that checkout again.
+
+## What fit remembers
+
+fit keeps a record of what came of each command, to find out what keeps going wrong. It is in
+`.git/fit/journal.jsonl`, stays on your computer and is never sent anywhere.
+
+- It has the time, the command, how long it took, the workspace, the code of an error, the
+  files in conflict, options that fit does not have, and how the tests of `land` went.
+- It has no code, no messages, no prompts and no values of options, as those can be private. A
+  test command is only there as a hash.
+- It takes at most 2 MB. To keep none: `fit config fit.journal false`. You can delete it at
+  any time.
 
 ## Big repositories
 

@@ -4,6 +4,7 @@ use crate::clone;
 use crate::crash::note;
 use crate::error::{Error, Result};
 use crate::git::{Git, oid};
+use crate::repo::Lock;
 use crate::store::Repository;
 use crate::{files, hooks, sparse};
 use std::ffi::{OsStr, OsString};
@@ -77,7 +78,17 @@ fn leads_to(tree: &Path, common: &Path) -> bool {
 /// `only` unless there are none. `from` is one that may have many of them already.
 /// Says whether files were cloned from there: if so, they have the times they have there,
 /// and not new ones.
-pub fn add(git: &Git, path: &Path, commit: &str, from: &Path, only: &[String]) -> Result<bool> {
+///
+/// `lock` is the one on the repository. It is only held until others can see the working
+/// tree: writing the files can take long, and nobody else needs to wait for that.
+pub fn add(
+    git: &Git,
+    path: &Path,
+    commit: &str,
+    from: &Path,
+    only: &[String],
+    lock: Lock,
+) -> Result<bool> {
     let created = !path.exists();
     if !created && fs::read_dir(path)?.next().is_some() {
         return Err(Error::new(
@@ -85,7 +96,9 @@ pub fn add(git: &Git, path: &Path, commit: &str, from: &Path, only: &[String]) -
             format!("{} already exists and is not empty", path.display()),
         ));
     }
+    // `prune` must not see it half-made.
     let admin = git.with(|r| register(r, path, commit))?;
+    drop(lock);
     let filled = || -> Result<bool> {
         let new = Git::at(path).open()?;
         if !only.is_empty() {
@@ -134,6 +147,11 @@ fn register(repo: &Repository, path: &Path, commit: &str) -> Result<PathBuf> {
     let mut admin = home.join(name);
     let mut n = 0;
     while let Err(e) = fs::create_dir(&admin) {
+        if e.kind() == ErrorKind::NotFound {
+            // Someone removed the last of the others just now, and this directory with it.
+            fs::create_dir_all(&home)?;
+            continue;
+        }
         if e.kind() != ErrorKind::AlreadyExists {
             return Err(e.into());
         }

@@ -1157,7 +1157,7 @@ fn paths_can_follow_commits_or_stand_alone() {
         fit(&s.repo, &["diff", "--main", "b.txt"])["files"],
         json!(["b.txt"])
     );
-    let commits = fit(&s.repo, &["history", "b.txt"])["commits"].clone();
+    let commits = fit(&s.repo, &["history", "c.txt"])["commits"].clone();
     assert_eq!(commits.as_array().unwrap().len(), 1);
 
     // What would seem to say that nothing changed is refused.

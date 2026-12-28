@@ -3935,21 +3935,22 @@ fn what_keeps_going_wrong_is_found_and_told_once() {
     );
 }
 
-/// Record that files were in conflict `hours` ago.
-fn note_conflict(s: &Sandbox, file: &str, hours: u64) {
+/// Add to the record a command that began `ago` seconds ago.
+fn note(s: &Sandbox, ago: i64, mut event: Value) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let line = serde_json::json!({
-        "at_unix": now.unwrap().as_secs() - hours * 3600,
-        "fit": "0.1.0", "command": "sync", "workspace": "old", "ms": 1,
-        "error": "conflict", "files": [file],
-    });
+    event["at_unix"] = (now.unwrap().as_secs() as i64 - ago).into();
+    event["fit"] = "0.1.0".into();
     let path = s.repo.join(".git/fit/journal.jsonl");
-    let mut file = fs::File::options()
-        .append(true)
-        .create(true)
-        .open(path)
-        .unwrap();
-    std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
+    let mut options = fs::File::options();
+    let mut file = options.append(true).create(true).open(path).unwrap();
+    std::io::Write::write_all(&mut file, format!("{event}\n").as_bytes()).unwrap();
+}
+
+fn note_conflict(s: &Sandbox, file: &str, hours: i64) {
+    let event = serde_json::json!({
+        "command": "sync", "workspace": "old", "error": "conflict", "files": [file],
+    });
+    note(s, hours * 3600, event);
 }
 
 #[test]
@@ -3994,16 +3995,27 @@ fn what_keeps_going_wrong_becomes_a_change_that_is_judged() {
     }
     fit(&ws, &["restore", "a.txt", "b.txt", ".fit/evolve.json"]);
     write(&ws, "a.txt", "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
-    fit(&ws, &["land", "-m", "Split it"]);
+    // This is merged much later than it was made, and what happened in between does not count.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let early = now.unwrap().as_secs() - 7000;
+    let earlier = format!("@{early} +0000");
+    let mut land = fit_command(&ws, &["land", "-m", "Split it"]);
+    let landed = land.env("GIT_COMMITTER_DATE", earlier).output().unwrap();
+    assert!(landed.status.success(), "{landed:?}");
+    let status = serde_json::json!({ "command": "status", "workspace": "old" });
+    (0..60).for_each(|_| note(&s, 3600, status.clone()));
 
     let state = || fit(&s.repo, &["evolve", "--review"])["changes"][0]["state"].clone();
     assert_eq!(state(), "not_merged");
+    let commit = git(
+        &s.repo,
+        &["log", "-1", "--format=%ct", "evolve-conflicts-a-txt"],
+    );
+    assert_eq!(commit, early.to_string());
     fit(&s.repo, &["merge", "evolve-conflicts-a-txt"]);
     assert_eq!(state(), "too_early");
     // As many commands as there were for five conflicts.
-    for _ in 0..12 {
-        fit(&s.repo, &["status"]);
-    }
+    (0..60).for_each(|_| note(&s, -5, status.clone()));
     let review = fit(&s.repo, &["evolve", "--review"]);
     assert_eq!(review["changes"][0]["state"], "helped", "{review}");
     assert_eq!(review["kinds"]["conflicts"]["helped"], 1);

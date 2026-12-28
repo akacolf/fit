@@ -567,6 +567,18 @@ impl Git {
     }
 
     /// `Name <email>` of the author of a commit.
+    /// The commits that a branch has been at, the newest first, and when it got there.
+    pub fn moves(&self, branch: &str) -> Result<Vec<(String, u64)>> {
+        self.with(|r| {
+            let log = r.reflog(&format!("refs/heads/{branch}"))?;
+            let time = |seconds: i64| seconds.try_into().unwrap_or(0);
+            Ok(log
+                .iter()
+                .map(|e| (e.id_new().to_string(), time(e.committer().when().seconds())))
+                .collect())
+        })
+    }
+
     pub fn committed_unix(&self, commit: &str) -> Result<u64> {
         self.with(|r| {
             let time = r.find_commit(oid(commit)?)?.time().seconds();

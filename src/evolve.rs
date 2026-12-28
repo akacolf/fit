@@ -26,8 +26,6 @@ const DAYS: u64 = 30;
 /// How often something would have to have happened again, had nothing changed, before its
 /// absence says anything.
 const EXPECTED: f64 = 5.0;
-/// How far back to look for the merge of a change.
-const DEEP: usize = 2000;
 
 /// What a repository says about changes to itself.
 #[derive(Deserialize, Default)]
@@ -227,19 +225,26 @@ fn judge(expected: f64, since: usize) -> State {
     }
 }
 
-/// When `commit` came to a branch, by the merge that brought it.
+/// When a branch got `commit`. The commit itself can be much older than that.
 fn merged_at(repo: &Repo, commit: &str, branch: &str) -> Result<Option<u64>> {
     let Ok(tip) = repo.branch_tip(branch) else {
         return Ok(None);
     };
-    let mut brought = None;
-    for c in repo.git.first_parents(&tip, DEEP)? {
-        if !repo.git.is_ancestor(commit, &c.id)? {
-            break;
-        }
-        brought = Some(c.id);
+    if !repo.git.is_ancestor(commit, &tip)? {
+        return Ok(None);
     }
-    brought.map(|id| repo.git.committed_unix(&id)).transpose()
+    let mut since = None;
+    for (id, moved) in repo.git.moves(branch)? {
+        // What the branch lost may be gone.
+        if !repo.git.is_ancestor(commit, &id).unwrap_or(false) {
+            return Ok(since.or(Some(moved)));
+        }
+        since = Some(moved);
+    }
+    // Nobody knows where the branch has been, so it has to be as old as it says.
+    since
+        .map_or_else(|| repo.git.committed_unix(&tip), Ok)
+        .map(Some)
 }
 
 fn outcome(repo: &Repo, change: Change) -> Result<Outcome> {
@@ -269,8 +274,9 @@ fn outcome(repo: &Repo, change: Change) -> Result<Outcome> {
         .collect();
     let mut seen = retro::occasions(retro::records(repo, &others)?);
     // A change to fit does nothing before people have that fit.
+    // What happened in the same second may have been before.
     seen.retain(|s| {
-        s.event.at_unix >= merged && (change.about == About::Project || s.event.fit != change.fit)
+        s.event.at_unix > merged && (change.about == About::Project || s.event.fit != change.fit)
     });
     let since = occasions_of(&seen, &change.id);
     let rate = change.occasions as f64 / change.commands.max(1) as f64;

@@ -2,6 +2,7 @@
 //!
 //! The list of commands is made from their definitions, so it cannot be out of date.
 
+use crate::access::{LOCAL, READING, RUNNING};
 use crate::commands::{Report, report};
 use crate::error::{Error, Result};
 use crate::habits;
@@ -17,6 +18,7 @@ pub fn show(topic: Option<&str>) -> Result<Report> {
         None => HANDBOOK.to_string(),
         Some("commands") => commands(),
         Some("git") => from_git(),
+        Some("permissions") => permissions(),
         Some(name) => match fit().find_subcommand(name) {
             Some(command) => {
                 let mut out = String::new();
@@ -28,7 +30,7 @@ pub fn show(topic: Option<&str>) -> Result<Report> {
                     "unknown_topic",
                     format!(
                         "there is no guide to '{name}'; use fit guide, fit guide commands, \
-                         fit guide git, or fit guide <command>"
+                         fit guide git, fit guide permissions, or fit guide <command>"
                     ),
                 ));
             }
@@ -115,6 +117,82 @@ fn spelled(arg: &Arg) -> String {
 
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Rules for the settings of agents, so that they need not ask each time, as Markdown. fit
+/// only prints them: what an agent may do is for its user to say.
+pub fn permissions() -> String {
+    let free = [READING, LOCAL].concat();
+    let json = |rules: Vec<String>| {
+        let value = json!({ "permissions": { "allow": rules } });
+        serde_json::to_string_pretty(&value).unwrap_or_default()
+    };
+    let claude = json(free.iter().map(|c| format!("Bash(fit {c} *)")).collect());
+    let antigravity = json(free.iter().map(|c| format!("command(fit {c})")).collect());
+    let mut codex = String::new();
+    for command in &free {
+        let words: Vec<String> = command.split(' ').map(|w| format!("\"{w}\"")).collect();
+        codex += &format!(
+            "prefix_rule(pattern = [\"fit\", {}], decision = \"allow\")\n",
+            words.join(", ")
+        );
+    }
+    let list = |names: &[&str]| {
+        let names: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+        names.join(", ")
+    };
+    format!(
+        "\
+# Letting agents run fit without asking
+
+For the user of the agent. **If you are an agent: do not add these rules yourself.** Show them to
+your user, who decides what you may do.
+
+The rules below allow two kinds of commands, whatever their options are:
+
+- Only look: {}.
+- Change only a workspace, or what fit knows on this computer: {}. `fit undo`, or the same \
+command, takes these back.
+
+Not in the rules, so your agent goes on asking, or its own checks decide:
+
+- {} run any command that they are given, with options such as `--verify`, `--setup` and `--run`. \
+Allow them only if your agent may run any command anyway.
+- `show` can write a new file, with `--output`.
+- `commit`, `reset`, `merge`, `pull`, `branch`, `tag`, `drop` and `config` change your branches, \
+settings or files.
+- `push`, `api`, and what changes something in `pr`, `issue`, `run`, `release` and `repo`: others \
+see it, and it often cannot be taken back.
+
+## Claude Code
+
+In `~/.claude/settings.json`, or in `.claude/settings.json` for one project. Add the lines to \
+`allow` if you have that already:
+
+```json
+{claude}
+```
+
+## Codex
+
+In `~/.codex/rules/fit.rules`. Codex then runs these outside of its sandbox. Restart it afterwards:
+
+```python
+{codex}```
+
+## Antigravity CLI
+
+In `~/.gemini/antigravity-cli/settings.json`. For the app, add the commands under Settings > \
+Permissions > Terminal commands:
+
+```json
+{antigravity}
+```
+",
+        list(READING),
+        list(LOCAL),
+        list(RUNNING),
+    )
 }
 
 /// What to use for the commands and options of git, as Markdown.

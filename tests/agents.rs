@@ -189,23 +189,32 @@ fn instructions_of_the_user_stay_as_they_are() {
 }
 
 #[test]
-fn a_sandbox_is_explained() {
-    use std::os::unix::fs::PermissionsExt;
-    let home = home_with(&["repo"]);
-    let repo = home.path().join("repo");
-    fit(&repo, &["init"]);
-    let protect = |mode| {
-        let mode = fs::Permissions::from_mode(mode);
-        fs::set_permissions(repo.join(".git"), mode).unwrap();
+fn permissions_are_printed_and_not_given() {
+    let home = home_with(&[".claude", ".codex"]);
+    let text = fit(home.path(), &["guide", "permissions"]);
+    let text = text["guide"].as_str().unwrap();
+    let block = |after: &str, kind: &str| {
+        let rest = text.split(&format!("## {after}")).nth(1).unwrap();
+        let begin = rest.split(&format!("```{kind}\n")).nth(1).unwrap();
+        begin.split("```").next().unwrap().to_string()
     };
-    fs::remove_dir_all(repo.join(".git/fit")).ok();
-    protect(0o555);
-    // Root may write all the same.
-    let can_write = fs::write(repo.join(".git/try"), "").is_ok();
-    let refused = fit(&repo, &["start", "one"]);
-    protect(0o755);
-    if !can_write {
-        let why = refused["error"]["message"].as_str().unwrap();
-        assert!(why.contains("sandbox"), "{why}");
+    for (agent, rule, never) in [
+        ("Claude Code", "Bash(fit status *)", "Bash(fit land"),
+        ("Antigravity", "command(fit pr list)", "command(fit push"),
+    ] {
+        let rules: Value = serde_json::from_str(&block(agent, "json")).unwrap();
+        let rules = rules["permissions"]["allow"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r == rule), "{rules:?}");
+        assert!(rules.iter().all(|r| !r.as_str().unwrap().contains(never)));
     }
+    let codex = block("Codex", "python");
+    assert!(codex.contains(r#"prefix_rule(pattern = ["fit", "pr", "show"], decision = "allow")"#));
+    // Only those that change nothing for others, and run nothing they are given.
+    for never in ["merge", "push", "land", "drop", "api", "delete", "start"] {
+        assert!(!codex.contains(&format!("\"{never}\"")), "{never}");
+    }
+    assert_eq!(
+        fs::read_dir(home.path().join(".claude")).unwrap().count(),
+        0
+    );
 }

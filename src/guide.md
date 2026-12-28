@@ -5,9 +5,9 @@ stay normal git repositories, so remotes, CI, pull requests and people who use g
 nothing, and any git repository works at once: there is nothing to convert or set up.
 
 - If `fit` is not found, look for `~/.local/bin/fit`.
-- If the system does not permit something, you are probably in a sandbox. fit writes to `.git`, also
-  to look around, and puts workspaces next to the repository, in `../<repo>.fit`. Ask for permission
-  to run `fit` outside of the sandbox. Do not go back to git: it needs the same to commit.
+- The error `read_only` means that you are probably in a sandbox. Commands that only look work there.
+  To change something, fit writes to `.git` and to `../<repo>.fit`: ask for permission to run that
+  command outside of the sandbox. Do not go back to git: it needs the same to commit.
 
 ## Rules
 
@@ -29,6 +29,18 @@ nothing, and any git repository works at once: there is nothing to convert or se
   no staging area. Checkpoints are private and are never pushed.
 - **Landing**: all changes of a workspace become one commit on its target branch, on this
   computer. Pushing is a separate step.
+
+## What a command can do
+
+| | Commands |
+| --- | --- |
+| Only look | `status`, `list`, `log`, `diff`, `show`, `history`, `files`, `grep`, `why`, `overlaps`, `conflicts`, `moves`, `retro`, `guide`; `list`, `show`, `checks` and the like of `pr`, `issue`, `run` and `release` |
+| Change only this computer, and can be taken back | `start`, `spawn`, `checkpoint`, `undo`, `save`, `sync`, `restore`, `pick`, `revert`, `resolve`, `claim`, `land`, `fetch` |
+| Others see it, or it cannot be taken back | `push`, `pr open`, `pr merge`, `tag --push`, `branch --delete`, `release`, `api` other than GET, `drop` |
+
+Commands of the last kind are for when the user asked for them. Run each by itself, not in one line
+with others, so that whoever has to approve it sees what it is. If the user is tired of being
+asked about the others, tell them about `fit guide permissions`. Do not change your own permissions.
 
 ## A change from beginning to end
 
@@ -131,3 +143,4 @@ fit grep "TODO"                         # find lines; fit files lists the files
 - `fit guide commands`: every command with all its options.
 - `fit guide <command>`: the same for one, such as `fit guide land` or `fit guide pr`.
 - `fit guide git`: what to use for each command and option of git.
+- `fit guide permissions`: rules with which the user can let you run fit without asking.

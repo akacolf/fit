@@ -239,6 +239,9 @@ impl Git {
             let mut index = Index::open_ext(path, repo.object_format())?;
             repo.set_index(&mut index)?;
         }
+        if let Some(dir) = crate::access::scratch_objects() {
+            store::write_objects_to(&repo, &dir)?;
+        }
         Ok(repo)
     }
 

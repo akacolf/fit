@@ -1,3 +1,4 @@
+mod access;
 mod agents;
 mod bisect;
 mod change;
@@ -756,8 +757,8 @@ Settings of fit, which options override:
     },
     /// Everything there is to know about fit, for agents: read this first
     Guide {
-        /// `commands` for all commands and options, `git` for what to use instead of git's, or
-        /// the name of a command [default: the handbook]
+        /// `commands` for all commands and options, `git` for what to use instead of git's,
+        /// `permissions` for rules that let agents run fit without asking, or the name of a command [default: the handbook]
         topic: Option<String>,
     },
     /// Teach the coding agents on this computer to use fit, or list them
@@ -1358,6 +1359,7 @@ fn main() -> ExitCode {
     };
     let outcome = run(cli.command, cli.json);
     running.over(outcome.as_ref().map(|r| &r.json));
+    access::end();
     let (out, code) = match outcome {
         Ok(r) if cli.json => {
             let mut value = r.json;

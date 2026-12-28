@@ -53,6 +53,7 @@ a fork work just as well: nobody will see the difference.
 - fit must not lose anyone's work, ask questions or open an editor. If it cannot do something, it
   says so and changes nothing.
 - Keep to one topic per pull request.
+- If the change should make fit easier for agents, [replay](replay/README.md) can tell whether it does.
 
 ## Testing
 

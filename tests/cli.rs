@@ -4160,6 +4160,41 @@ fn history_and_both_sides_of_diff_take_the_name_of_a_workspace() {
 }
 
 #[test]
+fn diff_says_when_a_branch_hides_the_work_of_a_workspace() {
+    let s = Sandbox::new();
+    let out = fit(&s.repo, &["start", "one"]);
+    let one = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    let two = s.spawn("two");
+    let notes = |dir: &Path, args: &[&str]| fit(dir, args)["notes"].clone();
+    assert!(notes(&s.repo, &["diff", "main", "one"]).is_null());
+
+    write(&one, "new.txt", "new\n");
+    for (args, instead) in [
+        (&["diff", "main", "one"][..], "fit diff main -w one"),
+        (&["diff", "one", "main"], "fit diff main -w one"),
+        (&["diff", "one", "-w", "two"], "fit diff -w one"),
+    ] {
+        let found = notes(&s.repo, args);
+        assert_eq!(found.as_array().unwrap().len(), 1, "{args:?}");
+        assert!(found[0].as_str().unwrap().ends_with(instead), "{found}");
+    }
+    let (code, out, err) = plain(&s.repo, &["diff", "main", "one"]);
+    assert_eq!((code, out.as_str()), (0, ""));
+    assert!(err.starts_with("note: 'one' was taken for"), "{err}");
+    // What it suggests shows the work, and has nothing more to say.
+    let shown = fit(&s.repo, &["diff", "main", "-w", "one"]);
+    assert_eq!(shown["files"], json!(["new.txt"]));
+    assert!(shown["notes"].is_null());
+    assert!(notes(&one, &["diff", "one"]).is_null());
+    assert!(notes(&two, &["diff", "main"]).is_null());
+
+    fit(&one, &["land", "-m", "Add new"]);
+    let landed = fit(&s.repo, &["diff", "main", "one"]);
+    assert_eq!(landed["files"], json!(["new.txt"]));
+    assert!(landed["notes"].is_null());
+}
+
+#[test]
 fn log_outside_a_workspace_shows_some_of_each() {
     let s = Sandbox::new();
     let (code, out, _) = plain(&s.repo, &["log"]);

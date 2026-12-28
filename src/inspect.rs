@@ -496,6 +496,30 @@ pub struct Diff {
     pub all: bool,
 }
 
+/// Say so if `rev` was taken for a commit, but is also a workspace with work that the
+/// commit lacks. `instead` shows that work.
+fn also_a_workspace(repo: &Repo, rev: &str, instead: &str) -> Option<String> {
+    if !repo.has_workspace(rev) || repo.git_here().commit_id(rev).is_err() {
+        return None;
+    }
+    let ws = repo.find(rev).ok()??;
+    // It can be busy for long, as with tests, and this is not worth the wait.
+    let has = match repo.try_lock(&ws.name).ok()? {
+        Some(_lock) => {
+            let base = repo.git.tree_of(&repo.head(&ws).ok()?.meta.base).ok()?;
+            if repo.snapshot(&ws).ok()? == base {
+                return None;
+            }
+            "has"
+        }
+        None => "may have",
+    };
+    Some(format!(
+        "'{rev}' was taken for the branch or commit; the workspace {rev} {has} changes that did \
+         not land: {instead}"
+    ))
+}
+
 /// `place` is the working tree to compare, if two commits are not given.
 pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) -> Result<Report> {
     let here = repo.git_here();
@@ -514,6 +538,7 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
         Some(rev) => Some(state(rev)?),
         None => None,
     };
+    let mut place_name = None;
     let (base, new) = match (from, &args.to) {
         (Some(from), Some(to)) => (from, state(to)?),
         (from, _) => {
@@ -525,15 +550,34 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
                 None if ws.is_main() => repo.git.commit_id("HEAD")?,
                 None => head.meta.base,
             };
-            (base, repo.snapshot(&ws)?)
+            let new = repo.snapshot(&ws)?;
+            place_name = Some(ws.name);
+            (base, new)
         }
     };
+    let mut notes = Vec::new();
+    match (&args.from, &args.to) {
+        (Some(from), Some(to)) => {
+            for (rev, other) in [(from, to), (to, from)] {
+                let instead = format!("fit diff {other} -w {rev}");
+                notes.extend(also_a_workspace(repo, rev, &instead));
+            }
+        }
+        // Its own files are what is compared with the branch.
+        (Some(from), None) if place_name.as_ref() != Some(from) => {
+            notes.extend(also_a_workspace(repo, from, &format!("fit diff -w {from}")));
+        }
+        _ => {}
+    }
     let ends = (base.as_str(), new.as_str());
     let files = repo
         .git
         .compare(ends.0, ends.1, &args.paths, false, letters)?;
     let files: Vec<String> = files.into_iter().map(|(_, path)| path).collect();
     let mut facts = json!({ "base": base, "files": files });
+    if !notes.is_empty() {
+        facts["notes"] = notes.into();
+    }
     let shown;
     if args.stat {
         shown = repo

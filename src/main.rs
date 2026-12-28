@@ -1426,6 +1426,10 @@ fn main() -> ExitCode {
             {
                 eprintln!("warning: {warning}");
             }
+            // Not in the output, which can be a patch.
+            for note in r.json["notes"].as_array().into_iter().flatten() {
+                eprintln!("note: {}", note.as_str().unwrap_or_default());
+            }
             (r.text.trim_end().to_string(), 0)
         }
         Err(e) if cli.json => (e.to_json().to_string(), e.exit_code()),

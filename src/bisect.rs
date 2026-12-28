@@ -3,7 +3,7 @@
 use crate::commands::{Report, check_warm, clone_path, report, short};
 use crate::error::{Error, Result};
 use crate::git::{Git, oid};
-use crate::queue::{remove, renew_all};
+use crate::queue::{remove, remove_mine, renew_all};
 use crate::repo::{Lock, Repo};
 use crate::store;
 use crate::verify::{Outcome, run_logged};
@@ -28,8 +28,8 @@ struct Site<'a> {
 
 impl<'a> Site<'a> {
     fn create(repo: &'a Repo, commit: &str, warm: &'a [PathBuf]) -> Result<Self> {
+        let lock = repo.lock_repo()?;
         let home = repo.make_home()?;
-        let _lock = repo.lock_repo()?;
         for entry in fs::read_dir(&home)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -46,7 +46,7 @@ impl<'a> Site<'a> {
             warm,
             _in_use: repo.lock(&name)?,
         };
-        if worktree::add(&repo.git, &site.path, commit, &repo.root, &[])? {
+        if worktree::add(&repo.git, &site.path, commit, &repo.root, &[], lock)? {
             // Only now: from here on, just the files that differ between commits get a new
             // time, and what was built from the others can be used again.
             renew_all(&site.path)?;
@@ -83,8 +83,8 @@ impl<'a> Site<'a> {
 
 impl Drop for Site<'_> {
     fn drop(&mut self) {
+        remove_mine(self.repo, &self.path);
         let _lock = self.repo.lock_repo();
-        remove(self.repo, &self.path);
         // Only works if there are no workspaces in it.
         let _ = fs::remove_dir(self.repo.workspace_home());
     }

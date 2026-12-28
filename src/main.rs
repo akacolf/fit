@@ -54,6 +54,7 @@ use repo::{Outside, Repo, Workspace};
 use serde_json::json;
 use signoff::{SignOff, SignOffMerge};
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -409,6 +410,10 @@ enum Cmd {
         /// [default: 0]
         #[arg(long, value_name = "TIMES", conflicts_with_all = ["verified", "no_verify"])]
         reruns: Option<u32>,
+        /// If changes fail together, run up to this many tests at once to find out which
+        /// [default: the setting fit.jobs, or 1]
+        #[arg(long, value_name = "NUMBER", conflicts_with_all = ["verified", "no_verify"])]
+        jobs: Option<NonZeroUsize>,
     },
     /// Test a branch as it is, and find the commit that broke it
     Check {
@@ -503,6 +508,7 @@ Settings of fit, which options override:
   fit.verify        The command that `land` and `check` run
   fit.warm          Git-ignored paths to copy to new workspaces and checkouts for
                     tests, separated by commas
+  fit.jobs          How many tests `land` may run at once to find what fails
   fit.signoff       true if `land`, `commit`, `merge` and `init` are to add a line
                     Signed-off-by
   fit.authorEmail   Your address in the commits of `pr merge`
@@ -978,6 +984,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             no_hooks,
             verify_timeout,
             reruns,
+            jobs,
         } => {
             let commit = Outside::Other("to commit what changed here: fit commit -m <message>");
             let workspace = select(target, commit)?;
@@ -985,12 +992,18 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 None if !verified && !no_verify => repo.git.config(settings::VERIFY)?,
                 given => given,
             };
-            if verify.is_none() && (verify_timeout.is_some() || reruns.is_some()) {
+            let about_tests = verify_timeout.is_some() || reruns.is_some() || jobs.is_some();
+            if verify.is_none() && about_tests {
                 return Err(Error::new(
                     "bad_arguments",
-                    "--verify-timeout and --reruns are about a test: add --verify, or set fit.verify",
+                    "--verify-timeout, --reruns and --jobs are about a test: add --verify, or set \
+                     fit.verify",
                 ));
             }
+            let jobs = match jobs {
+                None if verify.is_some() => settings::jobs(&repo.git)?,
+                given => given.map_or(1, NonZeroUsize::get),
+            };
             let args = Land {
                 message,
                 signoff,
@@ -999,6 +1012,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 verify,
                 timeout_secs: verify_timeout.unwrap_or(1800),
                 reruns: reruns.unwrap_or(0),
+                jobs,
             };
             commands::land(&repo, &workspace, args)
         }

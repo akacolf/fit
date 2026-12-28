@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How much of the output to keep for whoever has to fix the failure.
@@ -72,7 +73,10 @@ pub fn run_logged(dir: &Path, command: &str, limit: Duration, logs: &Path) -> Re
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let log = &logs.join(format!("{now:024}-{}.log", std::process::id()));
+    // Several can start at the same moment, also in this process.
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    let log = &logs.join(format!("{now:024}-{}-{n}.log", std::process::id()));
     let file = File::create(log)?;
     // Everything the command starts inherits the log, and the lock with it.
     file.lock()?;

@@ -7,8 +7,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
-      - .github/scripts/check-install.sh
-      - .github/scripts/check-install.ps1
+      - .github/scripts/**
       - install.sh
       - install.ps1
       - Cargo.toml
@@ -25,6 +24,9 @@ jobs:
         include:
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          # These need nothing of the system.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-musl }
           - { os: macos-latest, target: aarch64-apple-darwin }
           - { os: macos-latest, target: x86_64-apple-darwin }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
@@ -49,7 +51,13 @@ jobs:
           tag="v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
           [ "$GITHUB_REF_TYPE" != tag ] || [ "$GITHUB_REF_NAME" = "$tag" ]
           echo "TAG=$tag" >> "$GITHUB_ENV"
-      - run: cargo test --locked
+      - if: endsWith(matrix.target, '-musl')
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          echo "CC_$(echo "$TARGET" | tr - _)=musl-gcc" >> "$GITHUB_ENV"
+      # The tests for musl would be those of the usual binary once more.
+      - if: ${{ !endsWith(matrix.target, '-musl') }}
+        run: cargo test --locked
       - run: cargo build --release --locked --target "$TARGET"
       - run: |
           name="fit-$TAG-$TARGET"
@@ -79,14 +87,17 @@ jobs:
           - { os: ubuntu-latest, container: "ubuntu:22.04" }
           - { os: ubuntu-latest, container: "debian:12" }
           - { os: ubuntu-latest }
+          - { os: ubuntu-latest, container: "alpine:3" }
+          - { os: ubuntu-latest, container: "ubuntu:20.04" }
           - { os: ubuntu-24.04-arm, container: "ubuntu:22.04" }
           - { os: ubuntu-24.04-arm, container: "debian:12" }
+          - { os: ubuntu-24.04-arm, container: "ubuntu:20.04" }
           - { os: macos-latest }
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
     steps:
       # Without git, as fit has to work there too.
-      - if: matrix.container
+      - if: matrix.container && !startsWith(matrix.container, 'alpine')
         run: apt-get update && apt-get install -y --no-install-recommends ca-certificates
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -94,6 +105,96 @@ jobs:
           path: dist
           merge-multiple: true
       - run: sh .github/scripts/check-install.sh "$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)" dist
+
+  # What package managers want: .deb, .rpm, and what tells them where to download fit.
+  packages:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: sudo apt-get update && sudo apt-get install -y rpm
+      - run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          .github/scripts/linux-packages.sh "$version" dist
+          python3 .github/scripts/manifests.py "$version" dist manifests
+          tar -czf manifests/winget.tar.gz -C manifests winget
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: |
+            dist/*.deb*
+            dist/*.rpm*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manifests
+          path: manifests
+
+  check-packages:
+    needs: packages
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, with: apt, container: "ubuntu:20.04" }
+          - { os: ubuntu-24.04-arm, with: apt, container: "ubuntu:24.04" }
+          - { os: ubuntu-latest, with: dnf, container: "fedora:latest" }
+          - { os: ubuntu-24.04-arm, with: dnf, container: "fedora:latest" }
+          - { os: macos-latest, with: brew }
+          - { os: ubuntu-latest, with: brew }
+          - { os: windows-latest, with: scoop }
+          - { os: windows-latest, with: winget }
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all
+      - if: matrix.with == 'apt'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends "./all/packages/"*"_$(dpkg --print-architecture).deb"
+          fit --version && dpkg -S /usr/bin/fit
+      - if: matrix.with == 'dnf'
+        run: |
+          dnf install -y all/packages/*."$(uname -m)".rpm
+          fit --version && rpm -qf /usr/bin/fit
+      # From here instead of GitHub, where nothing is published yet.
+      - if: matrix.with == 'brew'
+        run: |
+          [ "$RUNNER_OS" = macOS ] || eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew tap-new --no-git akacolf/fit
+          tap=$(brew --repository akacolf/fit)
+          sed -E "s#https://github.com/.*/(fit-v.*tar.gz)#file://$PWD/files/\1#" all/manifests/fit.rb > "$tap/Formula/fit.rb"
+          mkdir files && find all -name '*.tar.gz' -exec cp {} files/ \;
+          brew install akacolf/fit/fit
+          brew test akacolf/fit/fit
+          brew style akacolf/fit/fit
+          # It must not replace what Homebrew looks after.
+          "$(brew --prefix)/bin/fit" --version
+      - if: matrix.with == 'scoop'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          mkdir files | Out-Null
+          Get-ChildItem all -Recurse -Filter *.zip | Copy-Item -Destination files
+          Start-Process python -ArgumentList '-m', 'http.server', '8123', '--directory', 'files' -NoNewWindow
+          (Get-Content -Raw all/manifests/fit.json) -replace 'https://github.com/[^"]*/', 'http://localhost:8123/' | Set-Content files/fit.json
+          Invoke-RestMethod get.scoop.sh -OutFile scoop.ps1
+          ./scoop.ps1 -RunAsAdmin
+          $env:Path = "$HOME\scoop\shims;$env:Path"
+          scoop install http://localhost:8123/fit.json
+          fit --version
+          if ($LASTEXITCODE -ne 0) { throw 'fit does not run' }
+      - if: matrix.with == 'winget'
+        shell: pwsh
+        run: |
+          winget validate --manifest all/manifests/winget --disable-interactivity
+          if ($LASTEXITCODE -ne 0) { throw 'winget does not take the manifest' }
 
   check-windows:
     needs: build
@@ -119,7 +220,7 @@ jobs:
 
   publish:
     if: github.ref_type == 'tag'
-    needs: [check, check-windows]
+    needs: [check, check-windows, check-packages]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -129,6 +230,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - run: rm -r dist/winget # also there as winget.tar.gz
       - run: gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "docs/releases/$TAG.md" dist/* install.sh install.ps1
         env:
           GH_TOKEN: ${{ github.token }}

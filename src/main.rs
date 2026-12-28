@@ -28,6 +28,7 @@ mod limit;
 mod merge;
 mod names;
 mod net;
+mod notice;
 mod objects;
 mod queue;
 mod refs;
@@ -1400,11 +1401,17 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
+    if args == [notice::LOOK] {
+        notice::look();
+        return ExitCode::SUCCESS;
+    }
     let running = journal::Running::new(&args);
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) => return misread(&args, running, &e),
     };
+    // What reads the JSON may take standard error for part of it.
+    let notice = !cli.json && !matches!(cli.command, Cmd::Update { .. });
     let outcome = run(cli.command, cli.json);
     running.over(outcome.as_ref().map(|r| &r.json));
     access::end();
@@ -1431,6 +1438,9 @@ fn main() -> ExitCode {
     // Ignore a closed pipe, as in `fit log | head`.
     if !out.is_empty() {
         let _ = writeln!(std::io::stdout(), "{out}");
+    }
+    if notice {
+        notice::after_command();
     }
     ExitCode::from(code)
 }

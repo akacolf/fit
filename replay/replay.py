@@ -75,6 +75,7 @@ def attempt(task, fit, agent, timeout):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "FIT_"))}
         env.update(
             REPO=str(repo), GIT_CONFIG_GLOBAL=str(settings), GIT_CONFIG_NOSYSTEM="1",
+            FIT_NO_UPDATE_NOTICE="1",  # which would come up in some runs and not in others
             PATH=f"{tmp / 'bin'}{os.pathsep}{env['PATH']}",
         )
 

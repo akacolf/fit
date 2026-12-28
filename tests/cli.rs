@@ -422,6 +422,68 @@ fn names_are_checked() {
     fit_err(&s.repo, &["log", "-w", "nope"], "unknown_workspace");
 }
 
+/// Have new workspaces called `slow` wait, after their files are written, for the file that
+/// is returned.
+fn slow_spawns(s: &Sandbox) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let (begun, go) = (s.repo.with_file_name("begun"), s.repo.with_file_name("go"));
+    let hook = s.repo.join(".git/hooks/post-checkout");
+    let text = format!(
+        "#!/bin/sh\ncase \"$PWD\" in */slow) touch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done;; esac\n",
+        begun.display(),
+        go.display()
+    );
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, text).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    (begun, go)
+}
+
+#[test]
+fn nobody_waits_for_the_files_of_a_new_workspace() {
+    let s = Sandbox::new();
+    let one = s.spawn("one");
+    let (begun, go) = slow_spawns(&s);
+    let slow = start(&s.repo, &["spawn", "slow"]);
+    wait_until("its files are written", || begun.exists());
+
+    write(&one, "1.txt", "1");
+    let mut others = vec![start(&one, &["land", "-m", "one"])];
+    others.push(start(&s.repo, &["spawn", "two"]));
+    let done = |c: &mut std::process::Child| c.try_wait().unwrap().is_some();
+    wait_until("others are done", || others.iter_mut().all(done));
+    // Forgets working trees that are gone, and not the one that is on its way.
+    fs::remove_dir_all(s.repo.with_file_name("proj.fit").join("two")).unwrap();
+    fit(&s.repo, &["drop", "-w", "two"]);
+    assert_eq!(read(&s.repo, "1.txt"), "1");
+
+    fs::write(&go, "").unwrap();
+    let (code, json) = finish(slow);
+    assert_eq!(code, 0, "{json}");
+    let ws = PathBuf::from(json["workspace"]["path"].as_str().unwrap());
+    assert_eq!(git(&ws, &["status", "--porcelain"]), "");
+    write(&ws, "2.txt", "2");
+    assert_eq!(fit(&ws, &["land", "-m", "two"])["landed"], true);
+    assert_eq!(read(&s.repo, "1.txt"), "1");
+}
+
+#[test]
+fn a_branch_can_go_while_a_workspace_for_it_is_made() {
+    let s = Sandbox::new();
+    git(&s.repo, &["branch", "gone"]);
+    let (begun, go) = slow_spawns(&s);
+    let slow = start(&s.repo, &["spawn", "slow", "--onto", "gone"]);
+    wait_until("its files are written", || begun.exists());
+    fit(&s.repo, &["branch", "gone", "--delete"]);
+    fs::write(&go, "").unwrap();
+    let (code, json) = finish(slow);
+    assert_eq!(code, 1, "{json}");
+    assert_eq!(json["error"]["code"], "unknown_branch", "{json}");
+    // Nothing is left that would be in the way.
+    assert!(!s.repo.with_file_name("proj.fit").join("slow").exists());
+    s.spawn("slow");
+}
+
 #[test]
 fn many_agents_can_land_at_once() {
     let s = Sandbox::new();
@@ -836,7 +898,7 @@ fn finish(child: std::process::Child) -> (i32, Value) {
     )
 }
 
-fn wait_until(what: &str, done: impl Fn() -> bool) {
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     for _ in 0..600 {
         if done() {
             return;

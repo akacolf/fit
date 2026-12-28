@@ -584,8 +584,8 @@ impl<'a> TestSite<'a> {
     }
 
     fn create(repo: &'a Repo, commit: &str) -> Result<Self> {
+        let lock = repo.lock_repo()?;
         let home = repo.make_home()?;
-        let _lock = repo.lock_repo()?;
         remove_abandoned(repo)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -594,10 +594,10 @@ impl<'a> TestSite<'a> {
         let name = format!("{SITE_PREFIX}{}-{now}", std::process::id());
         let in_use = repo.lock(&name)?;
         let path = home.join(name);
-        let cloned = match worktree::add(&repo.git, &path, commit, &repo.root, &[]) {
+        let cloned = match worktree::add(&repo.git, &path, commit, &repo.root, &[], lock) {
             Ok(cloned) => cloned,
             Err(e) => {
-                remove(repo, &path);
+                remove_mine(repo, &path);
                 return Err(e);
             }
         };
@@ -667,8 +667,8 @@ impl Drop for TestSite<'_> {
         {
             return;
         }
+        remove_mine(self.repo, &self.path);
         let _lock = self.repo.lock_repo();
-        remove(self.repo, &self.path);
         // Only works if there are no workspaces in it.
         let _ = fs::remove_dir(self.repo.workspace_home());
     }
@@ -704,13 +704,29 @@ fn renew(dir: &Path, now: SystemTime) -> Result<()> {
     Ok(())
 }
 
-/// Remove a checkout that is only used once, with its lock.
+/// Remove a checkout that the caller has locked, so that nobody else will. This can take
+/// long, so do it without the lock on the repository.
+pub fn remove_mine(repo: &Repo, path: &Path) {
+    if worktree::remove(&repo.git, path).is_ok() {
+        forget_lock(repo, path);
+    } else {
+        let _lock = repo.lock_repo();
+        remove(repo, path);
+    }
+}
+
+/// Remove a checkout that is only used once, with its lock. The caller holds the lock on
+/// the repository.
 pub fn remove(repo: &Repo, path: &Path) {
     if worktree::remove(&repo.git, path).is_err() {
         let _ = fs::remove_dir_all(path);
         let _ = worktree::prune(&repo.git);
     }
-    // The path is never used again, so neither is its lock.
+    forget_lock(repo, path);
+}
+
+/// The path is never used again, so neither is its lock.
+fn forget_lock(repo: &Repo, path: &Path) {
     if let Some(name) = path.file_name() {
         let _ = fs::remove_file(repo.state.join("locks").join(name));
     }

@@ -6,13 +6,14 @@
 //! holder last saved anything, and may take it over.
 
 use crate::commands::{Report, report};
+use crate::env::{self, now};
 use crate::error::{Error, Result};
 use crate::repo::{Repo, Workspace};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const LOCK: &str = "_claims";
 
@@ -22,12 +23,6 @@ pub struct Claim {
     pub workspace: String,
     agent: Option<String>,
     since_unix: u64,
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// The claims of all workspaces that are still there.
@@ -67,11 +62,13 @@ fn ago(then: u64) -> String {
     }
 }
 
-/// A claim with what tells whether someone still works on it.
-fn describe(repo: &Repo, c: &Claim) -> (Value, String) {
+/// A claim with what tells whether someone still works on it. `active` is when they last did
+/// something, if we have looked closely.
+fn describe(repo: &Repo, c: &Claim, active: Option<u64>) -> (Value, String) {
     // Without the lock of that workspace, which may be busy.
     let last = repo.checkpoint(&Repo::ws_ref(&c.workspace));
     let last = last.map_or(c.since_unix, |h| h.meta.created_unix.max(c.since_unix));
+    let last = last.max(active.unwrap_or(0));
     let mut row = json!(c);
     row["last_active_unix"] = last.into();
     let agent = c.agent.as_ref().map(|a| format!(" ({a})"));
@@ -87,7 +84,8 @@ fn describe(repo: &Repo, c: &Claim) -> (Value, String) {
 }
 
 pub fn list(repo: &Repo) -> Result<Report> {
-    let (rows, texts): (Vec<_>, Vec<_>) = all(repo)?.iter().map(|c| describe(repo, c)).unzip();
+    let (rows, texts): (Vec<_>, Vec<_>) =
+        all(repo)?.iter().map(|c| describe(repo, c, None)).unzip();
     let text = match rows.is_empty() {
         true => "nothing is claimed; in a workspace: fit claim <task>".into(),
         false => texts.join("\n"),
@@ -95,24 +93,69 @@ pub fn list(repo: &Repo) -> Result<Report> {
     report(json!({ "claims": rows }), text)
 }
 
+/// When to claim what someone else has.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Take {
+    Never,
+    Always,
+    /// If they have done nothing for this many seconds.
+    Idle(u64),
+}
+
+/// When the holders of these tasks last did something.
+fn activity(repo: &Repo, ws: &Workspace, tasks: &[String]) -> Result<HashMap<String, u64>> {
+    let mut found = HashMap::new();
+    for c in all(repo)? {
+        if c.workspace != ws.name
+            && tasks.iter().any(|t| same(t, &c.task))
+            && let Some(holder) = repo.find(&c.workspace)?
+        {
+            let last = env::last_active(repo, &holder)?;
+            found.insert(c.workspace, last.max(c.since_unix));
+        }
+    }
+    Ok(found)
+}
+
 /// Claim all of the tasks for a workspace, or none if someone else has one of them.
-pub fn claim(repo: &Repo, ws: &Workspace, tasks: &[String], take: bool) -> Result<Report> {
+pub fn claim(repo: &Repo, ws: &Workspace, tasks: &[String], take: Take) -> Result<Report> {
     if tasks.iter().any(|t| t.trim().is_empty()) {
         return Err(Error::new("bad_arguments", "a task needs a name"));
     }
+    // Before the lock on claims, which `drop` takes while it holds that of a workspace.
+    let active = match take {
+        Take::Idle(_) => activity(repo, ws, tasks)?,
+        _ => HashMap::new(),
+    };
     let _lock = repo.lock(LOCK)?;
     let mut claims = all(repo)?;
     let wanted = |c: &Claim| tasks.iter().any(|t| same(t, &c.task));
     let (taken, kept): (Vec<_>, Vec<_>) = claims
         .into_iter()
         .partition(|c| c.workspace != ws.name && wanted(c));
-    let (rows, texts): (Vec<_>, Vec<_>) = taken.iter().map(|c| describe(repo, c)).unzip();
-    if !taken.is_empty() && !take {
+    let (rows, texts): (Vec<_>, Vec<_>) = taken
+        .iter()
+        .map(|c| describe(repo, c, active.get(&c.workspace).copied()))
+        .unzip();
+    let may_take = |c: &Claim| match take {
+        Take::Never => false,
+        Take::Always => true,
+        // Whoever claimed it since we looked is not idle.
+        Take::Idle(secs) => active
+            .get(&c.workspace)
+            .is_some_and(|last| (*last).max(c.since_unix) + secs <= now()),
+    };
+    if !taken.iter().all(may_take) {
+        let hint = match take {
+            Take::Idle(secs) => format!("not idle for {} minutes yet", secs / 60),
+            _ => "or if nobody works on it any more, add --take, or --take --idle <minutes> to \
+                  let fit judge"
+                .into(),
+        };
         return Err(Error::new(
             "claimed",
             format!(
-                "nothing was claimed: {}; do something else, or if nobody works on it any more, \
-                 add --take",
+                "nothing was claimed: {}; do something else, {hint}",
                 texts.join("; ")
             ),
         )

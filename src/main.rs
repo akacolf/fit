@@ -7,6 +7,7 @@ mod commands;
 mod conflicts;
 mod crash;
 mod credential;
+mod env;
 mod error;
 mod files;
 mod filter;
@@ -94,6 +95,18 @@ struct Warm {
     no_warm: bool,
 }
 
+/// How to prepare a new workspace.
+#[derive(Args)]
+struct Setup {
+    /// Run this in the new workspace, and make none if it fails [default: the setting
+    /// fit.setup]
+    #[arg(long, value_name = "COMMAND")]
+    setup: Option<String>,
+    /// Run nothing, whatever fit.setup says
+    #[arg(long, conflicts_with = "setup")]
+    no_setup: bool,
+}
+
 /// Like `Target`, for commands that also work on the main working tree.
 #[derive(Args)]
 struct Place {
@@ -150,6 +163,8 @@ enum Cmd {
         path: Option<PathBuf>,
         #[command(flatten)]
         warm: Warm,
+        #[command(flatten)]
+        setup: Setup,
         /// Write only this directory and the files above it (repeatable)
         #[arg(long, value_name = "DIR")]
         only: Vec<String>,
@@ -171,6 +186,8 @@ enum Cmd {
         path: Option<PathBuf>,
         #[command(flatten)]
         warm: Warm,
+        #[command(flatten)]
+        setup: Setup,
         /// Write only this directory and the files above it (repeatable)
         #[arg(long, value_name = "DIR")]
         only: Vec<String>,
@@ -339,6 +356,10 @@ enum Cmd {
         /// Even if another workspace has it
         #[arg(long, requires = "tasks", conflicts_with = "release")]
         take: bool,
+        /// With --take: only if the other one has done nothing for so long. Edits, checkpoints
+        /// and running tests count
+        #[arg(long, value_name = "MINUTES", requires = "take")]
+        idle: Option<u32>,
         /// Give these up, or all of the workspace
         #[arg(long)]
         release: bool,
@@ -433,6 +454,11 @@ enum Cmd {
         /// If a commit fails, test it up to this many times more to be sure
         #[arg(long, value_name = "TIMES", default_value_t = 0)]
         reruns: u32,
+        /// Take the commit that broke it back, if the branch passes without it
+        #[arg(long)]
+        revert: bool,
+        #[command(flatten)]
+        signoff: SignOff,
     },
     /// Create a branch, or list all branches
     Branch {
@@ -508,6 +534,8 @@ Settings of fit, which options override:
   fit.verify        The command that `land` and `check` run
   fit.warm          Git-ignored paths to copy to new workspaces and checkouts for
                     tests, separated by commas
+  fit.setup         A command to run in every new workspace, such as npm ci
+  fit.teardown      A command to run in a workspace before `drop` removes it
   fit.jobs          How many tests `land` may run at once to find what fails
   fit.signoff       true if `land`, `commit`, `merge` and `init` are to add a line
                     Signed-off-by
@@ -661,6 +689,15 @@ Settings of fit, which options override:
     Drop {
         #[command(flatten)]
         target: Target,
+        /// Remove all others whose work has landed and that nobody uses any more
+        #[arg(long, conflicts_with = "workspace")]
+        landed: bool,
+        /// With --landed: only if nothing happened there for so long [default: 60]
+        #[arg(long, value_name = "MINUTES", requires = "landed")]
+        idle: Option<u32>,
+        /// Do not run the command of the setting fit.teardown
+        #[arg(long)]
+        no_teardown: bool,
     },
     /// Replace fit itself with the latest release
     Update {
@@ -771,6 +808,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             from,
             path,
             warm,
+            setup,
             only,
             agent,
         } => commands::start(
@@ -785,6 +823,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 warm: settings::warm(&repo, warm.warm, warm.no_warm)?,
                 only,
                 agent,
+                setup: env::command(&repo, setup.setup, setup.no_setup, settings::SETUP)?,
             },
         ),
         Cmd::Spawn {
@@ -793,6 +832,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             from,
             path,
             warm,
+            setup,
             only,
             agent,
         } => commands::spawn(
@@ -806,6 +846,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 warm: settings::warm(&repo, warm.warm, warm.no_warm)?,
                 only,
                 agent,
+                setup: env::command(&repo, setup.setup, setup.no_setup, settings::SETUP)?,
             },
         ),
         Cmd::List => commands::list(&repo),
@@ -957,9 +998,15 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
         Cmd::Claim {
             tasks,
             take,
+            idle,
             release,
             target,
         } => {
+            let take = match (take, idle) {
+                (_, Some(minutes)) => claims::Take::Idle(u64::from(minutes) * 60),
+                (true, None) => claims::Take::Always,
+                (false, None) => claims::Take::Never,
+            };
             if tasks.is_empty() && !release {
                 return claims::list(&repo);
             }
@@ -1023,6 +1070,8 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             warm,
             verify_timeout,
             reruns,
+            revert,
+            signoff,
         } => check::check(
             &repo,
             &Check {
@@ -1041,6 +1090,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 warm: settings::warm(&repo, warm.warm, warm.no_warm)?,
                 timeout_secs: verify_timeout,
                 reruns,
+                revert: revert.then_some(signoff),
             },
         ),
         Cmd::Branch {
@@ -1139,7 +1189,18 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             remote,
             replacing,
         } => remote::push(&repo, &cwd, branch, to, remote, replacing),
-        Cmd::Drop { target } => commands::drop_workspace(&repo, &pick(target)?),
+        Cmd::Drop {
+            target,
+            landed,
+            idle,
+            no_teardown,
+        } => match landed {
+            true => {
+                let secs = u64::from(idle.unwrap_or(60)) * 60;
+                commands::drop_landed(&repo, secs, !no_teardown)
+            }
+            false => commands::drop_workspace(&repo, &pick(target)?, !no_teardown),
+        },
         Cmd::Update { .. }
         | Cmd::Init { .. }
         | Cmd::Clone { .. }

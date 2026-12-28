@@ -6,13 +6,15 @@
 //! culprit is in between, and halving finds it in a few runs.
 
 use crate::commands::{Report, check_warm, report, short};
+use crate::env::Env;
 use crate::error::{Error, Result};
-use crate::git::Expect;
+use crate::git::{By, Expect};
 use crate::queue::TestSite;
 use crate::repo::Repo;
+use crate::signoff::SignOff;
 use crate::store::{ObjectType, Oid};
 use crate::verify::{Outcome, run_logged};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -24,6 +26,8 @@ pub struct Check {
     pub warm: Vec<PathBuf>,
     pub timeout_secs: u64,
     pub reruns: u32,
+    /// Take the culprit back, if the branch passes without it.
+    pub revert: Option<SignOff>,
 }
 
 /// A run that did not pass.
@@ -57,6 +61,7 @@ impl Tester<'_> {
             let outcome = run_logged(
                 &site.path,
                 &self.args.command,
+                &Env::at(self.repo, &site.path)?,
                 Duration::from_secs(self.args.timeout_secs),
                 &self.repo.state.join("logs"),
             )?;
@@ -77,6 +82,82 @@ impl Tester<'_> {
                 return Ok(Some(Failure { outcome, changed }));
             }
         }
+    }
+}
+
+/// What came of taking a commit back.
+enum Undone {
+    /// The new commit, and whether it has exactly the files that passed.
+    Landed(String, bool),
+    /// The branch is as it was.
+    No(String, Value),
+}
+
+/// Take `culprit` back on the branch, if it passes without it. `tip` is what was tested.
+fn take_back(
+    tester: &mut Tester,
+    signoff: SignOff,
+    tip: &str,
+    culprit: &str,
+    subject: &str,
+) -> Result<Undone> {
+    let (repo, args) = (tester.repo, tester.args);
+    let no = |why: String, details| Ok(Undone::No(why, details));
+    let after = repo.git.tree_of(culprit)?;
+    let before = repo.git.tree_before(culprit)?;
+    let merge = repo.merge_trees(&after, &repo.git.tree_of(tip)?, &before)?;
+    if !merge.conflicts.is_empty() {
+        let files = merge.conflicts;
+        let why = format!(
+            "later commits changed the same places in {}",
+            files.join(", ")
+        );
+        return no(why, json!({ "files": files }));
+    }
+    let message = format!(
+        "Revert \"{subject}\"\n\nThis reverts commit {culprit}.\nSince then, this failed: {}\n",
+        args.command
+    );
+    let message = signoff.apply(&repo.git, &message)?;
+    let tested = repo
+        .git
+        .commit_tree(&merge.tree, &[tip], &message, By::User)?;
+    if let Some(failure) = tester.test(&tested)? {
+        let outcome = failure.outcome;
+        return no(
+            "it does not pass without that commit either".into(),
+            json!({ "output": outcome.output, "log": outcome.log, "files": failure.changed }),
+        );
+    }
+
+    let _lock = repo.lock_repo()?;
+    let newest = repo.branch_tip(&args.branch)?;
+    let commit = if newest == tip {
+        tested.clone()
+    } else {
+        // Landings went on during the tests, without tests of their own. To wait until there
+        // are none could take forever, and the branch would stay broken.
+        if !repo.git.is_ancestor(tip, &newest)? {
+            return no("the branch was reset meanwhile".into(), json!({}));
+        }
+        let merge = repo.merge_change(&newest, &merge.tree, tip)?;
+        if !merge.conflicts.is_empty() {
+            let files = merge.conflicts;
+            let why = format!(
+                "newer landings changed the same places in {}",
+                files.join(", ")
+            );
+            return no(why, json!({ "files": files }));
+        }
+        if merge.tree == repo.git.tree_of(&newest)? {
+            return no("someone else has just done it".into(), json!({}));
+        }
+        repo.git
+            .commit_tree(&merge.tree, &[&newest], &message, By::User)?
+    };
+    match repo.advance_branch(&args.branch, &newest, &commit) {
+        Ok(()) => Ok(Undone::Landed(commit, newest == tip)),
+        Err(e) => no(e.message, e.details),
     }
 }
 
@@ -174,7 +255,7 @@ pub fn check(repo: &Repo, args: &Check) -> Result<Report> {
         short(&tip),
         args.command
     );
-    let mut culprit = json!(null);
+    let (mut culprit, mut revert) = (json!(null), json!(null));
     if let Some(id) = suspects.first() {
         let subject = repo
             .git
@@ -194,6 +275,37 @@ pub fn check(repo: &Repo, args: &Check) -> Result<Report> {
             "workspace": landing.as_ref().map(|l| &l.meta.workspace),
             "agent": landing.as_ref().and_then(|l| l.meta.agent.as_ref()),
         });
+        if let Some(signoff) = args.revert {
+            match take_back(&mut tester, signoff, &tip, id, &subject)? {
+                Undone::Landed(commit, exact) => {
+                    if exact {
+                        remember(&commit)?;
+                    }
+                    let rest = match exact {
+                        true => "it passes now",
+                        false => "it passed, but not yet with what landed meanwhile: check again",
+                    };
+                    message += &format!("\nreverted it as {}; {rest}", short(&commit));
+                    return report(
+                        json!({
+                            "branch": branch,
+                            "commit": commit,
+                            "passed": exact,
+                            "reverted": culprit,
+                            "runs": tester.runs,
+                            "command": args.command,
+                            "output": outcome.output,
+                            "log": outcome.log,
+                        }),
+                        message,
+                    );
+                }
+                Undone::No(why, details) => {
+                    message += &format!("\n  not reverted: {why}");
+                    revert = json!({ "reason": why, "details": details });
+                }
+            }
+        }
     } else {
         message += "\n  no commit is known to pass; name one with --good to find the culprit";
     }
@@ -201,6 +313,7 @@ pub fn check(repo: &Repo, args: &Check) -> Result<Report> {
         "branch": branch,
         "commit": tip,
         "culprit": culprit,
+        "not_reverted": revert,
         "last_good": good,
         "runs": tester.runs,
         "command": args.command,

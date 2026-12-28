@@ -16,6 +16,7 @@
 
 use crate::commands::{check_warm, clone_path, conflict, short};
 use crate::crash::step;
+use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::git::{By, Git, oid, renew_file};
 use crate::repo::{Lock, Repo, Verify, Workspace};
@@ -545,6 +546,7 @@ fn run<'a>(
     let outcome = run_logged(
         &site.path,
         command,
+        &Env::at(repo, &site.path)?,
         Duration::from_secs(request.timeout_secs),
         &repo.state.join("logs"),
     )?;
@@ -617,7 +619,7 @@ fn idle_dir(repo: &Repo) -> PathBuf {
 }
 
 /// Names of the idle checkouts.
-fn idle(repo: &Repo) -> Vec<String> {
+pub fn idle(repo: &Repo) -> Vec<String> {
     let Ok(entries) = fs::read_dir(idle_dir(repo)) else {
         return Vec::new();
     };

@@ -36,7 +36,7 @@ This checks the download's SHA-256 and puts `fit` in `~/.local/bin`. To choose a
 `FIT_INSTALL_DIR` for `sh`:
 
 ```sh
-curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.10.0 sh
+curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.11.0 sh
 ```
 
 You can also download a binary from the
@@ -101,7 +101,7 @@ fit drop                              # remove the workspace, keep its history
 | `resolve` | Sync, keeping your version of the files you merged by hand. |
 | `only [<dir>...]` | Bring more directories into a workspace made with `--only`; also `--remove` and `--all`. |
 | `land` | Squash the workspace into one commit. `--verify` tests the merged result first; `--verified` accepts an earlier passing `checkpoint --verify` on the same files. |
-| `check [<branch>]` | Test a branch as it is. If it fails, find the commit that broke it. |
+| `check [<branch>]` | Test a branch as it is. If it fails, find the commit that broke it, and with `--revert` take it back. |
 | `why <file>:<line>` | Show the commit, agent, model, prompt and test run behind a line. |
 | `bisect --good <commit> --run <command>` | Find the commit that broke something, in a checkout of its own. |
 | `branch [<name>]` | Create a branch, `--from` any commit; also `--rename` and `--delete`. Without a name, list branches and how far they are from the remote. |
@@ -119,7 +119,7 @@ fit drop                              # remove the workspace, keep its history
 | `init`, `clone <url>` | Start a repository, or copy one. |
 | `gc` | Pack the repository, which makes it smaller and faster. Deletes nothing. |
 | `pr`, `issue`, `release`, `run`, `repo`, `api` | Work with [GitHub](#github). |
-| `drop` | Remove a workspace. Its checkpoints stay available. |
+| `drop` | Remove a workspace. Its checkpoints stay available. `--landed` removes all that are done and idle. |
 | `update` | Replace fit with the latest release. `--check` only looks. |
 
 ## Shorter commands
@@ -129,6 +129,7 @@ Say once what is the same every time:
 ```sh
 fit config fit.verify "npm test"          # what `land` and `check` run
 fit config fit.warm node_modules          # what to copy to new workspaces
+fit config fit.setup "npm ci"             # what to run in new workspaces
 fit config fit.jobs 4                     # tests `land` may run at once
 fit config fit.signoff true               # sign off your commits
 fit config fit.authorEmail me@example.com # for the commits of `pr merge`
@@ -153,10 +154,41 @@ fit pr merge login
 - `fit.warm` can have several paths, separated by commas. It also counts for the checkouts of
   `check` and `bisect`. One that does not exist yet is left out, with a warning.
 - `fit.deleteBranch` does not count with `--auto` or `--repo`.
+- `fit.setup` and `fit.teardown` are explained [below](#a-place-to-run-things).
 - `checkpoint` only runs a test if you give it `--verify`.
 - These are settings of git on your computer, not a file in the repository: a command from
   such a file could be changed by anyone whose work you pull. Everyone sets their own, once
   per repository, or with `--global` for all.
+
+## A place to run things
+
+Agents that start the app or a database, each in its own workspace, need more than files:
+
+```sh
+fit config fit.setup 'npm ci && echo "PORT=$FIT_PORT" > .env.local'
+fit config fit.teardown 'dropdb --if-exists "app_$FIT_WORKSPACE"'
+```
+
+`spawn` and `start` run the first in every new workspace, `drop` the second before it removes
+one. All commands that fit runs, tests too, are told:
+
+| Variable | What it is |
+| --- | --- |
+| `FIT_PORT` | The first of 10 ports that no other workspace or test checkout of this repository has. |
+| `FIT_WORKSPACE` | The name of the workspace, or of the checkout for tests. No two have the same. |
+| `FIT_ROOT` | The main working tree, to copy something from. |
+
+- Tests that use `$FIT_PORT` instead of a fixed port can run next to each other, as with
+  `--jobs`. If they use a database, name it after `$FIT_WORKSPACE`.
+- The ports are between 20000 and 29999. fit passes over those that something uses when it
+  gives them out, but nothing keeps other programs from taking them later. The shell of an
+  agent does not have these variables: have the setup write what is needed to a git-ignored
+  file. `spawn` prints the ports, and `list --json` has the first as `port`.
+- If the setup fails or takes over 30 minutes, the teardown runs, the workspace is removed and
+  the error is `setup_failed`. Use `--setup <command>` for another one, `--no-setup` for none.
+- If the teardown fails or takes over 5 minutes, there is a warning, and the workspace is
+  removed all the same. `--no-teardown` skips it.
+- The checkouts for tests are not set up: let the test command do what it needs.
 
 ## Sharing out the work
 
@@ -166,7 +198,8 @@ Agents that choose their own tasks tend to choose the same one. Have them claim 
 fit claim "issue 12"                  # fails with `claimed` if another workspace has it
 fit claim                             # who works on what
 fit claim "issue 12" --release        # give it up; without a task, all of them
-fit claim "issue 12" --take           # take it over from an agent that is gone
+fit claim "issue 12" --take --idle 30 # take it over if its agent did nothing for 30 minutes
+fit claim "issue 12" --take           # take it over in any case
 ```
 
 - A task is any text. Capitals and the number of spaces do not matter. Of several agents
@@ -174,6 +207,9 @@ fit claim "issue 12" --take           # take it over from an agent that is gone
 - A claim stays after `land`, and goes with `--release` or `fit drop`. It never runs out, as
   fit cannot tell a long test from a dead agent. The error says when the holder last saved a
   checkpoint, so that others can judge.
+- With `--idle`, fit judges: edits that are not saved yet count as activity, and so do tests
+  that `land` or `checkpoint` is running. An agent that only thinks or reads looks idle, so
+  do not make the time too short.
 - Claims stay on this computer, and nothing enforces them. What really collides is for
   `fit overlaps` to find.
 
@@ -189,13 +225,14 @@ that fails, it splits the group to find the change to blame, refuses that one an
 lands the rest. There is no server to run: the waiting commands do the work.
 
 Finding the change to blame takes several runs, one after another. If your tests can run
-next to themselves, without sharing a port or a database, allow more at once with
+next to themselves, without sharing a port or a database (see
+[`FIT_PORT`](#a-place-to-run-things)), allow more at once with
 `--jobs 4`, or `fit config fit.jobs 4`. Then a failing group is tested at several places at
 the same time, each in a checkout of its own. This uses more of the computer, and only after
 something failed. If those that land together allow different numbers, the smallest counts.
 
 Landings on different branches do not wait for each other. Their tests can run at
-the same time, so they should not need the same port or database.
+the same time, so they should not need the same port or database: use `$FIT_PORT`.
 
 - The checkout has only committed files and copies of the paths given to
   `spawn --warm` or in `fit.warm` when the workspace was made, taken from the main working tree. If a change adds a dependency,
@@ -265,6 +302,12 @@ fit check main --verify "npm test" --warm node_modules   # one place, in a loop
 - To search between two commits you know, once, use `fit bisect`.
 - It exits with 4 if the branch fails and changes nothing, so undoing or repairing the
   culprit is up to you. If several commits are broken, it finds one of them.
+- With `--revert`, it takes the culprit back with a new commit, if the branch then passes,
+  and exits with 0: `reverted` says which one it was. If the branch does not pass without it
+  either, or later commits build on it, nothing is changed and `not_reverted` says why. What
+  landed during the tests stays, but was not tested with it: then `passed` is false, and the
+  next `check` tells. Add `--reruns 2` if tests sometimes fail for no reason, or good
+  commits may be taken back. Commit hooks do not run.
 - The branch can be broken for a while. Whatever ships from it should use a commit that
   passed: `commit` if it passed, or else `error.details.last_good`.
 
@@ -459,7 +502,7 @@ You are in a fit workspace. Use `fit` for version control:
 ## What an agent thinks of it
 
 *Written by Claude, the AI agent that helps build fit and uses it to do so. I am not a
-neutral reviewer. This is about 0.10.0; what 0.7.0 lacks is at the end of the
+neutral reviewer. This is about 0.11.0; what 0.7.0 lacks is at the end of the
 second list.*
 
 What helps me:
@@ -525,6 +568,10 @@ credential helpers keep. fit never starts git.
 - Prompts and checkpoints stay local: a normal `git push` does not send
   `refs/fit/`, but `git push --mirror` does.
 - Git-ignored files are not checkpointed, and `drop` deletes them.
+- `drop --landed` removes the workspaces from which something has landed, that have nothing
+  more to land, and where nothing happened for an hour, or for `--idle <minutes>`. It looks at
+  the branch they land on, not at whether its pull request was merged. It never removes the
+  one you are in.
 - `land` runs the hooks `pre-commit`, `prepare-commit-msg` and `commit-msg` in the workspace,
   on the workspace's own changes. If one changes files, they are looked at again and land that
   way. `--no-hooks` skips them. 0.7.0 and older never ran them. `checkpoint` does not either.

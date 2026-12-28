@@ -36,7 +36,7 @@ This checks the download's SHA-256 and puts `fit` in `~/.local/bin`. To choose a
 `FIT_INSTALL_DIR` for `sh`:
 
 ```sh
-curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.14.0 sh
+curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.13.5 sh
 ```
 
 ### Let your agent install it

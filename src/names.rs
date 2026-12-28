@@ -4,9 +4,9 @@
 //! give it back to us. So a name that is not UTF-8 is written in quotes, as git does it:
 //! `"caf\351.txt"`. Everywhere in fit, a name in a `String` is one of these.
 
+use crate::sys::{OsStrExt, OsStringExt};
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 
 /// A name as text.
@@ -74,7 +74,11 @@ fn unquoted(text: &str) -> Option<Vec<u8>> {
 fn typed(given: &OsStr) -> String {
     let given = given.as_bytes();
     if let Ok(text) = std::str::from_utf8(given) {
-        return text.to_string();
+        // One in quotes came from us, and has backslashes that mean something else.
+        if text.contains('"') {
+            return text.to_string();
+        }
+        return String::from_utf8_lossy(&crate::sys::with_slashes(given)).into_owned();
     }
     let colon = given.iter().position(|b| *b == b':');
     if let Some((before, after)) = colon.map(|i| given.split_at(i + 1))
@@ -153,6 +157,7 @@ mod tests {
         assert_eq!(shown(b"\"\\351\""), "\"\\\"\\\\351\\\"\"");
     }
 
+    #[cfg(unix)]
     #[test]
     fn names_can_be_typed_as_they_are() {
         let read = |text: &[u8]| typed(OsStr::from_bytes(text));

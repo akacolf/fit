@@ -7,7 +7,7 @@ use crate::store::{self, Repository, raw};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Once;
 
 #[repr(C)]
@@ -265,7 +265,8 @@ extern "C" fn cleanup(_: *mut Filter, payload: *mut c_void) {
 }
 
 fn run(job: &Job, input: &[u8]) -> std::result::Result<Vec<u8>, String> {
-    let mut child = Command::new("sh")
+    let mut child = crate::sys::sh()
+        .map_err(|e| e.to_string())?
         .args(["-c", &job.command])
         .current_dir(&job.top)
         .stdin(Stdio::piped())
@@ -296,8 +297,7 @@ pub fn smudge(
     path: &Path,
     stored: &[u8],
 ) -> std::result::Result<Option<Vec<u8>>, store::Error> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = CString::new(path.as_os_str().as_bytes())?;
+    let path = CString::new(crate::sys::git_path(path))?;
     let mut list = std::ptr::null_mut();
     let mut out = raw::git_buf {
         ptr: std::ptr::null_mut(),

@@ -97,7 +97,7 @@ fn start_looking(file: &Path) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // Ctrl-C is not meant for it.
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    crate::sys::detach(&mut cmd);
     // Not waited for: it goes on after this command.
     let _ = cmd.spawn();
 }
@@ -116,9 +116,14 @@ fn var(name: &str) -> Option<OsString> {
 
 /// One for all repositories.
 fn file() -> Option<PathBuf> {
-    let caches = var("XDG_CACHE_HOME")
+    let own = if cfg!(windows) {
+        "LOCALAPPDATA"
+    } else {
+        "XDG_CACHE_HOME"
+    };
+    let caches = var(own)
         .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(var("HOME")?).join(".cache")))?;
+        .or_else(|| Some(PathBuf::from(crate::sys::home()?).join(".cache")))?;
     Some(caches.join("fit/update.json"))
 }
 

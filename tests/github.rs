@@ -1,5 +1,7 @@
 //! The commands for GitHub, with stand-ins for it in `shim`.
 
+#![cfg(unix)] // the stand-ins for curl and ssh are scripts
+
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -23,10 +23,10 @@ pub struct Init {
 pub fn init(cwd: &Path, dir: Option<&Path>, args: Init) -> Result<Report> {
     let dir = dir.map_or(cwd.to_path_buf(), |d| cwd.join(d));
     fs::create_dir_all(&dir)?;
-    let dir = fs::canonicalize(dir)?;
+    let dir = crate::sys::canonicalize(dir)?;
     let git = Git::at(&dir);
     if let Ok(Some(top)) = git.with(|r| Ok(r.workdir().map(Path::to_path_buf)))
-        && fs::canonicalize(&top)? != dir
+        && crate::sys::canonicalize(&top)? != dir
     {
         return Err(Error::new(
             "inside_repo",
@@ -140,7 +140,7 @@ pub fn clone(cwd: &Path, args: Clone) -> Result<Report> {
     };
     let path = cwd.join(dir);
     net::clone(cwd, &args.url, &path, args.branch.as_deref(), args.depth)?;
-    let path = fs::canonicalize(path)?;
+    let path = crate::sys::canonicalize(path)?;
     let git = Git::at(&path);
     let commit = git.commit_id("HEAD").ok();
     let mut shown = format!("cloned into {}", path.display());
@@ -207,7 +207,8 @@ fn global_config() -> Result<PathBuf> {
     if let Some(file) = var("GIT_CONFIG_GLOBAL") {
         return Ok(file.into());
     }
-    let home = PathBuf::from(var("HOME").ok_or_else(|| Error::new("io", "HOME is not set"))?);
+    let home =
+        PathBuf::from(crate::sys::home().ok_or_else(|| Error::new("io", "HOME is not set"))?);
     let usual = home.join(".gitconfig");
     let other = var("XDG_CONFIG_HOME")
         .map_or(home.join(".config"), PathBuf::from)

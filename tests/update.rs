@@ -1,5 +1,7 @@
 //! `fit update`, with a stand-in for GitHub.
 
+#![cfg(unix)] // the stand-in for curl is a script
+
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

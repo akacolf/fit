@@ -24,7 +24,7 @@ medians of five Linux machines:
 
 ## Install
 
-For macOS, and Linux with glibc 2.35 or newer, such as Ubuntu 22.04 or Debian 12. Git
+For macOS, Windows 10 or newer, and Linux with glibc 2.35 or newer, such as Ubuntu 22.04 or Debian 12. Git
 need not be installed. Repositories stay normal git repositories, so you and your tools
 can go on using git in them.
 
@@ -32,12 +32,34 @@ can go on using git in them.
 curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | sh
 ```
 
-This checks the download's SHA-256 and puts `fit` in `~/.local/bin`. To choose a version or another directory, set `FIT_VERSION` or
+On Windows, in PowerShell:
+
+```powershell
+irm https://github.com/akacolf/fit/releases/latest/download/install.ps1 | iex
+```
+
+This checks the download's SHA-256 and puts `fit` in `~/.local/bin`, which on Windows it also adds
+to your `PATH`. To choose a version or another directory, set `FIT_VERSION` or
 `FIT_INSTALL_DIR` for `sh`:
 
 ```sh
 curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.13.5 sh
 ```
+
+### On Windows
+
+fit does the same as elsewhere. What differs:
+
+- Commands that you give to fit, as with `--verify` or `fit.setup`, run in the `sh` that comes with
+  [Git for Windows](https://git-scm.com/download/win), so they are the same for everyone who works on
+  a project. Without it they run in `cmd`, where it is `%FIT_PORT%` instead of `$FIT_PORT`.
+- Git hooks, credential helpers that are scripts, and filters such as Git LFS need that `sh`. Without
+  it, fit says so and changes nothing.
+- Windows keeps a directory while a program is in it. If you `drop` a workspace that a shell is in, its
+  empty directory stays, and is not in the way of a new one.
+- A commit with a file that Windows cannot have, such as `aux.txt` or `a:b`, cannot be checked out.
+  fit then stops with `impossible_name` before it changes anything.
+- Links become small files that say where they lead, as with git, unless `core.symlinks` is on.
 
 ### Let your agent install it
 

@@ -29,7 +29,8 @@ existing one does, open an issue first, so that you do not build something that 
 ## Setting up
 
 You need Rust 1.89 or newer with `rustfmt` and `clippy`, a C compiler, and git. fit itself never
-starts git, but the tests do. fit runs on macOS and Linux.
+starts git, but the tests do. fit runs on macOS, Linux and Windows. What
+differs between them is in `src/sys`.
 
 With fit, which is how fit itself is developed:
 
@@ -65,8 +66,8 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-`cargo test --locked` runs everything. CI does that too, on Ubuntu and macOS, and both have to pass
-before a pull request can be merged.
+`cargo test --locked` runs everything. CI does that too, on Ubuntu, macOS and Windows, and all have to
+pass before a pull request can be merged.
 
 ## Opening a pull request
 

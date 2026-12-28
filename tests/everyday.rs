@@ -1,5 +1,7 @@
 //! What fit does so that nobody has to use git next to it.
 
+mod os;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -80,11 +82,10 @@ fn commit(dir: &Path, file: &str, text: &str) -> String {
 }
 
 fn hook(repo: &Path, name: &str, script: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let file = repo.join(".git/hooks").join(name);
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    os::make_runnable(&file);
 }
 
 impl Sandbox {
@@ -326,7 +327,7 @@ fn a_shallow_clone_may_lack_the_common_commit() {
     commit(&s.repo, "b.txt", "B\n");
     git(&s.repo, &["switch", "-q", "other"]);
     commit(&s.repo, "c.txt", "c\n");
-    let from = format!("file://{}", s.repo.display());
+    let from = os::file_url(&s.repo);
     let to = s.repo.with_file_name("shallow");
     let to = to.to_str().unwrap();
     git(
@@ -905,7 +906,7 @@ fn a_clone_that_failed_can_be_tried_again() {
 fn a_shallow_clone_is_not_mistaken_for_the_whole() {
     let s = Sandbox::new();
     commit(&s.repo, "c.txt", "c\n");
-    let from = format!("file://{}", s.repo.display());
+    let from = os::file_url(&s.repo);
     let dir = s.repo.parent().unwrap();
     fit(dir, &["clone", &from, "copy", "--depth", "1"]);
     let ws = fit(&dir.join("copy"), &["spawn", "one"]);
@@ -1201,8 +1202,7 @@ fn in_a_working_tree_that_git_made_errors_say_where_to_go() {
             other.to_str().unwrap(),
         ],
     );
-    let root = fs::canonicalize(&s.repo).unwrap();
-    let root = root.to_str().unwrap();
+    let root = os::real(&s.repo);
     // Not that `--main` is about the files here.
     let said = hint(&other, &["diff"], "no_workspace");
     let main = format!("for the main working tree at {root}, add --main");
@@ -1210,7 +1210,7 @@ fn in_a_working_tree_that_git_made_errors_say_where_to_go() {
     let said = hint(&other, &["checkpoint"], "no_workspace");
     assert!(!said.contains("fit save"), "{said}");
     let said = hint(&other, &["save"], "no_workspace");
-    assert!(said.contains(root), "{said}");
+    assert!(said.contains(&root), "{said}");
     assert!(!said.contains("--workspace"), "{said}");
 
     // A bare repository has no main working tree.
@@ -1369,13 +1369,12 @@ fn hooks_have_a_say_in_commits() {
 
 #[test]
 fn a_hook_that_cannot_run_afterwards_changes_nothing() {
-    use std::os::unix::fs::PermissionsExt;
     let s = Sandbox::new();
     for name in ["post-merge", "post-commit", "post-checkout"] {
         let file = s.repo.join(".git/hooks").join(name);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, "#!/no/such/program\n").unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        os::make_runnable(&file);
     }
     let ws = s.spawn("one");
     for verify in [&[][..], &["--verify", "true"]] {
@@ -1392,7 +1391,9 @@ fn a_hook_that_cannot_run_afterwards_changes_nothing() {
     fit(&s.repo, &["switch", "side"]);
     let out = command(&s.repo, &["switch", "main"]).output().unwrap();
     let said = String::from_utf8_lossy(&out.stderr);
-    assert!(said.contains("warning: could not run the hook"), "{said}");
+    // On Windows it is `sh` that finds out.
+    let why = ["warning: could not run the hook", "bad interpreter"];
+    assert!(why.iter().any(|w| said.contains(w)), "{said}");
 }
 
 #[test]
@@ -1877,9 +1878,12 @@ fn landing_packs_when_there_is_much() {
             many.join(i.to_string()).to_str().unwrap().into()
         })
         .collect();
-    let mut args = vec!["hash-object", "-w"];
-    args.extend(names.iter().map(String::as_str));
-    git(&s.repo, &args);
+    // Windows takes no longer lines.
+    for some in names.chunks(200) {
+        let mut args = vec!["hash-object", "-w"];
+        args.extend(some.iter().map(String::as_str));
+        git(&s.repo, &args);
+    }
     let sample = s.repo.join(".git/objects/17");
     assert!(fs::read_dir(&sample).unwrap().count() > 0);
     let ws = s.spawn("one");
@@ -1944,6 +1948,7 @@ fn status_sees_what_is_staged_also_where_the_files_are_as_committed() {
     assert_eq!(changes(), one("new.txt", "added"));
 }
 
+#[cfg(unix)]
 #[test]
 fn files_of_a_working_tree_are_listed_as_those_of_a_commit() {
     let s = Sandbox::new();
@@ -1953,7 +1958,7 @@ fn files_of_a_working_tree_are_listed_as_those_of_a_commit() {
     for file in ["d/e/f", "d/g", "d-e/h", "d.txt"] {
         write(&s.repo, file, "x\n");
     }
-    std::os::unix::fs::symlink("d.txt", s.repo.join("link")).unwrap();
+    os::symlink("d.txt", s.repo.join("link")).unwrap();
     git(&s.repo, &["add", "."]);
     git(&s.repo, &["commit", "-q", "-m", "more"]);
     let ws = s.spawn("one");

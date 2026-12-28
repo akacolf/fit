@@ -43,6 +43,7 @@ mod sign;
 mod signoff;
 mod sparse;
 mod store;
+mod sys;
 mod tags;
 mod transport;
 mod tree;
@@ -72,6 +73,7 @@ use std::time::Duration;
 #[derive(Parser)]
 #[command(
     name = "fit",
+    bin_name = "fit",
     version,
     after_help = "\
 Agents: run `fit guide` first. It says how to work with fit, and what to use instead of git.
@@ -1392,6 +1394,20 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
 }
 
 fn main() -> ExitCode {
+    // Windows gives the first thread much less room than other systems do, and less than the
+    // many commands need to be read.
+    #[cfg(windows)]
+    return std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(fit)
+        .map(|thread| thread.join())
+        .unwrap_or_else(|e| panic!("could not start: {e}"))
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    #[cfg(not(windows))]
+    fit()
+}
+
+fn fit() -> ExitCode {
     for var in git::REDIRECTING_VARS {
         // SAFETY: no other thread is running yet.
         unsafe { std::env::remove_var(var) };

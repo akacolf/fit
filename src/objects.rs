@@ -3,11 +3,10 @@
 //! Each object is hashed as it is read, so damaged data is never taken for good.
 
 use crate::store::{ObjectFormat, ObjectType, Oid};
+use crate::sys::{Mapped, OsStrExt};
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::hash::Hash;
-use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -260,56 +259,6 @@ fn add_dirs(dir: &Path, depth: usize, all: &mut Vec<PathBuf>) {
         if !line.is_empty() && line[0] != b'#' {
             add_dirs(&dir.join(std::ffi::OsStr::from_bytes(line)), depth + 1, all);
         }
-    }
-}
-
-/// A file in memory, read as needed.
-pub struct Mapped {
-    start: *mut libc::c_void,
-    len: usize,
-}
-
-// SAFETY: nobody writes to the memory, and it stays until the value is dropped.
-unsafe impl Send for Mapped {}
-unsafe impl Sync for Mapped {}
-
-impl Mapped {
-    pub fn open(path: &Path) -> Option<Self> {
-        let file = File::open(path).ok()?;
-        let meta = file.metadata().ok()?;
-        let len = usize::try_from(meta.len()).ok()?;
-        if !meta.is_file() || len == 0 {
-            return None;
-        }
-        // SAFETY: a new mapping of an open file. Git never changes a pack that has its
-        // name, and one that is deleted stays readable.
-        let start = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        (start != libc::MAP_FAILED).then_some(Self { start, len })
-    }
-}
-
-impl std::ops::Deref for Mapped {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        // SAFETY: the mapping has this length and lives as long as `self`.
-        unsafe { std::slice::from_raw_parts(self.start.cast(), self.len) }
-    }
-}
-
-impl Drop for Mapped {
-    fn drop(&mut self) {
-        // SAFETY: made by `open`, and nothing borrows from it any more.
-        unsafe { libc::munmap(self.start, self.len) };
     }
 }
 
@@ -973,13 +922,14 @@ mod tests {
         let copy = packs.join("pack-copy.pack");
         fs::copy(&pack, &copy).unwrap();
         fs::copy(&first[0], copy.with_extension("idx")).unwrap();
+        // While a repository is open, libgit2 counts the pack that is gone, and Windows keeps it.
+        drop(r);
         fs::remove_file(&pack).unwrap();
         assert_eq!(ours.read(id).unwrap().0, ObjectType::Commit);
-        // While a repository is open, libgit2 counts the pack that is gone.
-        drop(r);
         assert_eq!(compare(dir.path()).0, count);
     }
 
+    #[cfg(unix)]
     #[test]
     fn damage_is_noticed_and_never_crashes() {
         use std::os::unix::fs::PermissionsExt;

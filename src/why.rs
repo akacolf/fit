@@ -9,8 +9,6 @@ use crate::git::{Blame, By, Git};
 use crate::names;
 use crate::repo::{Checkpoint, Kind, Repo, Verify};
 use serde_json::json;
-use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 struct Trail {
@@ -35,7 +33,7 @@ pub fn why(repo: &Repo, cwd: &Path, spot: &str) -> Result<Report> {
     if line == 0 {
         return Err(usage());
     }
-    let full = match fs::canonicalize(cwd.join(names::path(file))) {
+    let full = match crate::sys::canonicalize(cwd.join(names::path(file))) {
         Ok(full) => full,
         Err(_) => absent(repo, cwd, file)?
             .ok_or_else(|| Error::new("unknown_file", format!("{file} does not exist")))?,
@@ -46,7 +44,7 @@ pub fn why(repo: &Repo, cwd: &Path, spot: &str) -> Result<Report> {
             format!("{file} is outside this working tree"),
         )
     })?;
-    let path = names::shown(path.as_os_str().as_bytes());
+    let path = names::shown(&crate::sys::git_path(path));
 
     let (found, trail) = trace(repo, &path, line)?;
     let commit_message = match &trail.commit {
@@ -149,7 +147,7 @@ fn absent(repo: &Repo, cwd: &Path, file: &str) -> Result<Option<PathBuf>> {
     let Some(ws) = repo.current()?.filter(|ws| !ws.only.is_empty()) else {
         return Ok(None);
     };
-    let mut full = fs::canonicalize(cwd)?;
+    let mut full = crate::sys::canonicalize(cwd)?;
     for part in names::path(file).components() {
         match part {
             Component::ParentDir => drop(full.pop()),
@@ -164,7 +162,7 @@ fn absent(repo: &Repo, cwd: &Path, file: &str) -> Result<Option<PathBuf>> {
     let tree = repo.snapshot(&ws)?;
     let known = repo
         .git
-        .entry(&tree, &names::shown(path.as_os_str().as_bytes()))?
+        .entry(&tree, &names::shown(&crate::sys::git_path(path)))?
         .is_some();
     Ok(known.then_some(full))
 }

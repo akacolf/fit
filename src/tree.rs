@@ -9,12 +9,12 @@ use crate::repo::{Repo, SharedIndex, Workspace};
 use crate::setup::{looks_secret, save_first};
 use crate::signoff::SignOff;
 use crate::store;
+use crate::sys::OsStrExt;
 use crate::{files, habits, hooks, inspect, sparse};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// Commit everything that changed in the main working tree.

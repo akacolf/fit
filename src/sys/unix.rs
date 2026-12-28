@@ -1,0 +1,444 @@
+//! macOS and Linux.
+
+use crate::store::Repository;
+use std::borrow::Cow;
+use std::ffi::{CString, OsStr};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+pub use std::os::unix::ffi::{OsStrExt, OsStringExt};
+pub use std::os::unix::fs::MetadataExt;
+
+pub const HOME: &[&str] = &["HOME"];
+/// The name of a program's file.
+pub const EXE: &str = "";
+
+// --- files
+
+pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
+    fs::canonicalize(path)
+}
+
+pub fn with_slashes(path: &[u8]) -> Cow<'_, [u8]> {
+    Cow::Borrowed(path)
+}
+
+/// Whether git can have a file of this name here.
+pub fn can_name(_: &[u8]) -> bool {
+    true
+}
+
+/// Whether links can be made in a working tree. If not, git writes files that say where
+/// they lead.
+pub fn has_links(_: &Repository) -> bool {
+    true
+}
+
+pub fn symlink(target: &[u8], link: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(OsStr::from_bytes(target), link)
+}
+
+/// Remove a file or a link.
+pub fn remove(path: &Path, _: &Metadata) -> io::Result<()> {
+    fs::remove_file(path)
+}
+
+/// Have a file or directory that was written before reach the disk.
+pub fn flush(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+/// Get out of a directory that is about to be removed, if that is needed.
+pub fn leave(_dir: &Path, _to: &Path) {}
+
+/// Whether a file can be run just if `wanted`.
+pub fn runs_as(wanted: bool, meta: &Metadata) -> bool {
+    wanted == (meta.mode() & 0o100 != 0)
+}
+
+/// Whether git would run this file as a hook.
+pub fn is_hook(meta: &Metadata) -> bool {
+    meta.is_file() && meta.mode() & 0o111 != 0
+}
+
+/// For a file that is to be made, which can be run or not.
+pub fn runnable(options: &mut OpenOptions, yes: bool) -> &mut OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(if yes { 0o777 } else { 0o666 })
+}
+
+/// For a file that is to be made, which nobody else may read.
+pub fn private(options: &mut OpenOptions) -> &mut OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600)
+}
+
+/// Make a directory that nobody else may look into.
+pub fn private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+/// Take a lock for ourselves, waiting for it. It goes with the file, or with this process.
+pub fn lock(file: &File) -> io::Result<()> {
+    file.lock()
+}
+
+pub fn lock_shared(file: &File) -> io::Result<()> {
+    file.lock_shared()
+}
+
+/// Whether we have the lock now.
+pub fn try_lock(file: &File) -> io::Result<bool> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// A file in memory, read as needed.
+pub struct Mapped {
+    start: *mut libc::c_void,
+    len: usize,
+}
+
+// SAFETY: nobody writes to the memory, and it stays until the value is dropped.
+unsafe impl Send for Mapped {}
+unsafe impl Sync for Mapped {}
+
+impl Mapped {
+    pub fn open(path: &Path) -> Option<Self> {
+        let file = File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        let len = usize::try_from(meta.len()).ok()?;
+        if !meta.is_file() || len == 0 {
+            return None;
+        }
+        // SAFETY: a new mapping of an open file. Git never changes a pack that has its
+        // name, and one that is deleted stays readable.
+        let start = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        (start != libc::MAP_FAILED).then_some(Self { start, len })
+    }
+
+    /// For one that others replace while we have it.
+    pub fn open_replaceable(path: &Path) -> Option<Self> {
+        Self::open(path)
+    }
+}
+
+impl std::ops::Deref for Mapped {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: the mapping has this length and lives as long as `self`.
+        unsafe { std::slice::from_raw_parts(self.start.cast(), self.len) }
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // SAFETY: made by `open`, and nothing borrows from it any more.
+        unsafe { libc::munmap(self.start, self.len) };
+    }
+}
+
+// --- text and time
+
+/// A regular expression as `grep` takes them, from the system's own library.
+pub struct Regex(Box<libc::regex_t>);
+
+impl Regex {
+    pub fn new(text: &str, extended: bool, ignore_case: bool) -> Option<Self> {
+        let pattern = CString::new(text).ok()?;
+        let mut flags = libc::REG_NOSUB;
+        flags |= if extended { libc::REG_EXTENDED } else { 0 };
+        flags |= if ignore_case { libc::REG_ICASE } else { 0 };
+        // SAFETY: `regcomp` fills it in, and it is only used if that worked.
+        unsafe {
+            let mut regex: Box<libc::regex_t> = Box::new(std::mem::zeroed());
+            let failed = libc::regcomp(&mut *regex, pattern.as_ptr(), flags);
+            (failed == 0).then_some(Self(regex))
+        }
+    }
+
+    pub fn matches(&self, line: &[u8]) -> bool {
+        let Ok(line) = CString::new(line) else {
+            return false;
+        };
+        // SAFETY: both are valid, and no positions are asked for.
+        unsafe { libc::regexec(&*self.0, line.as_ptr(), 0, std::ptr::null_mut(), 0) == 0 }
+    }
+}
+
+impl Drop for Regex {
+    fn drop(&mut self) {
+        // SAFETY: made by `regcomp`, and freed once.
+        unsafe { libc::regfree(&mut *self.0) }
+    }
+}
+
+pub fn contains(all: &[u8], part: &[u8]) -> bool {
+    // SAFETY: both are read for the lengths that are given.
+    !unsafe {
+        libc::memmem(
+            all.as_ptr().cast(),
+            all.len(),
+            part.as_ptr().cast(),
+            part.len(),
+        )
+    }
+    .is_null()
+}
+
+/// Seconds since 1970 of a time in UTC.
+pub fn from_utc(parts: &mut libc::tm) -> i64 {
+    // SAFETY: it reads and tidies up the value it is given.
+    unsafe { libc::timegm(parts) }
+}
+
+/// The same of a time here.
+pub fn from_local(parts: &mut libc::tm) -> i64 {
+    // SAFETY: it reads and tidies up the value it is given.
+    unsafe { libc::mktime(parts) }
+}
+
+pub fn to_local(time: i64) -> libc::tm {
+    // SAFETY: both point to values of ours.
+    unsafe {
+        let mut parts = std::mem::zeroed();
+        libc::localtime_r(&time, &mut parts);
+        parts
+    }
+}
+
+// --- programs
+
+/// A shell that runs what the user wrote.
+pub fn shell(command: &str) -> Command {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", command]);
+    cmd
+}
+
+/// `sh` itself, for scripts that are written for it.
+pub fn sh() -> io::Result<Command> {
+    Ok(Command::new("sh"))
+}
+
+/// Run a hook. A script without a first line that says what runs it is for `sh`.
+pub fn start_hook(hook: &Path, start: impl Fn(Command) -> io::Result<Child>) -> io::Result<Child> {
+    match start(Command::new(hook)) {
+        Err(e) if e.raw_os_error() == Some(libc::ENOEXEC) => {
+            let mut shell = sh()?;
+            shell.arg(hook);
+            start(shell)
+        }
+        other => other,
+    }
+}
+
+/// Have a program go on when we are done, whatever is typed in the terminal.
+pub fn detach(cmd: &mut Command) -> &mut Command {
+    std::os::unix::process::CommandExt::process_group(cmd, 0)
+}
+
+/// Whether a process is there.
+pub fn is_running(pid: u32) -> bool {
+    // SAFETY: signal 0 only asks whether the process is there.
+    i32::try_from(pid).is_ok_and(|pid| unsafe { libc::kill(pid, 0) } == 0)
+}
+
+/// How many programs are waiting for a core, on average. `None` if that is not known.
+pub fn load() -> Option<f64> {
+    let mut load = [0_f64];
+    // SAFETY: there is room for the one number that is asked for.
+    (unsafe { libc::getloadavg(load.as_mut_ptr(), 1) } == 1).then_some(load[0])
+}
+
+pub fn prepare(cmd: &mut Command) -> &mut Command {
+    cmd
+}
+
+/// A process and all that it started.
+pub struct Family(u32);
+
+/// How long to go after processes that keep starting others.
+const CHASE: Duration = Duration::from_secs(5);
+
+impl Family {
+    pub fn of(child: &Child) -> io::Result<Self> {
+        Ok(Self(child.id()))
+    }
+
+    /// Whether all are gone, after the first one ended. All of them have `log` open, which was
+    /// locked for them.
+    pub fn is_gone(&self, log: &Path) -> io::Result<bool> {
+        try_lock(&File::open(log)?)
+    }
+
+    /// Kill all, and tell whether all of them could be stopped. The command is not put in a
+    /// process group of its own, because then Ctrl-C would no longer reach it.
+    pub fn kill(&self) -> bool {
+        let root = self.0;
+        let start = Instant::now();
+        let mut doomed = vec![root];
+        // If a process dies before one that it has just started is seen, no one can tell
+        // any more where that came from. So first keep all of them from starting others.
+        // Each is stopped as soon as it is seen: by the time a list of all processes is
+        // made, the last of them could have started the next one.
+        let mut all = signal(root, libc::SIGSTOP);
+        let (mut again, mut first) = (true, true);
+        while again {
+            again = first;
+            first = false;
+            let mut i = 0;
+            while i < doomed.len() && start.elapsed() < CHASE {
+                for child in children(doomed[i]) {
+                    if !doomed.contains(&child) {
+                        // It is no use to wait for those of other users, as with sudo.
+                        let stopped = signal(child, libc::SIGSTOP);
+                        again |= stopped;
+                        all &= stopped;
+                        doomed.push(child);
+                    }
+                }
+                i += 1;
+            }
+            if start.elapsed() >= CHASE {
+                all = false;
+                break;
+            }
+            // One may have been in the middle of starting another when it was stopped. So the
+            // last pass is always one that began a moment later and found nothing.
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for process in doomed {
+            signal(process, libc::SIGKILL);
+        }
+        all
+    }
+}
+
+/// Returns whether this was allowed. It is no failure if the process is gone.
+fn signal(process: u32, which: libc::c_int) -> bool {
+    // 0 and negative numbers stand for groups of processes, and 1 starts all others.
+    let pid = match libc::pid_t::try_from(process) {
+        Ok(pid) if pid > 1 && process != std::process::id() => pid,
+        _ => return false,
+    };
+    // SAFETY: only takes numbers.
+    let failed = unsafe { libc::kill(pid, which) } != 0;
+    !(failed && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
+#[cfg(target_os = "macos")]
+fn children(parent: u32) -> Vec<u32> {
+    let mut found = vec![0_u32; 256];
+    loop {
+        let size = std::mem::size_of_val(found.as_slice());
+        // SAFETY: writes at most `size` bytes to the buffer.
+        let n = unsafe {
+            libc::proc_listchildpids(
+                parent as libc::pid_t,
+                found.as_mut_ptr().cast(),
+                size as libc::c_int,
+            )
+        };
+        let n = usize::try_from(n).unwrap_or(0);
+        if n < found.len() {
+            found.truncate(n);
+            return found;
+        }
+        // There may be more than fit.
+        found = vec![0; found.len() * 4];
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn children(parent: u32) -> Vec<u32> {
+    if Path::new("/proc/thread-self/children").exists() {
+        listed_children(parent)
+    } else {
+        searched_children(parent)
+    }
+}
+
+/// Each thread has a list of the processes it started.
+#[cfg(not(target_os = "macos"))]
+fn listed_children(parent: u32) -> Vec<u32> {
+    let threads = fs::read_dir(format!("/proc/{parent}/task"));
+    let lists = threads.into_iter().flatten().flatten();
+    let mut found = Vec::new();
+    for thread in lists {
+        let list = fs::read_to_string(thread.path().join("children")).unwrap_or_default();
+        found.extend(
+            list.split_whitespace()
+                .filter_map(|p| p.parse::<u32>().ok()),
+        );
+    }
+    found
+}
+
+/// For kernels built without those lists.
+#[cfg(not(target_os = "macos"))]
+fn searched_children(parent: u32) -> Vec<u32> {
+    let all = fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter_map(|entry| {
+        let pid = entry.file_name().to_str()?.parse().ok()?;
+        let stat = fs::read(entry.path().join("stat")).ok()?;
+        // The name, in parentheses, can contain anything. The state and the parent follow.
+        let end = stat.iter().rposition(|&b| b == b')')?;
+        let rest = std::str::from_utf8(&stat[end + 1..]).ok()?;
+        let of: u32 = rest.split_whitespace().nth(1)?.parse().ok()?;
+        (of == parent).then_some(pid)
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn never_signals_groups_or_itself() {
+        for process in [0, 1, std::process::id(), u32::MAX] {
+            // Would only ask whether it exists.
+            assert!(!signal(process, 0));
+        }
+    }
+
+    #[test]
+    fn finds_what_a_process_started() {
+        let me = std::process::id();
+        let mut started: Vec<_> = (0..3)
+            .map(|_| Command::new("sleep").arg("60").spawn().unwrap())
+            .collect();
+        #[cfg(target_os = "macos")]
+        let ways = [children(me)];
+        #[cfg(not(target_os = "macos"))]
+        let ways = [listed_children(me), searched_children(me)];
+        for child in &mut started {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        for found in ways {
+            assert!(started.iter().all(|c| found.contains(&c.id())), "{found:?}");
+        }
+        let gone = started[0].id();
+        assert!(children(gone).is_empty());
+    }
+}

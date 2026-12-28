@@ -52,7 +52,7 @@ fn with_ssh(repo: &Repository, config: &Config, content: &[u8]) -> Result<String
                     "to sign with ssh, set the key: fit config user.signingkey <file>",
                 )
             })?;
-            let out = Command::new("sh").args(["-c", &command]).output()?;
+            let out = crate::sys::sh()?.args(["-c", &command]).output()?;
             let found = String::from_utf8_lossy(&out.stdout);
             let line = found.lines().find(|l| is_key(l));
             line.ok_or_else(|| failed(&out.stderr))?.to_string()
@@ -83,7 +83,7 @@ fn is_key(text: &str) -> bool {
 
 /// Settings that name a file can start with `~/`.
 fn program_path(name: &str) -> PathBuf {
-    match (name.strip_prefix("~/"), std::env::var_os("HOME")) {
+    match (name.strip_prefix("~/"), crate::sys::home()) {
         (Some(rest), Some(home)) => Path::new(&home).join(rest),
         _ => name.into(),
     }

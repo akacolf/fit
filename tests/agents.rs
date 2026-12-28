@@ -1,5 +1,7 @@
 //! `fit guide` and `fit agents`, with a home directory of their own.
 
+mod os;
+
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -157,6 +159,7 @@ fn files_of_others_are_left_alone() {
     assert!(!ours.join("SKILL.md").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn instructions_of_the_user_stay_as_they_are() {
     let home = home_with(&[".codex", "dotfiles"]);
@@ -164,7 +167,7 @@ fn instructions_of_the_user_stay_as_they_are() {
     let real = home.join("dotfiles/AGENTS.md");
     let link = home.join(".codex/AGENTS.md");
     fs::write(&real, "# Mine\n\nBe brief.\n").unwrap();
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    os::symlink(&real, &link).unwrap();
 
     fit(home, &["agents", "add"]);
     let noted = fs::read_to_string(&real).unwrap();

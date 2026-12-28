@@ -726,6 +726,18 @@ Settings of fit, which options override:
         /// Only show the names of the files
         #[arg(short = 'l', long)]
         names: bool,
+        /// Only show how many lines match in each file
+        #[arg(short, long, conflicts_with = "names")]
+        count: bool,
+        /// Also show this many lines after each match
+        #[arg(short = 'A', long, value_name = "LINES", conflicts_with_all = ["names", "count"])]
+        after_context: Option<usize>,
+        /// Also show this many lines before each match
+        #[arg(short = 'B', long, value_name = "LINES", conflicts_with_all = ["names", "count"])]
+        before_context: Option<usize>,
+        /// Also show this many lines on both sides
+        #[arg(short = 'C', long, value_name = "LINES", conflicts_with_all = ["names", "count"])]
+        context: Option<usize>,
     },
     /// Make the repository smaller and faster; never deletes what could be wanted back
     Gc,
@@ -1222,6 +1234,10 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             at,
             ignore_case,
             names,
+            count,
+            after_context,
+            before_context,
+            context,
         } => search::grep(
             &repo,
             search::Grep {
@@ -1230,6 +1246,9 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 paths,
                 ignore_case,
                 names,
+                count,
+                before: before_context.or(context).unwrap_or(0),
+                after: after_context.or(context).unwrap_or(0),
             },
         ),
         Cmd::Gc => gc::run(&repo),

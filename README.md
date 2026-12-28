@@ -144,7 +144,7 @@ fit drop                              # remove the workspace, keep its history
 | `base <commit> [<commit>]` | Print the newest commit that two branches have in common, as in `fit diff $(fit base main search) search`. |
 | `show <commit>[:<path>]` | Show a commit, or a file as it was in it. `--output <file>` writes a file of any kind. |
 | `files [<path>...]` | List the files that are not ignored, or those `--at` a commit. |
-| `grep <pattern> [<path>...]` | Find lines in those files, now or `--at` a commit. |
+| `grep <pattern> [<path>...]` | Find lines in those files, now or `--at` a commit. `-A`, `-B` and `-C <lines>` also show what is around them, `-c` only counts. |
 | `claim <task>...` | Say what a workspace works on. Fails if another one has claimed it. Without a task, list all claims. |
 | `overlaps` | Find workspaces that edit the same files, and which would really conflict. |
 | `evolve` | Prepare [a change that ends what keeps going wrong](#getting-better), and tell later whether it did. |

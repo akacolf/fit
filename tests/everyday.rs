@@ -1077,7 +1077,7 @@ fn options_of_git_that_change_nothing_are_accepted_by_what_only_looks() {
     for typed in [
         "status -uno",
         "status -s --porcelain",
-        "grep -n -c Bee",
+        "grep -n --frob Bee",
         "commit -a -m x",
     ] {
         let args: Vec<&str> = typed.split(' ').collect();
@@ -1788,6 +1788,53 @@ fn files_and_lines_can_be_found() {
         (&json!(300), &json!(true))
     );
     assert_eq!(out["matches"].as_array().unwrap().len(), 200);
+}
+
+#[test]
+fn lines_around_matches_can_be_seen_and_matches_counted() {
+    let s = Sandbox::new();
+    write(&s.repo, "x", "1\n2 hit\n3\n4\n5\n6\n7 hit\n8 hit\n9\n");
+    write(&s.repo, "y", "hit\n");
+    let text = |line: &str| {
+        let args: Vec<&str> = line.split(' ').collect();
+        let out = command(&s.repo, &args).output().unwrap();
+        assert!(out.status.success(), "fit {line}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Lines between matches are shown once, and a gap is marked.
+    assert_eq!(
+        text("grep -C1 hit"),
+        "x-1-1\nx:2:2 hit\nx-3-3\n--\nx-6-6\nx:7:7 hit\nx:8:8 hit\nx-9-9\n--\ny:1:hit\n"
+    );
+    assert_eq!(text("grep -A 1 2 x"), "x:2:2 hit\nx-3-3\n");
+    assert_eq!(text("grep -B 1 2 x"), "x-1-1\nx:2:2 hit\n");
+    assert_eq!(text("grep -A 1 1 x"), "x:1:1\nx-2-2 hit\n");
+    // The option for one side goes before the one for both.
+    assert_eq!(text("grep -C 1 -A 0 2 x"), "x-1-1\nx:2:2 hit\n");
+    assert_eq!(text("grep -c hit"), "x:3\ny:1\n");
+    assert_eq!(text("grep hit y"), "y:1:hit\n");
+
+    let out = fit(&s.repo, &["grep", "-A1", "2", "x"]);
+    assert_eq!(out["count"], 1);
+    assert_eq!(
+        out["matches"],
+        json!([
+            { "path": "x", "line": 2, "text": "2 hit", "match": true },
+            { "path": "x", "line": 3, "text": "3", "match": false },
+        ])
+    );
+    let out = fit(&s.repo, &["grep", "-c", "hit"]);
+    assert_eq!(out["count"], 4);
+    assert_eq!(out["files"][0], json!({ "path": "x", "count": 3 }));
+
+    // The limit is about all lines, and what was left out are matches.
+    write(&s.repo, "z", &"same\nother\n".repeat(150));
+    let out = fit(&s.repo, &["grep", "-A1", "same", "z"]);
+    assert_eq!(out["matches"].as_array().unwrap().len(), 200);
+    assert_eq!(
+        (&out["count"], &out["truncated"]),
+        (&json!(150), &json!(true))
+    );
 }
 
 /// Old tools wrote directories with permissions, as in `40755`.

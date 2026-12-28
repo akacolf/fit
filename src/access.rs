@@ -262,6 +262,9 @@ mod tests {
             "resolved",
             "delete",
             "remote",
+            "after-context",
+            "before-context",
+            "context",
         ];
         for name in READING.iter().chain(LOCAL) {
             for arg in find(&fit, name).get_arguments() {

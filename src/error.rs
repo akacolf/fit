@@ -43,9 +43,28 @@ impl Error {
     }
 }
 
+/// What to add if the system did not let fit write. Agents often run in a sandbox that keeps
+/// `.git` from being changed, and give up unless they are told what to ask for.
+fn about_sandbox(message: &str) -> &'static str {
+    let refused = [
+        "Operation not permitted",
+        "Permission denied",
+        "Read-only file system",
+    ];
+    match refused.iter().any(|why| message.contains(why)) {
+        true => {
+            "; if you are in a sandbox, ask to run fit outside of it: also to look around, it \
+             writes to .git, and workspaces are in ../<repo>.fit"
+        }
+        false => "",
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
-        Error::new("io", e.to_string())
+        let why = e.to_string();
+        let more = about_sandbox(&why);
+        Error::new("io", why + more)
     }
 }
 
@@ -64,6 +83,7 @@ impl From<store::Error> for Error {
                  update-index --no-split-index",
             );
         }
-        Error::new("git_failed", e.message())
+        let more = about_sandbox(e.message());
+        Error::new("git_failed", format!("{}{more}", e.message()))
     }
 }

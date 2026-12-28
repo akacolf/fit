@@ -14,7 +14,7 @@ const MORE: &str = "<more>";
 const COUNT: &str = "-<number>";
 
 /// What to do about options and arguments of git, with the command they belong to.
-fn advice() -> impl Iterator<Item = (&'static str, Vec<&'static str>, &'static str)> {
+pub fn advice() -> impl Iterator<Item = (&'static str, Vec<&'static str>, &'static str)> {
     let mut lines = include_str!("habits.txt")
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'));

@@ -30,9 +30,17 @@ cp "$DIST/${url##*/}" "$out"
 SHIM
 chmod 755 "$tmp/shim/curl"
 
+# Not the agents of whoever runs this.
+export HOME="$tmp/home"
+unset CLAUDE_CONFIG_DIR CODEX_HOME
+mkdir -p "$HOME/.claude" "$HOME/.codex"
+
 PATH="$tmp/shim:$PATH" FIT_VERSION="$version" FIT_INSTALL_DIR="$tmp/bin" sh "$root/install.sh"
 PATH="$tmp/bin:$PATH"
 [ "$(fit --version)" = "fit $version" ]
+for skills in .claude/skills .agents/skills; do
+    grep -q "fit land" "$HOME/$skills/fit-vcs/SKILL.md"
+done
 
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com

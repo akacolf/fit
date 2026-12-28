@@ -1,3 +1,4 @@
+mod agents;
 mod bisect;
 mod change;
 mod check;
@@ -15,6 +16,7 @@ mod filter;
 mod gc;
 mod git;
 mod github;
+mod guide;
 mod habits;
 mod history;
 mod hooks;
@@ -70,6 +72,7 @@ use std::time::Duration;
     name = "fit",
     version,
     after_help = "\
+Agents: run `fit guide` first. It says how to work with fit, and what to use instead of git.
 Exit codes: 0 ok, 1 error, 2 bad usage, 3 merge conflict, 4 verification or checks failed"
 )]
 struct Cli {
@@ -751,6 +754,17 @@ Settings of fit, which options override:
         #[arg(long)]
         no_teardown: bool,
     },
+    /// Everything there is to know about fit, for agents: read this first
+    Guide {
+        /// `commands` for all commands and options, `git` for what to use instead of git's, or
+        /// the name of a command [default: the handbook]
+        topic: Option<String>,
+    },
+    /// Teach the coding agents on this computer to use fit, or list them
+    Agents {
+        #[command(subcommand)]
+        command: Option<AgentsCmd>,
+    },
     /// Replace fit itself with the latest release
     Update {
         /// Only say whether there is a newer release
@@ -780,6 +794,25 @@ enum RemoteCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum AgentsCmd {
+    /// Show which agents are here, and whether they know fit
+    List,
+    /// Give agents a skill that teaches them fit, in every session from now on
+    Add {
+        /// claude, codex, antigravity, gemini, cursor, copilot, opencode or other
+        /// [default: all that are here]
+        agents: Vec<String>,
+    },
+    /// Bring the skills that are there up to this version of fit
+    Refresh,
+    /// Remove these skills
+    Remove {
+        /// [default: all agents]
+        agents: Vec<String>,
+    },
+}
+
 fn run(command: Cmd, as_json: bool) -> Result<Report> {
     let cwd = std::env::current_dir()?;
     let maybe_repo = || match Repo::discover(&cwd) {
@@ -790,6 +823,15 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
     // These work outside a repository too.
     let command = match command {
         Cmd::Update { check } => return update::update(check),
+        Cmd::Guide { topic } => return guide::show(topic.as_deref()),
+        Cmd::Agents { command } => {
+            return match command {
+                None | Some(AgentsCmd::List) => agents::list(),
+                Some(AgentsCmd::Add { agents }) => agents::add(&agents),
+                Some(AgentsCmd::Refresh) => agents::refresh(),
+                Some(AgentsCmd::Remove { agents }) => agents::remove(&agents),
+            };
+        }
         Cmd::Init {
             dir,
             branch,
@@ -1285,6 +1327,8 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             false => commands::drop_workspace(&repo, &pick(target)?, !no_teardown),
         },
         Cmd::Update { .. }
+        | Cmd::Guide { .. }
+        | Cmd::Agents { .. }
         | Cmd::Init { .. }
         | Cmd::Clone { .. }
         | Cmd::Config { .. }

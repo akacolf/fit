@@ -2,6 +2,9 @@
 # arguments, and the advice. `<more>` is any argument that is not an option, and `-<number>`
 # a count such as -5. The first line that fits counts. A test checks that everything named
 # here exists in fit.
+#
+# Commands that only look accept an option if the advice is "leave it out: this is what fit does
+# anyway", word for word. So it may only be said of one that changes nothing at all.
 
 bisect <more>
     fit runs the command itself: fit bisect --good <commit> --run <command>
@@ -80,7 +83,9 @@ grep --files-with-matches --name-only
 grep -e
     leave it out, and put the pattern first
 
-history --oneline --decorate --no-decorate --no-pager --no-color
+history --oneline --no-decorate --no-pager --no-color
+    leave it out: this is what fit does anyway
+history --decorate
     leave it out: each commit has one line
 history -p -u --patch --stat --name-only --name-status
     to see the changes of a commit: fit show <commit>
@@ -175,7 +180,9 @@ revert -n --no-commit --no-edit
 revert -m --mainline
     leave it out: of a merge, fit takes back all that it brought to the branch
 
-show --stat --name-only --name-status -p --patch --oneline --format --pretty
+show -p --patch --no-pager --no-color
+    leave it out: this is what fit does anyway
+show --stat --name-only --name-status --oneline --format --pretty
     leave it out; `files` in fit show --json has the names of the files
 show -s --no-patch
     to see only messages: fit history
@@ -189,7 +196,9 @@ stash list show
 stash drop clear
     nothing has to be cleaned up: checkpoints are out of the way
 
-status -s --short --porcelain -b --branch -u --untracked-files
+status -s --short -b --branch
+    leave it out: this is what fit does anyway
+status --porcelain -u --untracked-files
     leave it out: fit status is short and lists every file; for scripts there is --json
 
 switch -c -C --create

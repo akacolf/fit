@@ -18,7 +18,8 @@ nothing, and any git repository works at once: there is nothing to convert or se
    agents may be working in the same repository.
 3. Land, push, open or merge only what the user asked for, as you would with git.
 4. A command that fit does not have fails, changes nothing, and names the one to use. So do
-   options of git. Read the message instead of guessing again.
+   options of git, unless they ask for what fit does anyway. Read the message instead of guessing
+   again.
 
 ## What is what
 

@@ -1421,7 +1421,7 @@ fn fit() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let running = journal::Running::new(&args);
-    let cli = match Cli::try_parse() {
+    let cli = match Cli::try_parse().or_else(|e| read_again(&args, e)) {
         Ok(cli) => cli,
         Err(e) => return misread(&args, running, &e),
     };
@@ -1462,6 +1462,24 @@ fn fit() -> ExitCode {
         notice::after_command();
     }
     ExitCode::from(code)
+}
+
+/// Read a command line without the options of git that change nothing. If it still makes no
+/// sense, the error is the one about what was typed.
+fn read_again(args: &[String], error: clap::Error) -> std::result::Result<Cli, clap::Error> {
+    // `args` is not the same as what was typed if that is not text.
+    if std::env::args_os().any(|arg| arg.to_str().is_none()) {
+        return Err(error);
+    }
+    let mut rest = args.to_vec();
+    let mut found = habits::drop_needless(&mut rest, &error);
+    while found {
+        match Cli::try_parse_from(std::iter::once("fit").chain(rest.iter().map(String::as_str))) {
+            Ok(cli) => return Ok(cli),
+            Err(e) => found = habits::drop_needless(&mut rest, &e),
+        }
+    }
+    Err(error)
 }
 
 /// Answer a command line that makes no sense, or that asked for help.

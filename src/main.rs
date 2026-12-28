@@ -18,6 +18,7 @@ mod habits;
 mod history;
 mod hooks;
 mod inspect;
+mod journal;
 mod known;
 mod limit;
 mod merge;
@@ -1235,11 +1236,18 @@ fn main() -> ExitCode {
         // SAFETY: no other thread is running yet.
         unsafe { std::env::remove_var(var) };
     }
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let running = journal::Running::new(&args);
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(e) => return misread(&e),
+        Err(e) => return misread(&args, running, &e),
     };
-    let (out, code) = match run(cli.command, cli.json) {
+    let outcome = run(cli.command, cli.json);
+    running.over(outcome.as_ref().map(|r| &r.json));
+    let (out, code) = match outcome {
         Ok(r) if cli.json => {
             let mut value = r.json;
             value["ok"] = json!(true);
@@ -1267,24 +1275,21 @@ fn main() -> ExitCode {
 }
 
 /// Answer a command line that makes no sense, or that asked for help.
-fn misread(error: &clap::Error) -> ExitCode {
+fn misread(args: &[String], running: journal::Running, error: &clap::Error) -> ExitCode {
     if !error.use_stderr() {
         error.exit(); // help or the version
     }
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    let explained = habits::explain(&args, error);
+    let explained = habits::explain(args, error);
+    let e = explained.clone().unwrap_or_else(|| {
+        let why = error.to_string();
+        habits::usage(why.trim().trim_start_matches("error: ").to_string())
+    });
+    running.misread(habits::unknown(error), &e);
     if args
         .iter()
         .take_while(|a| *a != "--")
         .any(|a| a == "--json")
     {
-        let e = explained.unwrap_or_else(|| {
-            let why = error.to_string();
-            habits::usage(why.trim().trim_start_matches("error: ").to_string())
-        });
         let _ = writeln!(std::io::stdout(), "{}", e.to_json());
         return ExitCode::from(e.exit_code());
     }

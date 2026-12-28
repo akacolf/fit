@@ -23,8 +23,10 @@ pub const JOBS: &str = "fit.jobs";
 pub const SETUP: &str = "fit.setup";
 /// The command that cleans up before a workspace is removed.
 pub const TEARDOWN: &str = "fit.teardown";
+/// Whether to keep a record of what came of each command, which is on unless turned off.
+pub const JOURNAL: &str = "fit.journal";
 
-const ALL: [&str; 8] = [
+const ALL: [&str; 9] = [
     VERIFY,
     WARM,
     SETUP,
@@ -33,6 +35,7 @@ const ALL: [&str; 8] = [
     SIGNOFF,
     AUTHOR_EMAIL,
     DELETE_BRANCH,
+    JOURNAL,
 ];
 
 /// A misspelled setting would be ignored, and work would land untested.

@@ -50,6 +50,14 @@ pub fn about_any(command: &str, args: &[String]) -> Option<&'static str> {
         .find_map(|arg| about(command, arg))
 }
 
+/// The option or argument that fit could not read, if that was the trouble.
+pub fn unknown(error: &clap::Error) -> Option<&str> {
+    match (error.kind(), error.get(ContextKind::InvalidArg)) {
+        (ErrorKind::UnknownArgument, Some(ContextValue::String(text))) => Some(text),
+        _ => None,
+    }
+}
+
 /// Explain a command line that fit could not read, if it is one that git could.
 pub fn explain(args: &[String], error: &clap::Error) -> Option<Error> {
     let at = args.iter().position(|arg| !arg.starts_with('-'))?;

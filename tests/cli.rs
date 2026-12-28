@@ -3837,3 +3837,48 @@ fn a_commit_is_taken_back_while_others_land() {
     assert!(!s.repo.join("bad.txt").exists() && s.repo.join("2.txt").exists());
     assert_eq!(fit(&s.repo, &check)["runs"], 1);
 }
+
+fn journal(s: &Sandbox) -> Vec<Value> {
+    let text = fs::read_to_string(s.repo.join(".git/fit/journal.jsonl")).unwrap_or_default();
+    let lines = text.lines().map(serde_json::from_str);
+    lines.collect::<Result<_, _>>().unwrap()
+}
+
+#[test]
+fn what_came_of_commands_is_recorded_without_what_was_typed() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "a.txt", "one\n");
+    let test = "test ! -f a.txt || grep -q one a.txt";
+    let land = ["land", "-m", "hunter2", "--verify", test];
+    assert_eq!(fit(&ws, &land)["landed"], true);
+    fit_raw(&ws, &["land", "--hunter=hunter2"]);
+    fit_raw(&ws, &["hunter2"]);
+    let other = s.spawn("two");
+    write(&s.repo, "a.txt", "main\n");
+    fit(&s.repo, &["commit", "-m", "hunter2"]);
+    write(&other, "a.txt", "two\n");
+    fit_err(&other, &["sync"], "conflict");
+
+    let all = journal(&s);
+    let of =
+        |command: &str| -> Vec<&Value> { all.iter().filter(|e| e["command"] == command).collect() };
+    let landing = of("land");
+    assert_eq!(landing[0]["landed"], true);
+    assert_eq!(landing[0]["workspace"], "one");
+    assert_eq!(landing[1]["unknown"], "--hunter");
+    assert_eq!(landing[1]["error"], "bad_usage");
+    assert_eq!(of("")[0]["unknown"], "<other>");
+    assert_eq!(of("_test")[0]["test"]["passed"], true);
+    let sync = of("sync")[0];
+    assert_eq!(sync["error"], "conflict");
+    assert_eq!(sync["files"], serde_json::json!(["a.txt"]));
+    let text = Value::from(all.clone()).to_string();
+    assert!(!text.contains("hunter2"), "{text}");
+    assert!(!text.contains("grep"), "{text}");
+
+    fit(&s.repo, &["config", "fit.journal", "false"]);
+    let before = journal(&s).len();
+    fit(&s.repo, &["status"]);
+    assert_eq!(journal(&s).len(), before);
+}

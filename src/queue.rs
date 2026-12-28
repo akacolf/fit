@@ -22,13 +22,13 @@ use crate::git::{By, Git, oid, renew_file};
 use crate::repo::{Lock, Repo, Verify, Workspace};
 use crate::store;
 use crate::verify::{Outcome, run_logged};
-use crate::{files, worktree};
+use crate::{files, journal, worktree};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How often to test again because someone else moved the target meanwhile.
 const ATTEMPTS: usize = 10;
@@ -441,12 +441,14 @@ impl Round<'_> {
         while self.sites.len() < trees.len() {
             self.sites.push(TestSite::open(self.repo, tip)?);
         }
-        let (repo, request) = (self.repo, &self.request);
+        let (repo, request, at_once) = (self.repo, &self.request, trees.len());
         let verdicts: Vec<Result<Verdict>> = std::thread::scope(|scope| {
             let runs: Vec<_> = trees
                 .iter()
                 .zip(&mut self.sites)
-                .map(|(tree, site)| scope.spawn(move || run(repo, request, site, tip, tree)))
+                .map(|(tree, site)| {
+                    scope.spawn(move || run(repo, request, site, (tip, tree), at_once))
+                })
                 .collect();
             runs.into_iter()
                 .map(|r| r.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
@@ -481,7 +483,7 @@ impl Round<'_> {
                     verdict => return Ok(verdict.is_ok()),
                 }
             }
-            let verdict = run(self.repo, &self.request, &mut self.sites[0], tip, tree)?;
+            let verdict = run(self.repo, &self.request, &mut self.sites[0], (tip, tree), 1)?;
             self.learn(tree, verdict);
         }
     }
@@ -526,13 +528,13 @@ fn requests(candidates: Vec<Candidate>) -> Vec<Waiting> {
     candidates.into_iter().map(|c| c.waiting).collect()
 }
 
-/// Test the files `tree` as they would be on the target.
+/// Test the files `tree` as they would be on the target, while `at_once - 1` other tests run.
 fn run<'a>(
     repo: &'a Repo,
     request: &Request,
     site: &mut TestSite<'a>,
-    tip: &str,
-    tree: &str,
+    (tip, tree): (&str, &str),
+    at_once: usize,
 ) -> Result<Verdict> {
     let commit = repo.as_change(tree, tip)?;
     if site.left_running {
@@ -543,6 +545,7 @@ fn run<'a>(
     step("checked-out");
     let command = &request.command;
     let quiet = std::mem::replace(&mut site.quiet, false);
+    let since = Instant::now();
     let outcome = run_logged(
         &site.path,
         command,
@@ -553,7 +556,16 @@ fn run<'a>(
     site.quiet = quiet && outcome.quiet;
     site.left_running = outcome.left_running;
     let changed = site.changed_files(&commit)?;
-    Ok(judge(command, &outcome, changed, tip))
+    let took = since.elapsed();
+    let verdict = judge(command, &outcome, changed, tip);
+    let test = journal::Test {
+        passed: verdict.is_ok(),
+        timed_out: outcome.timed_out,
+        jobs: at_once,
+        ..journal::Test::default()
+    };
+    journal::tested(repo, &request.ws.name, tree, command, took, test);
+    Ok(verdict)
 }
 
 fn judge(command: &str, outcome: &Outcome, changed: Vec<String>, tip: &str) -> Verdict {

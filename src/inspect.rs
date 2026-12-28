@@ -8,7 +8,7 @@ use crate::habits::not_a_commit;
 use crate::history;
 use crate::limit;
 use crate::remote::{branch_or_default, distance};
-use crate::repo::Repo;
+use crate::repo::{Repo, Workspace};
 use crate::store;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -41,8 +41,9 @@ fn list_changes(rows: &[Value]) -> String {
         .collect()
 }
 
-pub fn status(repo: &Repo) -> Result<Report> {
-    if let Some(ws) = repo.current()? {
+/// Of a workspace, or else of the working tree we are in.
+pub fn status(repo: &Repo, ws: Option<Workspace>) -> Result<Report> {
+    if let Some(ws) = ws {
         let _lock = repo.lock(&ws.name)?;
         let head = repo.head(&ws)?;
         let tree = repo.snapshot(&ws)?;
@@ -460,11 +461,7 @@ pub struct Diff {
 }
 
 /// `place` is the working tree to compare, if two commits are not given.
-pub fn diff(
-    repo: &Repo,
-    place: impl FnOnce() -> Result<crate::repo::Workspace>,
-    args: Diff,
-) -> Result<Report> {
+pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) -> Result<Report> {
     let here = repo.git_here();
     let commit = |rev: &str| {
         let is_path = std::fs::symlink_metadata(repo.cwd_top.join(rev)).is_ok();

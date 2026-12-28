@@ -81,12 +81,12 @@ fit drop                              # remove the workspace, keep its history
 | `spawn <name>` | Create an isolated workspace. `--from <checkpoint>` forks existing work, `--only <dir>` leaves out the rest of a big repository. |
 | `list` | Show workspaces, what they changed and how far behind they are. |
 | `checkpoint` | Save all files, including untracked ones, with optional agent, model, prompt and test result. |
-| `log` | Show a workspace's checkpoints. |
+| `log [<name>]` | Show a workspace's checkpoints, or outside of one the newest of every workspace. |
 | `undo` | Go back by `--steps`, or `--to` any checkpoint. Unsaved work is saved first. |
 | `save` | Save the working tree you are in, even the main one, as a safety net. |
 | `watch` | Keep saving all workspaces and the main working tree until stopped. |
-| `status` | Show where you are, what changed and how far the remote is. |
-| `diff [<from>] [<to>]` | Show everything changed since the base, or between any two commits. |
+| `status [<name>]` | Show where you are, or how a workspace is doing: what changed and how far the remote is. |
+| `diff [<from>] [<to>]` | Show everything changed since the base, or between any two commits. `diff <name>` does it for a workspace, unless a branch or commit is called that. |
 | `history [<range>]` | List commits, filtered by `--path`, `--author`, `--grep`, `--since` or `--until`. |
 | `base <commit> [<commit>]` | Print the newest commit that two branches have in common, as in `fit diff $(fit base main search) search`. |
 | `show <commit>[:<path>]` | Show a commit, or a file as it was in it. `--output <file>` writes a file of any kind. |

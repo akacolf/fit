@@ -24,7 +24,7 @@ medians of five Linux machines:
 
 ## Install
 
-For macOS, and Linux with glibc 2.35 or newer, such as Ubuntu 22.04 or Debian 12. Git
+For macOS and Linux. Git
 need not be installed. Repositories stay normal git repositories, so you and your tools
 can go on using git in them.
 
@@ -54,13 +54,17 @@ New sessions know it by themselves: see [For agents](#for-agents).
 
 ### Other ways
 
-You can also download a binary from the
-[releases page](https://github.com/akacolf/fit/releases), or build it with Rust 1.89
-or newer and a C compiler:
+| | Install | Update |
+| --- | --- | --- |
+| Homebrew, on macOS and Linux | `brew install akacolf/fit/fit` | `brew upgrade akacolf/fit/fit` |
+| Scoop, on Windows | `scoop install https://github.com/akacolf/fit/releases/latest/download/fit.json` | `scoop update fit` |
+| Debian, Ubuntu | download the `.deb` for your computer, then `sudo apt install ./fit-vcs_*.deb` | the same again |
+| Fedora, RHEL | `sudo dnf install <address of the .rpm>` | the same again |
+| cargo, with Rust 1.89 or newer and a C compiler | `cargo install --git https://github.com/akacolf/fit` | see `fit update` |
 
-```sh
-cargo install --git https://github.com/akacolf/fit
-```
+The packages, and binaries to download, are on the
+[releases page](https://github.com/akacolf/fit/releases). The Linux binaries for `musl` run on every
+Linux, such as Alpine or an older Debian. The install command takes them where they are needed.
 
 Then run `fit agents add`, which the install command does by itself.
 
@@ -82,8 +86,8 @@ GitHub for the latest version once a day, in the background, and sends nothing a
 repositories. It installs nothing by itself. To turn this off: `fit config --global
 fit.updateNotice false`, or set `FIT_NO_UPDATE_NOTICE=1`.
 
-fit 0.3.0 and older do not have `fit update`: run the install command again. If you installed it with cargo, `fit update`
-shows the cargo command to run instead.
+fit 0.3.0 and older do not have `fit update`: run the install command again. If a package
+manager installed it, `fit update` shows the command to run instead.
 
 ## Use
 

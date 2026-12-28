@@ -21,6 +21,18 @@ download() {
     curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 20 "$@"
 }
 
+# The usual binary needs glibc 2.35. The one for musl needs nothing of the system.
+find_libc() {
+    version=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+    case "$version" in
+        "glibc 2."*)
+            minor=${version#glibc 2.}
+            if [ "${minor%%.*}" -ge 35 ]; then echo gnu; else echo musl; fi
+            ;;
+        *) echo musl ;;
+    esac
+}
+
 find_target() {
     os=$(uname -s)
     arch=$(uname -m)
@@ -32,7 +44,7 @@ find_target() {
             fi
             suffix=apple-darwin
             ;;
-        Linux) suffix=unknown-linux-gnu ;;
+        Linux) suffix=unknown-linux-$(find_libc) ;;
         *) fail "there is no binary for $os" ;;
     esac
     case "$arch" in

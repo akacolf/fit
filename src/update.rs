@@ -36,11 +36,14 @@ pub fn update(check_only: bool) -> Result<Report> {
     // Behind a symbolic link, replace the real file.
     let exe = fs::canonicalize(std::env::current_exe()?)?;
     let dir = exe.parent().ok_or_else(|| failed("fit has no directory"))?;
-    if installed_by_cargo(dir) {
-        let command = with_cargo(&latest);
+    if let Some((manager, command)) = managed(&exe, &latest) {
+        let code = match manager {
+            "cargo" => "installed_by_cargo",
+            _ => "installed_by_package_manager",
+        };
         return Err(Error::new(
-            "installed_by_cargo",
-            format!("cargo installed this fit; to update it, run: {command}"),
+            code,
+            format!("{manager} installed this fit; to update it, run: {command}"),
         )
         .with(json!({ "command": command, "latest": latest })));
     }
@@ -72,17 +75,50 @@ pub fn update(check_only: bool) -> Result<Report> {
     )
 }
 
-fn with_cargo(latest: &str) -> String {
-    format!("cargo install --git {REPO} --tag v{latest} fit-vcs")
+/// Who installed this fit, if not our own script, and what to run to get a version from there.
+/// They would not know if we replaced it ourselves.
+fn managed(exe: &Path, latest: &str) -> Option<(&'static str, String)> {
+    let within = |name: &str| {
+        exe.components()
+            .any(|part| part.as_os_str().eq_ignore_ascii_case(name))
+    };
+    if within("Cellar") {
+        // The full name, as others may have a fit too.
+        return Some(("Homebrew", "brew upgrade akacolf/fit/fit".into()));
+    }
+    if within("WinGet") {
+        return Some(("winget", "winget upgrade akacolf.fit".into()));
+    }
+    if within("scoop") && within("apps") {
+        return Some(("Scoop", "scoop update fit".into()));
+    }
+    if exe == Path::new("/usr/bin/fit") {
+        let files = format!("{REPO}/releases/download/v{latest}");
+        let arm = cfg!(target_arch = "aarch64");
+        if Path::new("/var/lib/dpkg/info/fit-vcs.list").exists() {
+            let file = format!(
+                "fit-vcs_{latest}_{}.deb",
+                if arm { "arm64" } else { "amd64" }
+            );
+            let get = format!("curl -fsSL -o /tmp/{file} {files}/{file}");
+            return Some(("apt", format!("{get} && sudo apt install /tmp/{file}")));
+        }
+        let arch = if arm { "aarch64" } else { "x86_64" };
+        let command = format!("sudo dnf install {files}/fit-vcs-{latest}-1.{arch}.rpm");
+        return Some(("dnf", command));
+    }
+    if installed_by_cargo(exe.parent()?) {
+        let command = format!("cargo install --git {REPO} --tag v{latest} fit-vcs");
+        return Some(("cargo", command));
+    }
+    None
 }
 
 /// What to run to get this version.
 pub fn command(latest: &str) -> String {
     let exe = std::env::current_exe().and_then(fs::canonicalize);
-    match exe.as_deref().map(Path::parent) {
-        Ok(Some(dir)) if installed_by_cargo(dir) => with_cargo(latest),
-        _ => "fit update".into(),
-    }
+    let managed = exe.ok().and_then(|exe| managed(&exe, latest));
+    managed.map_or("fit update".into(), |(_, command)| command)
 }
 
 fn failed(message: impl Into<String>) -> Error {
@@ -144,7 +180,29 @@ fn installed_by_cargo(dir: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_newer;
+    use super::{is_newer, managed};
+    use std::path::Path;
+
+    #[test]
+    fn a_package_manager_is_known_by_where_it_puts_files() {
+        for (exe, manager) in [
+            ("/opt/homebrew/Cellar/fit/0.14.0/bin/fit", Some("Homebrew")),
+            (
+                "/home/linuxbrew/.linuxbrew/Cellar/fit/0.14.0/bin/fit",
+                Some("Homebrew"),
+            ),
+            (
+                "/u/AppData/Local/Microsoft/WinGet/Packages/akacolf.fit_x/fit.exe",
+                Some("winget"),
+            ),
+            ("/u/scoop/apps/fit/0.14.0/fit.exe", Some("Scoop")),
+            ("/u/.local/bin/fit", None),
+            ("/usr/local/bin/fit", None),
+        ] {
+            let found = managed(Path::new(exe), "0.15.0").map(|(manager, _)| manager);
+            assert_eq!(found, manager, "{exe}");
+        }
+    }
 
     #[test]
     fn versions_are_compared_by_number() {

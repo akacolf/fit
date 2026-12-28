@@ -139,10 +139,10 @@ fit drop                              # remove the workspace, keep its history
 | `save` | Save the working tree you are in, even the main one, as a safety net. |
 | `watch` | Keep saving all workspaces and the main working tree until stopped. |
 | `status [<name>]` | Show where you are, or how a workspace is doing: what changed and how far the remote is. |
-| `diff [<from>] [<to>]` | Show everything changed since the base, or between any two commits. `diff <name>` does it for a workspace, and `diff main <name>` compares with its files. A branch or commit called that goes first, with a note if the workspace has more. `--name-only` lists the files, `--stat` counts the lines. |
-| `history [<range>]` | List commits, for the name of a workspace those of the branch it lands on, filtered by `--path`, `--author`, `--grep`, `--since` or `--until`. |
+| `diff [<from>] [<to>] [<path>...]` | Show everything changed since the base, or between any two commits. `diff <name>` does it for a workspace, and `diff main <name>` compares with its files. A branch or commit called that goes first, with a note if the workspace has more. `--name-only` lists the files, `--stat` counts the lines. |
+| `history [<range>] [<path>...]` | List commits, for the name of a workspace those of the branch it lands on, filtered by `--path`, `--author`, `--grep`, `--since` or `--until`. |
 | `base <commit> [<commit>]` | Print the newest commit that two branches have in common, as in `fit diff $(fit base main search) search`. |
-| `show <commit>[:<path>]` | Show a commit, or a file as it was in it. `--output <file>` writes a file of any kind. `--name-only` lists the files it changed. |
+| `show <commit>[:<path>]` | Show a commit, or a file as it was in it. `show <commit> <path>...` shows what it changed there. `--output <file>` writes a file of any kind. `--name-only` lists the files it changed. |
 | `files [<path>...]` | List the files that are not ignored, or those `--at` a commit. |
 | `grep <pattern> [<path>...]` | Find lines in those files, now or `--at` a commit. `-A`, `-B` and `-C <lines>` also show what is around them, `-c` only counts. |
 | `claim <task>...` | Say what a workspace works on. Fails if another one has claimed it. Without a task, list all claims. |

@@ -261,6 +261,111 @@ struct HowToLand {
 }
 
 #[derive(Args)]
+struct DiffArgs {
+    /// Compare with this commit instead of the base; or the name of a workspace, to see
+    /// what it changed
+    from: Option<String>,
+    /// Compare up to this commit, or the files of this workspace, instead of the files as
+    /// they are now
+    to: Option<String>,
+    /// Only these files or directories, as with --path. They come after the commits, and
+    /// can also be all there is
+    #[arg(value_name = "PATH", value_parser = names::Name)]
+    more: Vec<String>,
+    #[command(flatten)]
+    place: Place,
+    /// Only this file or directory (repeatable)
+    #[arg(long = "path", value_name = "PATH", value_parser = names::Name)]
+    paths: Vec<String>,
+    /// Only count the lines
+    #[arg(long)]
+    stat: bool,
+    /// Only list the files that changed
+    #[arg(long, conflicts_with_all = ["stat", "all"])]
+    name_only: bool,
+    /// Unless in a terminal, long files are left out: show them too
+    #[arg(long)]
+    all: bool,
+}
+
+#[derive(Args)]
+struct HistoryArgs {
+    /// The name of a workspace stands for the branch it lands on [default: the branch you
+    /// are on or land on]
+    range: Option<String>,
+    /// Only commits that changed these, as with --path. They come after the range, and can
+    /// also be all there is
+    #[arg(value_name = "PATH", value_parser = names::Name)]
+    more: Vec<String>,
+    #[arg(short = 'n', long, default_value_t = 20)]
+    limit: usize,
+    /// Only commits that changed this file or directory (repeatable)
+    #[arg(long = "path", value_name = "PATH", value_parser = names::Name)]
+    paths: Vec<String>,
+    #[arg(long)]
+    author: Option<String>,
+    /// Only commits with this in their message
+    #[arg(long, value_name = "PATTERN")]
+    grep: Option<String>,
+    #[arg(long, value_name = "DATE")]
+    since: Option<String>,
+    #[arg(long, value_name = "DATE")]
+    until: Option<String>,
+}
+
+#[derive(Args)]
+struct ShowArgs {
+    #[arg(value_name = "COMMIT[:PATH]", value_parser = names::Name)]
+    what: String,
+    /// Only what the commit changed at these, as with --path
+    #[arg(value_name = "PATH", value_parser = names::Name)]
+    more: Vec<String>,
+    /// Only what the commit changed in this file or directory (repeatable)
+    #[arg(long = "path", value_name = "PATH", value_parser = names::Name)]
+    paths: Vec<String>,
+    /// Only count the lines
+    #[arg(long)]
+    stat: bool,
+    /// Only list the files that changed
+    #[arg(long, conflicts_with_all = ["stat", "all"])]
+    name_only: bool,
+    /// Unless in a terminal, long files are left out: show them too
+    #[arg(long)]
+    all: bool,
+    /// Write the file here, of any size and kind, instead of showing it
+    #[arg(long, value_name = "FILE",
+          conflicts_with_all = ["all", "more", "name_only", "paths", "stat"])]
+    output: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct GrepArgs {
+    /// A regular expression, as grep -E takes it
+    pattern: String,
+    #[arg(value_name = "PATH", value_parser = names::Name)]
+    paths: Vec<String>,
+    #[arg(long, value_name = "COMMIT")]
+    at: Option<String>,
+    #[arg(short, long)]
+    ignore_case: bool,
+    /// Only show the names of the files
+    #[arg(short = 'l', long)]
+    names: bool,
+    /// Only show how many lines match in each file
+    #[arg(short, long, conflicts_with = "names")]
+    count: bool,
+    /// Also show this many lines after each match
+    #[arg(short = 'A', long, value_name = "LINES", conflicts_with_all = ["names", "count"])]
+    after_context: Option<usize>,
+    /// Also show this many lines before each match
+    #[arg(short = 'B', long, value_name = "LINES", conflicts_with_all = ["names", "count"])]
+    before_context: Option<usize>,
+    /// Also show this many lines on both sides
+    #[arg(short = 'C', long, value_name = "LINES", conflicts_with_all = ["names", "count"])]
+    context: Option<usize>,
+}
+
+#[derive(Args)]
 struct CheckArgs {
     /// [default: the branch you are on or land on]
     branch: Option<String>,
@@ -382,48 +487,9 @@ enum Cmd {
         interval: u64,
     },
     /// Show what a workspace changed since its base, or what differs between commits
-    Diff {
-        /// Compare with this commit instead of the base; or the name of a workspace, to see
-        /// what it changed
-        from: Option<String>,
-        /// Compare up to this commit, or the files of this workspace, instead of the files as
-        /// they are now
-        to: Option<String>,
-        #[command(flatten)]
-        place: Place,
-        /// Only this file or directory (repeatable)
-        #[arg(long = "path", value_name = "PATH", value_parser = names::Name)]
-        paths: Vec<String>,
-        /// Only count the lines
-        #[arg(long)]
-        stat: bool,
-        /// Only list the files that changed
-        #[arg(long, conflicts_with_all = ["stat", "all"])]
-        name_only: bool,
-        /// Unless in a terminal, long files are left out: show them too
-        #[arg(long)]
-        all: bool,
-    },
+    Diff(DiffArgs),
     /// List the commits of a branch, or of a range such as v1..main
-    History {
-        /// The name of a workspace stands for the branch it lands on [default: the branch you
-        /// are on or land on]
-        range: Option<String>,
-        #[arg(short = 'n', long, default_value_t = 20)]
-        limit: usize,
-        /// Only commits that changed this file or directory (repeatable)
-        #[arg(long = "path", value_name = "PATH", value_parser = names::Name)]
-        paths: Vec<String>,
-        #[arg(long)]
-        author: Option<String>,
-        /// Only commits with this in their message
-        #[arg(long, value_name = "PATTERN")]
-        grep: Option<String>,
-        #[arg(long, value_name = "DATE")]
-        since: Option<String>,
-        #[arg(long, value_name = "DATE")]
-        until: Option<String>,
-    },
+    History(HistoryArgs),
     /// Print the newest commit that two branches or commits have in common
     #[command(visible_alias = "merge-base")]
     Base {
@@ -437,25 +503,7 @@ enum Cmd {
         all: bool,
     },
     /// Show a commit, or as <commit>:<path> a file as it was
-    Show {
-        #[arg(value_name = "COMMIT[:PATH]", value_parser = names::Name)]
-        what: String,
-        /// Only what the commit changed in this file or directory (repeatable)
-        #[arg(long = "path", value_name = "PATH", value_parser = names::Name)]
-        paths: Vec<String>,
-        /// Only count the lines
-        #[arg(long)]
-        stat: bool,
-        /// Only list the files that changed
-        #[arg(long, conflicts_with_all = ["stat", "all"])]
-        name_only: bool,
-        /// Unless in a terminal, long files are left out: show them too
-        #[arg(long)]
-        all: bool,
-        /// Write the file here, of any size and kind, instead of showing it
-        #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "name_only", "paths", "stat"])]
-        output: Option<PathBuf>,
-    },
+    Show(ShowArgs),
     /// Make the changes of a commit again, in a workspace
     Pick {
         #[arg(required = true)]
@@ -720,31 +768,7 @@ Settings of fit, which options override:
         at: Option<String>,
     },
     /// Find lines in the files that are not ignored, or in those of a commit
-    Grep {
-        /// A regular expression, as grep -E takes it
-        pattern: String,
-        #[arg(value_name = "PATH", value_parser = names::Name)]
-        paths: Vec<String>,
-        #[arg(long, value_name = "COMMIT")]
-        at: Option<String>,
-        #[arg(short, long)]
-        ignore_case: bool,
-        /// Only show the names of the files
-        #[arg(short = 'l', long)]
-        names: bool,
-        /// Only show how many lines match in each file
-        #[arg(short, long, conflicts_with = "names")]
-        count: bool,
-        /// Also show this many lines after each match
-        #[arg(short = 'A', long, value_name = "LINES", conflicts_with_all = ["names", "count"])]
-        after_context: Option<usize>,
-        /// Also show this many lines before each match
-        #[arg(short = 'B', long, value_name = "LINES", conflicts_with_all = ["names", "count"])]
-        before_context: Option<usize>,
-        /// Also show this many lines on both sides
-        #[arg(short = 'C', long, value_name = "LINES", conflicts_with_all = ["names", "count"])]
-        context: Option<usize>,
-    },
+    Grep(GrepArgs),
     /// Make the repository smaller and faster; never deletes what could be wanted back
     Gc,
     /// Say which command of fit does what one of git did
@@ -1152,15 +1176,19 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             };
             inspect::status(&repo, ws)
         }
-        Cmd::Diff {
-            mut from,
+        Cmd::Diff(DiffArgs {
+            from,
             to,
+            more,
             mut place,
-            paths,
+            mut paths,
             stat,
             name_only,
             all,
-        } => {
+        }) => {
+            let typed = from.into_iter().chain(to).chain(more).collect();
+            let mut revs = inspect::without_paths(&repo, typed, 2, &mut paths)?.into_iter();
+            let (mut from, to) = (revs.next(), revs.next());
             if let (Some(name), None, None, false) =
                 (&from, &to, &place.target.workspace, place.main)
                 && repo.instead_of_commit(name)?.is_some()
@@ -1180,48 +1208,54 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 },
             )
         }
-        Cmd::History {
+        Cmd::History(HistoryArgs {
             range,
+            more,
             limit,
-            paths,
+            mut paths,
             author,
             grep,
             since,
             until,
-        } => inspect::history(
-            &repo,
-            &cwd,
-            inspect::History {
-                range,
-                limit,
-                paths,
-                author,
-                grep,
-                since,
-                until,
-            },
-        ),
+        }) => {
+            let typed = range.into_iter().chain(more).collect();
+            let range = inspect::without_paths(&repo, typed, 1, &mut paths)?.pop();
+            inspect::history(
+                &repo,
+                &cwd,
+                inspect::History {
+                    range,
+                    limit,
+                    paths,
+                    author,
+                    grep,
+                    since,
+                    until,
+                },
+            )
+        }
         Cmd::Base { one, other, all } => inspect::base(&repo, &cwd, &one, other, all),
-        Cmd::Show {
+        Cmd::Show(ShowArgs {
             what,
-            paths,
+            more,
+            mut paths,
             stat,
             name_only,
             all,
             output,
-        } => match output {
-            Some(file) => inspect::write_file(&repo, &cwd, &what, &file),
-            None => inspect::show(
-                &repo,
-                &what,
-                inspect::Part {
-                    paths,
-                    stat,
-                    name_only,
-                    all,
-                },
-            ),
-        },
+        }) => {
+            inspect::without_paths(&repo, more, 0, &mut paths)?;
+            let part = inspect::Part {
+                paths,
+                stat,
+                name_only,
+                all,
+            };
+            match output {
+                Some(file) => inspect::write_file(&repo, &cwd, &what, &file),
+                None => inspect::show(&repo, &what, part),
+            }
+        }
         Cmd::Commit {
             message,
             signoff,
@@ -1246,7 +1280,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             },
             found => found,
         },
-        Cmd::Grep {
+        Cmd::Grep(GrepArgs {
             pattern,
             paths,
             at,
@@ -1256,7 +1290,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             after_context,
             before_context,
             context,
-        } => search::grep(
+        }) => search::grep(
             &repo,
             search::Grep {
                 pattern,
@@ -1602,7 +1636,13 @@ fn read_again(args: &[String], error: clap::Error) -> std::result::Result<Cli, c
     if std::env::args_os().any(|arg| arg.to_str().is_none()) {
         return Err(error);
     }
-    let mut rest = args.to_vec();
+    let mut rest = habits::with_limit(args);
+    if rest != args
+        && let Ok(cli) =
+            Cli::try_parse_from(std::iter::once("fit").chain(rest.iter().map(String::as_str)))
+    {
+        return Ok(cli);
+    }
     let mut found = habits::drop_needless(&mut rest, &error);
     while found {
         match Cli::try_parse_from(std::iter::once("fit").chain(rest.iter().map(String::as_str))) {

@@ -8,6 +8,7 @@ use crate::git::{Git, letters, patch};
 use crate::habits::not_a_commit;
 use crate::history;
 use crate::limit;
+use crate::names;
 use crate::remote::{branch_or_default, distance};
 use crate::repo::{Repo, Workspace};
 use crate::store;
@@ -251,6 +252,39 @@ pub fn in_progress(git: &Git) -> Result<Option<&'static str>> {
     })
 }
 
+/// Take the paths out of what was typed where up to `most` commits can come first, as in
+/// `git diff main src`. What is both a commit and a path is a commit, as before.
+pub fn without_paths(
+    repo: &Repo,
+    mut typed: Vec<String>,
+    most: usize,
+    paths: &mut Vec<String>,
+) -> Result<Vec<String>> {
+    let is_rev = |given: &str| -> Result<bool> {
+        Ok(repo.git_here().commit_id(given).is_ok() || repo.instead_of_commit(given)?.is_some())
+    };
+    let is_path =
+        |given: &str| std::fs::symlink_metadata(repo.cwd_top.join(names::path(given))).is_ok();
+    let mut revs = 0;
+    // What is neither is left where a commit can be, to say that there is none.
+    while revs < most.min(typed.len()) && (is_rev(&typed[revs])? || !is_path(&typed[revs])) {
+        revs += 1;
+    }
+    let after = typed.split_off(revs);
+    for given in &after {
+        // Else it would seem that nothing changed there. A path can also be one of the past.
+        if !is_path(given) && is_rev(given)? {
+            let why = match most {
+                0 => format!("one commit at a time: fit show {given}"),
+                _ => format!("'{given}' is a commit, but only paths can follow here"),
+            };
+            return Err(Error::new("bad_arguments", why));
+        }
+    }
+    paths.extend(after);
+    Ok(typed)
+}
+
 pub struct History {
     pub range: Option<String>,
     pub limit: usize,
@@ -324,15 +358,7 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
         until: read(args.until)?,
     };
     let commits = here.with(|r| {
-        history::find(r, &commits_of, &wanted)
-            .map_err(|e| {
-                let is_path = std::fs::symlink_metadata(repo.cwd_top.join(&range)).is_ok();
-                if is_path {
-                    not_a_commit(e, &range, true)
-                } else {
-                    e
-                }
-            })?
+        history::find(r, &commits_of, &wanted)?
             .iter()
             .map(|id| history::describe(r, &id.to_string()))
             .collect::<Result<Vec<_>>>()
@@ -645,9 +671,7 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
             repo.head(&ws)?; // finishes a move that was interrupted
             return repo.snapshot(&ws);
         }
-        let is_path = std::fs::symlink_metadata(repo.cwd_top.join(rev)).is_ok();
-        here.commit_id(rev)
-            .map_err(|e| not_a_commit(e, rev, is_path))
+        here.commit_id(rev).map_err(|e| not_a_commit(e, rev))
     };
     let from = match &args.from {
         Some(rev) => Some(state(rev)?),

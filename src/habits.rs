@@ -168,18 +168,35 @@ pub fn usage(why: String) -> Error {
     Error::new("bad_usage", why)
 }
 
-/// What to add to the message if what was given is not a commit but could be meant otherwise.
-pub fn not_a_commit(mut error: Error, given: &str, is_path: bool) -> Error {
-    if error.code == "unknown_revision" {
-        if let Some((from, to)) = given.split_once("...").or(given.split_once("..")) {
-            let or_head = |rev: &str| if rev.is_empty() { "HEAD" } else { rev }.to_string();
-            let (from, to) = (or_head(from), or_head(to));
-            error.message += &format!("; to compare two: fit diff {from} {to}");
-        } else if is_path {
-            error.message += &format!("; for a file or directory: --path {given}");
-        }
+/// What to add to the message if what was given is not a commit but a range of them.
+pub fn not_a_commit(mut error: Error, given: &str) -> Error {
+    if error.code == "unknown_revision"
+        && let Some((from, to)) = given.split_once("...").or(given.split_once(".."))
+    {
+        let or_head = |rev: &str| if rev.is_empty() { "HEAD" } else { rev }.to_string();
+        let (from, to) = (or_head(from), or_head(to));
+        error.message += &format!("; to compare two: fit diff {from} {to}");
     }
     error
+}
+
+/// Write a count such as `-5` out, where it can only be how many commits to list.
+pub fn with_limit(args: &[String]) -> Vec<String> {
+    let mut all = args.to_vec();
+    let command = args.iter().find(|arg| !arg.starts_with('-'));
+    if command.is_none_or(|command| command != "history") {
+        return all;
+    }
+    let mut before = args.iter().take_while(|arg| *arg != "--");
+    let is_count = |arg: &String| {
+        arg.strip_prefix('-')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if let Some(at) = before.position(is_count) {
+        let count = all[at][1..].to_string();
+        all.splice(at..=at, ["-n".to_string(), count]);
+    }
+    all
 }
 
 #[cfg(test)]

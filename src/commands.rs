@@ -6,7 +6,7 @@ use crate::hooks;
 use crate::known::Known;
 use crate::queue::{self, Answer, Request};
 use crate::remote;
-use crate::repo::{Checkpoint, Kind, Meta, Repo, Verify, Workspace, validate_name};
+use crate::repo::{Checkpoint, Kind, Lock, Meta, Repo, Verify, Workspace, validate_name};
 use crate::signoff::SignOff;
 use crate::verify::{run_logged, run_shown};
 use crate::worktree;
@@ -100,16 +100,16 @@ pub struct Spawn {
 pub fn spawn(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
     validate_name(&args.name)?;
     let _ws_lock = repo.lock(&args.name)?;
-    let _repo_lock = repo.lock_repo()?;
+    let lock = repo.lock_repo()?;
     check_free(repo, &args.name)?;
-    spawn_locked(repo, cwd, args)
+    spawn_locked(repo, cwd, args, lock)
 }
 
 /// Create a branch at `from`, and a workspace of the same name that lands on it.
 pub fn start(repo: &Repo, cwd: &Path, from: Option<String>, mut args: Spawn) -> Result<Report> {
     validate_name(&args.name)?;
     let _ws_lock = repo.lock(&args.name)?;
-    let _repo_lock = repo.lock_repo()?;
+    let lock = repo.lock_repo()?;
     check_free(repo, &args.name)?;
     let name = args.name.clone();
     let tip = remote::make_branch(repo, cwd, &name, from).map_err(|mut e| {
@@ -119,7 +119,7 @@ pub fn start(repo: &Repo, cwd: &Path, from: Option<String>, mut args: Spawn) -> 
         e
     })?;
     args.onto = Some(name.clone());
-    let mut done = spawn_locked(repo, cwd, args).inspect_err(|_| {
+    let mut done = spawn_locked(repo, cwd, args, lock).inspect_err(|_| {
         // Leave nothing half-made here either.
         let branch = format!("refs/heads/{name}");
         let _ = repo.git.delete_ref(&branch, Some(&tip));
@@ -139,8 +139,9 @@ fn check_free(repo: &Repo, name: &str) -> Result<()> {
     }
 }
 
-/// The caller holds the locks of the workspace and the repo.
-fn spawn_locked(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
+/// The caller holds the lock of the workspace. `lock` is the one on the repository, which is
+/// released while files are written: with many agents, someone is always waiting for it.
+fn spawn_locked(repo: &Repo, cwd: &Path, args: Spawn, lock: Lock) -> Result<Report> {
     let target = match args.onto {
         Some(branch) => branch,
         None => repo
@@ -182,7 +183,7 @@ fn spawn_locked(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    worktree::add(&repo.git, &path, &base, &repo.root, &only)?;
+    worktree::add(&repo.git, &path, &base, &repo.root, &only, lock)?;
 
     let ws = Workspace {
         name: args.name,
@@ -235,6 +236,15 @@ fn populate(
     };
     for dir in &ws.warm {
         clone_path(&repo.root.join(dir), &ws.path.join(dir))?;
+    }
+    // Until it is saved, whoever deletes or renames a branch does not know that this
+    // workspace lands on it.
+    let _lock = repo.lock_repo()?;
+    if repo.branch_tip(&ws.target).is_err() {
+        return Err(Error::new(
+            "unknown_branch",
+            format!("branch '{}' was deleted meanwhile", ws.target),
+        ));
     }
     let head = repo.write(ws, &tree, &[parent], None, Meta::new(ws, Kind::Spawn, base))?;
     repo.reveal(ws, &head)?;
@@ -1032,10 +1042,11 @@ fn land_now(
     checked: Option<&str>,
 ) -> Result<Report> {
     let _ws_lock = repo.lock(&ws.name)?;
-    let _repo_lock = repo.lock_repo()?;
+    // This looks at every file, so others should not have to wait for it.
+    let (head, _) = repo.autosave(ws)?;
+    let lock = repo.lock_repo()?;
 
     let tip = repo.branch_tip(&ws.target)?;
-    let (head, _) = repo.autosave(ws)?;
     let base = &head.meta.base;
     if head.tree == repo.git.tree_of(base)? {
         return nothing_to_land(ws);
@@ -1092,13 +1103,13 @@ fn land_now(
         repo.forget_landing(&commit);
         return Err(e);
     }
+    drop(lock);
     let advanced = follow(repo, ws, &head, &head.tree, &commit, &merge.tree);
     landed(repo, ws, &head, &commit, advanced, None)
 }
 
 pub fn drop_workspace(repo: &Repo, ws: &Workspace) -> Result<Report> {
     let _ws_lock = repo.lock(&ws.name)?;
-    let _repo_lock = repo.lock_repo()?;
     let exists = ws.path.exists();
     let head = if exists {
         repo.autosave(ws)?.0
@@ -1110,8 +1121,11 @@ pub fn drop_workspace(repo: &Repo, ws: &Workspace) -> Result<Report> {
     let kept = format!("refs/fit/dropped/{}/{}", ws.name, head.id);
     repo.git.update_ref(&kept, &head.id, Expect::Anything)?;
     if exists {
+        // With what was built there, this can be a lot of files.
         worktree::remove(&repo.git, &ws.path)?;
-    } else {
+    }
+    let _repo_lock = repo.lock_repo()?;
+    if !exists {
         worktree::prune(&repo.git)?;
     }
     repo.git

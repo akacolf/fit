@@ -113,7 +113,7 @@ fit drop                              # remove the workspace, keep its history
 | `save` | Save the working tree you are in, even the main one, as a safety net. |
 | `watch` | Keep saving all workspaces and the main working tree until stopped. |
 | `status [<name>]` | Show where you are, or how a workspace is doing: what changed and how far the remote is. |
-| `diff [<from>] [<to>]` | Show everything changed since the base, or between any two commits. `diff <name>` does it for a workspace, and `diff main <name>` compares with its files, unless a branch or commit is called that. |
+| `diff [<from>] [<to>]` | Show everything changed since the base, or between any two commits. `diff <name>` does it for a workspace, and `diff main <name>` compares with its files. A branch or commit called that goes first, with a note if the workspace has more. |
 | `history [<range>]` | List commits, for the name of a workspace those of the branch it lands on, filtered by `--path`, `--author`, `--grep`, `--since` or `--until`. |
 | `base <commit> [<commit>]` | Print the newest commit that two branches have in common, as in `fit diff $(fit base main search) search`. |
 | `show <commit>[:<path>]` | Show a commit, or a file as it was in it. `--output <file>` writes a file of any kind. |

@@ -133,6 +133,8 @@ fit config fit.verify "npm test"          # what `land` and `check` run
 fit config fit.warm node_modules          # what to copy to new workspaces
 fit config fit.setup "npm ci"             # what to run in new workspaces
 fit config fit.jobs 4                     # tests `land` may run at once
+fit config fit.maxJobs 4                  # or let fit choose, up to so many
+fit config fit.maxReruns 2                # how often fit may repeat tests it knows as flaky
 fit config fit.signoff true               # sign off your commits
 fit config fit.authorEmail me@example.com # for the commits of `pr merge`
 fit config fit.deleteBranch true          # `pr merge` deletes the branch on GitHub
@@ -213,6 +215,8 @@ fit claim "issue 12" --take           # take it over in any case
 - With `--idle`, fit judges: edits that are not saved yet count as activity, and so do tests
   that `land` or `checkpoint` is running. An agent that only thinks or reads looks idle, so
   do not make the time too short.
+- `claim` also names files that are in conflict again and again and that others are changing at
+  the moment, in `contested`, so that you can begin elsewhere.
 - Claims stay on this computer, and nothing enforces them. What really collides is for
   `fit overlaps` to find.
 
@@ -254,6 +258,13 @@ the same time, so they should not need the same port or database: use `$FIT_PORT
   `--reruns 2`, a change that is about to be refused is tested up to two more times
   first. If it then passes it lands, and `failed_before` in the output and in `why`
   says how often it did not. Runs that take too long are not repeated.
+- Instead of choosing `--reruns` and `--jobs` each time, set a limit and let fit choose from
+  [what it remembers](#what-fit-remembers). With `fit.maxReruns`, it repeats only tests that
+  failed and then passed on the same files on three occasions in 30 days. With `fit.maxJobs`, it
+  uses as many as there are idle cores, and one at a time if tests failed next to others but
+  passed alone. `tuned` in the output of a landing says what it chose and why. Without a limit
+  it chooses nothing, and an option, or `fit.jobs`, always wins. Tests that fail sometimes can
+  mean that the code is wrong sometimes, so repair them all the same.
 - When the command fails, fit returns the last 4000 characters it printed and the path of a file
   with all of it, in `.git/fit/logs`. The 50 newest are kept.
 - A command that runs for over 30 minutes is stopped and counts as failed. Change

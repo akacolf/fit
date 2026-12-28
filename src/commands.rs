@@ -811,6 +811,8 @@ pub struct Land {
     pub timeout_secs: u64,
     pub reruns: u32,
     pub jobs: usize,
+    /// What fit chose by itself, and why.
+    pub tuned: Vec<String>,
 }
 
 fn nothing_to_land(ws: &Workspace) -> Result<Report> {
@@ -848,6 +850,10 @@ pub fn land(repo: &Repo, ws: &Workspace, args: Land) -> Result<Report> {
     }?;
     crate::gc::if_needed(repo);
     crate::retro::tell(repo, &mut landed);
+    for why in &args.tuned {
+        landed.text += &format!("\ntuned: {why}");
+    }
+    landed.json["tuned"] = args.tuned.into();
     Ok(landed)
 }
 

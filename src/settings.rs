@@ -25,8 +25,12 @@ pub const SETUP: &str = "fit.setup";
 pub const TEARDOWN: &str = "fit.teardown";
 /// Whether to keep a record of what came of each command, which is on unless turned off.
 pub const JOURNAL: &str = "fit.journal";
+/// Up to how many tests fit may run at once if nobody says how many.
+pub const MAX_JOBS: &str = "fit.maxJobs";
+/// Up to how often fit may run a failing test again if nobody says how often.
+pub const MAX_RERUNS: &str = "fit.maxReruns";
 
-const ALL: [&str; 9] = [
+const ALL: [&str; 11] = [
     VERIFY,
     WARM,
     SETUP,
@@ -36,6 +40,8 @@ const ALL: [&str; 9] = [
     AUTHOR_EMAIL,
     DELETE_BRANCH,
     JOURNAL,
+    MAX_JOBS,
+    MAX_RERUNS,
 ];
 
 /// A misspelled setting would be ignored, and work would land untested.
@@ -64,16 +70,21 @@ pub fn is_on(git: &Git, key: &str) -> Result<bool> {
     }
 }
 
-/// How many tests may run at once. One, unless someone says that they do not get in each
-/// other's way.
-pub fn jobs(git: &Git) -> Result<usize> {
-    let Some(value) = git.config(JOBS)? else {
-        return Ok(1);
+/// How many tests may run at once, if someone said that they do not get in each other's way.
+pub fn jobs(git: &Git) -> Result<Option<usize>> {
+    number(git, JOBS)
+}
+
+/// A setting that is a number from 1, if there is one.
+pub fn number(git: &Git, key: &str) -> Result<Option<usize>> {
+    let Some(value) = git.config(key)? else {
+        return Ok(None);
     };
-    value.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
+    let number = value.parse().ok().filter(|n| *n > 0);
+    number.map(Some).ok_or_else(|| {
         Error::new(
             "bad_setting",
-            format!("{JOBS} is '{value}'; it must be a number from 1"),
+            format!("{key} is '{value}'; it must be a number from 1"),
         )
     })
 }

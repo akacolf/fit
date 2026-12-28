@@ -14,6 +14,7 @@
     "src/retro.rs",
     "src/queue.rs",
     "src/verify.rs",
+    "src/tune.rs",
     "src/crash.rs",
     "src/update.rs"
   ],

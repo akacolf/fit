@@ -94,6 +94,7 @@ fit drop                              # remove the workspace, keep its history
 | `grep <pattern> [<path>...]` | Find lines in those files, now or `--at` a commit. |
 | `claim <task>...` | Say what a workspace works on. Fails if another one has claimed it. Without a task, list all claims. |
 | `overlaps` | Find workspaces that edit the same files, and which would really conflict. |
+| `evolve` | Prepare [a change that ends what keeps going wrong](#getting-better), and tell later whether it did. |
 | `retro` | Show [what keeps going wrong](#what-fit-remembers), and how many commands a landed change takes. |
 | `sync` | Bring newly landed work into a workspace. |
 | `pick`, `revert` | Make the changes of a commit again, or take them back, in a workspace. |
@@ -292,6 +293,41 @@ fit retro --in ../api --in ../web     # together with the records of other repos
 - `commands_per_landing` is the number to watch: the fewer, the less your agents have to think
   about version control. `unused` lists commands that nobody used, once the record goes back
   30 days.
+
+## Getting better
+
+`fit evolve` turns what keeps going wrong into a task for an agent:
+
+```sh
+fit evolve                            # take the most frequent problem that nobody works on
+fit evolve "conflicts:src/main.rs"    # or this one, as named by fit retro
+fit evolve --review                   # what came of the changes so far?
+```
+
+It makes a branch and a workspace, claims the problem and prints a brief: what goes wrong and how
+often, where to begin, and what not to touch. fit starts no agent. Give the brief to yours, or
+have whatever starts your agents ask for `brief` in `fit evolve --json`.
+
+- **A person decides.** The brief ends with a pull request, not with a merge.
+- **What judges a change must not change with it**, or making the tests easier would be the
+  easiest way to get better. Name such places in `.fit/evolve.json`, and commit it:
+
+  ```json
+  { "protected": [".github", "benchmarks"], "add_only": ["tests"], "advice": ["Follow CONTRIBUTING.md."] }
+  ```
+
+  `land` refuses changes to these from a workspace that `evolve` made, with `protected`. In
+  `add_only`, new lines are fine. The file is read from the branch that the change is for. This
+  stops mistakes, not an agent that is set on it: have CI check it too, as
+  [fit does](.github/evolve_guard.py), and look at the pull request.
+- **It has to show.** `--review` compares how often the problem came up before with how often it
+  did since the merge, for as many commands. Before five more would have been expected, it says
+  `too_early`; then `helped`, if it is half of that or less, or `no_help`, with how to take the
+  change back. It also counts by kind, so you can see which kinds of changes have earned trust.
+- A squash or rebase merge makes new commits, so fit does not recognise the change and goes on
+  saying `not_merged`.
+- What is wrong with fit itself can only be repaired in its own source. There, add the records of
+  the repositories where you use it: `fit evolve --in ../api --in ../web`.
 
 ## Big repositories
 

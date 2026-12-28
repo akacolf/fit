@@ -1,0 +1,27 @@
+{
+  "builds_fit": true,
+  "protected": [
+    ".fit",
+    ".github",
+    ".claude",
+    "CLAUDE.md",
+    "LICENSE",
+    "install.sh",
+    "replay",
+    "bench",
+    "src/evolve.rs",
+    "src/journal.rs",
+    "src/retro.rs",
+    "src/queue.rs",
+    "src/verify.rs",
+    "src/crash.rs",
+    "src/update.rs"
+  ],
+  "add_only": [
+    "tests"
+  ],
+  "advice": [
+    "Follow CLAUDE.md and CONTRIBUTING.md. For an option or command of git that fit does not have, a line in src/habits.txt is often all it takes.",
+    "Do not read or run the tasks in replay that are held back: they are there to tell whether a change helps in general."
+  ]
+}

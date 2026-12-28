@@ -9,7 +9,7 @@ use crate::env::now;
 use crate::error::{Error, Result};
 use crate::journal::{self, Event};
 use crate::repo::Repo;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -20,6 +20,8 @@ const BREAK_SECS: u64 = 30 * 60;
 /// On how many occasions something must have happened to be more than chance.
 pub const ENOUGH: usize = 3;
 const DAY: u64 = 86400;
+/// How many events to keep as examples.
+const LAST: usize = 5;
 /// How long nobody must have used a command to say so.
 const UNUSED_DAYS: u64 = 30;
 
@@ -37,7 +39,7 @@ const ANSWERS: [&str; 9] = [
 ];
 
 /// Who can do something about it.
-#[derive(Serialize, Clone, Copy, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum About {
     /// Whoever works on this repository.
@@ -58,6 +60,9 @@ pub struct Finding {
     pub what: String,
     /// What to do about it.
     pub next: String,
+    /// The last few times.
+    #[serde(skip)]
+    pub last: Vec<Event>,
 }
 
 /// An event with the occasion it belongs to.
@@ -97,12 +102,17 @@ pub fn occasions(records: Vec<Vec<Event>>) -> Vec<Seen> {
 struct Tally {
     occasions: BTreeSet<usize>,
     times: usize,
+    last: Vec<Event>,
 }
 
 impl Tally {
     fn add(&mut self, seen: &Seen) {
         self.occasions.insert(seen.occasion);
         self.times += 1;
+        if self.last.len() == LAST {
+            self.last.remove(0);
+        }
+        self.last.push(seen.event.clone());
     }
 }
 
@@ -263,6 +273,7 @@ pub fn findings(seen: &[Seen]) -> Vec<Finding> {
                 about,
                 occasions: tally.occasions.len(),
                 times: tally.times,
+                last: tally.last,
                 what,
                 next,
             }

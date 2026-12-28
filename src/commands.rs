@@ -2,6 +2,7 @@ use crate::claims;
 use crate::crash::step;
 use crate::env::{self, Env};
 use crate::error::{Error, Result};
+use crate::evolve;
 use crate::git::{By, Expect, Git};
 use crate::hooks;
 use crate::known::Known;
@@ -937,6 +938,7 @@ fn land_tested(
         return nothing_to_land(ws);
     }
     still_checked(repo, &head, checked)?;
+    evolve::may_land(repo, ws, &head)?;
     let answer = queue::submit(
         repo,
         &Request {
@@ -1030,6 +1032,7 @@ fn landed(
     advanced: Result<()>,
     tested: Option<(Verify, usize)>,
 ) -> Result<Report> {
+    evolve::landed(repo, ws, commit);
     let warning = advanced.err().map(|e| {
         format!(
             "landed, but the workspace was not moved forward (run fit sync{}): {}",
@@ -1084,6 +1087,7 @@ fn land_now(
         return nothing_to_land(ws);
     }
     still_checked(repo, &head, checked)?;
+    evolve::may_land(repo, ws, &head)?;
 
     let mut proof = None;
     if verified {

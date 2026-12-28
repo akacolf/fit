@@ -9,6 +9,7 @@ mod crash;
 mod credential;
 mod env;
 mod error;
+mod evolve;
 mod files;
 mod filter;
 mod gc;
@@ -121,6 +122,25 @@ struct Place {
 
 // The larger commands have their arguments in a struct: otherwise one function describes all of
 // them, and without optimization it needs more stack than a thread has.
+
+#[derive(Args)]
+struct EvolveArgs {
+    /// What to end, as named by `fit retro` [default: what happens most and nobody works on]
+    finding: Option<String>,
+    /// Also use the record of the repository in this directory (repeatable)
+    #[arg(long = "in", value_name = "DIR")]
+    others: Vec<PathBuf>,
+    /// Name of the agent that will do it
+    #[arg(long)]
+    agent: Option<String>,
+    #[command(flatten)]
+    warm: Warm,
+    #[command(flatten)]
+    setup: Setup,
+    /// Show what came of the changes so far
+    #[arg(long, conflicts_with_all = ["finding", "others", "agent", "warm", "setup"])]
+    review: bool,
+}
 
 #[derive(Args)]
 struct StartArgs {
@@ -438,6 +458,8 @@ enum Cmd {
     },
     /// Find workspaces that touch the same files or would conflict
     Overlaps,
+    /// Prepare a change that ends what keeps going wrong, and tell later whether it did
+    Evolve(EvolveArgs),
     /// Show what keeps going wrong here, and how many commands a landed change takes
     Retro {
         /// How far to look back
@@ -1046,6 +1068,25 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             }
         }
         Cmd::Overlaps => commands::overlaps(&repo),
+        Cmd::Evolve(EvolveArgs { review: true, .. }) => evolve::review(&repo),
+        Cmd::Evolve(EvolveArgs {
+            finding,
+            others,
+            agent,
+            warm,
+            setup,
+            ..
+        }) => evolve::evolve(
+            &repo,
+            &cwd,
+            evolve::Args {
+                finding,
+                others,
+                agent,
+                warm: settings::warm(&repo, warm.warm, warm.no_warm)?,
+                setup: env::command(&repo, setup.setup, setup.no_setup, settings::SETUP)?,
+            },
+        ),
         Cmd::Retro { days, others, all } => retro::retro(&repo, days, &others, all),
         Cmd::Sync { target } => {
             let pull = Outside::Other("to get what is new on the remote: fit pull");

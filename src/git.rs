@@ -567,6 +567,13 @@ impl Git {
     }
 
     /// `Name <email>` of the author of a commit.
+    pub fn committed_unix(&self, commit: &str) -> Result<u64> {
+        self.with(|r| {
+            let time = r.find_commit(oid(commit)?)?.time().seconds();
+            Ok(time.try_into().unwrap_or(0))
+        })
+    }
+
     pub fn author(&self, commit: &str) -> Result<String> {
         self.with(|r| Ok(shown(&r.find_commit(oid(commit)?)?.author())))
     }

@@ -56,7 +56,8 @@ Land 'with-sh' 'test -f hello.txt'
 # Where Git for Windows is not installed, tests run with cmd.
 $path = $env:Path
 $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
-$env:ProgramFiles = Join-Path $root 'none'
+# Windows sets the first of these from the second for every program that starts.
+$env:ProgramFiles = $env:ProgramW6432 = Join-Path $root 'none'
 Land 'without-sh' 'if not exist hello.txt exit 1'
 $env:Path = $path
 Write-Host 'Installed, replaced itself, and landed tested commits'

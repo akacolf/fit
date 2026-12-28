@@ -128,7 +128,7 @@ Leave workspaces that are not yours alone, and do not use `fit drop --landed` or
 fit history main --limit 10             # commits; also --path, --author, --grep, --since
 fit show <commit>                       # or <commit>:<path> for a file as it was
 fit diff main login                     # between two branches or commits
-fit why src/app.ts:40                   # who changed this line, when and why
+fit why src/app.ts:40                   # who changed this line, when and why; or :40-55
 fit grep "TODO"                         # find lines; fit files lists the files
 ```
 

@@ -3,6 +3,7 @@
 //! What git calls something else, or does with an option that fit does not have, is never
 //! run as something similar. It fails as before, but says what to use.
 
+use crate::access::READING;
 use crate::error::Error;
 use crate::tree::{Known, instead_of};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
@@ -10,6 +11,8 @@ use serde_json::json;
 
 /// Any argument that is not an option, where a command takes no more of them.
 const MORE: &str = "<more>";
+/// The advice about options that change nothing.
+const ANYWAY: &str = "leave it out: this is what fit does anyway";
 /// A count such as `-5`.
 const COUNT: &str = "-<number>";
 
@@ -48,6 +51,55 @@ pub fn about_any(command: &str, args: &[String]) -> Option<&'static str> {
         .take_while(|arg| *arg != "--")
         .filter(|arg| arg.starts_with('-') || matches!(command, "stash" | "worktree"))
         .find_map(|arg| about(command, arg))
+}
+
+/// Take out the option that fit could not read, if it asks for what fit does anyway and the
+/// command only looks. Returns whether there was one, so that it is worth to read the rest.
+///
+/// To refuse it would teach nothing, and cost whoever typed it another command.
+pub fn drop_needless(args: &mut Vec<String>, error: &clap::Error) -> bool {
+    let Some(culprit) = unknown(error).filter(|_| error.kind() == ErrorKind::UnknownArgument)
+    else {
+        return false;
+    };
+    let Some(command) = args.iter().find(|arg| !arg.starts_with('-')).cloned() else {
+        return false;
+    };
+    if !READING.contains(&command.as_str()) && command != "show" {
+        return false;
+    }
+    // The option itself, and not one that only begins like it, such as -uno.
+    let needless = |name: &str| {
+        advice().any(|(of, options, advice)| {
+            of == command && advice == ANYWAY && options.contains(&name)
+        })
+    };
+    if !needless(culprit) {
+        return false;
+    }
+    let end = args.iter().position(|arg| arg == "--");
+    let mut before = args[..end.unwrap_or(args.len())].iter();
+    if let Some(at) = before.position(|arg| arg == culprit) {
+        args.remove(at);
+        return true;
+    }
+    // One of several letters, as in -rn. All have to be plain, as the rest could be a value.
+    let mut before = args[..end.unwrap_or(args.len())].iter();
+    let Some(at) = before.position(|arg| {
+        let letters = arg.strip_prefix('-').unwrap_or_default();
+        letters.len() > 1
+            && letters.chars().any(|c| culprit == format!("-{c}"))
+            && letters
+                .chars()
+                .all(|c| c == 'i' || needless(&format!("-{c}")))
+    }) else {
+        return false;
+    };
+    args[at].retain(|c| matches!(c, '-' | 'i'));
+    if args[at] == "-" {
+        args.remove(at);
+    }
+    true
 }
 
 /// The option or argument that fit could not read, if that was the trouble.

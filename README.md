@@ -569,6 +569,8 @@ fit reset <commit>                    # and forward again
 - `fit git <command>` does not run git. It says which command of fit to use. So do commands and
   options of git that fit does not have, such as `fit stash`, `fit checkout -b x` or
   `fit log --oneline`. They fail and change nothing: fit never runs what only looks similar.
+  Only an option that asks for what fit does anyway, as in `fit grep -n` or `fit status -s`, is
+  accepted by commands that only look.
 
 ## Never losing work
 

@@ -998,7 +998,7 @@ fn what_people_know_from_git_is_answered_and_not_run() {
         ("commit -am x", "unknown_option", "leave it out"),
         ("commit --amend", "unknown_option", "fit reset HEAD~1"),
         ("commit -m x a.txt", "unknown_option", "fit spawn"),
-        ("status -s", "unknown_option", "leave it out"),
+        ("status --porcelain", "unknown_option", "leave it out"),
         ("diff --cached", "unknown_option", "no staging area"),
         ("branch -D main", "unknown_option", "--delete"),
         ("branch x HEAD", "unknown_option", "--from <commit>"),
@@ -1041,6 +1041,47 @@ fn what_people_know_from_git_is_answered_and_not_run() {
     let out = fit_err(&s.repo, &["git", "checkout", "-b", "x"], "no_git");
     let said = out["error"]["message"].as_str().unwrap();
     assert!(said.contains("fit start <name>"), "{said}");
+}
+
+#[test]
+fn options_of_git_that_change_nothing_are_accepted_by_what_only_looks() {
+    let s = Sandbox::new();
+    commit(&s.repo, "b.txt", "Bee\n");
+    write(&s.repo, "b.txt", "Bee\nmore\n");
+    for (typed, same) in [
+        ("status -s", "status"),
+        ("status --short --branch", "status"),
+        ("history --oneline --no-color -n 1", "history -n 1"),
+        ("show -p HEAD", "show HEAD"),
+        ("diff --no-pager --main -p", "diff --main"),
+        ("grep -n Bee", "grep Bee"),
+        ("grep -rn Bee b.txt", "grep Bee b.txt"),
+        ("grep -rin bee", "grep -i bee"),
+    ] {
+        let run = |line: &str| {
+            let args: Vec<&str> = line.split(' ').collect();
+            let out = command(&s.repo, &args).output().unwrap();
+            let text = |bytes| String::from_utf8(bytes).unwrap();
+            (out.status.code(), text(out.stdout), text(out.stderr))
+        };
+        let (typed_out, same_out) = (run(typed), run(same));
+        assert_eq!(same_out.0, Some(0), "{same_out:?}");
+        assert_eq!(typed_out, same_out, "fit {typed}");
+    }
+    // Next to one that is refused, the answer is about that one or about both.
+    for typed in [
+        "status -uno",
+        "status -s --porcelain",
+        "grep -n -c Bee",
+        "commit -a -m x",
+    ] {
+        let args: Vec<&str> = typed.split(' ').collect();
+        assert_eq!(raw(&s.repo, &args).0, 2, "fit {typed}");
+    }
+    // After --, it is what to look for.
+    commit(&s.repo, "c.txt", "a -n b\n");
+    let found = fit(&s.repo, &["grep", "-n", "--", "-n"]);
+    assert_eq!(found["count"], 1, "{found}");
 }
 
 #[test]

@@ -7,6 +7,7 @@ bench/bench.py break                   # does the branch ever break?
 bench/bench.py lose                    # what survives a wiped working tree?
 bench/bench.py kill                    # what survives kill -9 during a landing?
 bench/bench.py scale --files 20000     # how long do commands take in a big repository?
+bench/bench.py everyday --files 10000  # the same everyday steps, with git and with fit
 ```
 
 This needs Python 3 and git. Jujutsu is included if `jj` is installed, or with

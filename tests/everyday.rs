@@ -2151,7 +2151,8 @@ fn what_agents_try_first_works() {
     assert_eq!(text("diff --name-only main~1 main"), "b.txt\ndir/x.txt\n");
     assert_eq!(text("diff --name-only main main"), "");
     let names = fit(&s.repo, &["show", "main", "--name-only"]);
-    assert_eq!(names["commit"]["files"][0]["status"], "added");
+    assert_eq!(names["commit"]["files"][0]["status"], "modified");
+    assert_eq!(names["commit"]["files"][1]["status"], "added");
     assert_eq!(names["commit"]["patch"], Value::Null);
     let names = fit(&s.repo, &["diff", "main~1", "main", "--name-only"]);
     assert_eq!(names["files"], json!(["b.txt", "dir/x.txt"]));

@@ -60,7 +60,7 @@ config -l --list --get-regexp
 diff --cached --staged
     leave it out: fit has no staging area, so fit diff shows every change
 diff --name-status --numstat --shortstat
-    for the names of the files: --name-only; to count the lines: --stat
+    for the names of the files: --name-only, or to count the lines: --stat
 diff -p -u --patch --no-color --no-ext-diff --no-pager
     leave it out: this is what fit does anyway
 diff <more>

@@ -157,7 +157,7 @@ fit drop                              # remove the workspace, keep its history
 | `only [<dir>...]` | Bring more directories into a workspace made with `--only`; also `--remove` and `--all`. |
 | `land` | Squash the workspace into one commit. `--verify` tests the merged result first; `--verified` accepts an earlier passing `checkpoint --verify` on the same files. |
 | `check [<branch>]` | Test a branch as it is. If it fails, find the commit that broke it, and with `--revert` take it back. |
-| `why <file>:<line>` | Show the commit, agent, model, prompt and test run behind a line. |
+| `why <file>:<line>` | Show the commit, agent, model, prompt and test run behind a line, or behind each of several: `why <file>:<first>-<last>`. |
 | `bisect --good <commit> --run <command>` | Find the commit that broke something, in a checkout of its own. |
 | `branch [<name>]` | Create a branch, `--from` any commit; also `--rename` and `--delete`. Without a name, list branches and how far they are from the remote. |
 | `switch <branch>` | Check out another branch in the main working tree. |
@@ -549,7 +549,7 @@ fit pull                                                # get the merged result
 | `release` | `list`, `show`, `create`, `upload`, `download`, `delete` |
 | `run` | `list`, `show` with the logs of failed jobs, `watch`, `rerun`, `cancel` |
 | `repo` | `show`, `create`, `fork` |
-| `api <method> <path>` | Anything else, as in `fit api GET repos/{owner}/{repo}/labels` |
+| `api [<method>] <path>` | Anything else, as in `fit api repos/{owner}/{repo}/labels`. Without a method it is GET. |
 
 - `api` prints JSON, or text such as the log of a job:
   `fit api GET repos/{owner}/{repo}/actions/jobs/<job>/logs`. Anything else, such as a zip,

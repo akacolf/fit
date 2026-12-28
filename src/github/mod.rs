@@ -463,6 +463,14 @@ impl Hub {
         Err(self.refusal(status, &body))
     }
 
+    /// What to add if GitHub has nothing there, which it also says of what it hides.
+    fn perhaps_elsewhere(&self) -> String {
+        format!(
+            " (is it in {}, and may your account see it?)",
+            self.site.full()
+        )
+    }
+
     fn refusal(&self, status: u16, body: &[u8]) -> Error {
         let answer: Value = serde_json::from_slice(body).unwrap_or_default();
         let mut why = answer["message"].as_str().unwrap_or_default().to_string();
@@ -486,10 +494,7 @@ impl Hub {
         };
         let mut message = format!("{} said: {why}", self.site.host);
         if status == 404 {
-            message += &format!(
-                " (is it in {}, and may your account see it?)",
-                self.site.full()
-            );
+            message += &self.perhaps_elsewhere();
         }
         if self.token.is_none() || status == 401 {
             message += "; to sign in, set GH_TOKEN, or run: gh auth login";
@@ -657,18 +662,77 @@ fn indented(text: &str) -> String {
     text.lines().map(|l| format!("    {l}\n")).collect()
 }
 
+const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+
+/// What the paths of GitHub begin with that are about one repository, once `repos/<owner>/<name>/`
+/// was left out. None of them is also the beginning of another path.
+const OF_A_REPOSITORY: [&str; 18] = [
+    "actions",
+    "branches",
+    "check-runs",
+    "check-suites",
+    "collaborators",
+    "commits",
+    "compare",
+    "contents",
+    "contributors",
+    "deployments",
+    "git",
+    "hooks",
+    "labels",
+    "milestones",
+    "pulls",
+    "releases",
+    "rulesets",
+    "tags",
+];
+
+/// Say what was asked for if GitHub has nothing there, and what was perhaps meant. The path can
+/// be of another repository, or of none.
+fn nothing_at(mut error: Error, hub: &Hub, method: &str, path: &str) -> Error {
+    if error.details["status"] != 404 {
+        return error;
+    }
+    let first = path.split(['/', '?']).next().unwrap_or_default();
+    let own = format!("{}/", hub.site.full());
+    let meant = if OF_A_REPOSITORY.contains(&first) {
+        Some(format!("repos/{{owner}}/{{repo}}/{path}"))
+    } else if format!("{path}/").starts_with(&own) {
+        Some(format!("repos/{path}"))
+    } else {
+        None
+    };
+    let asked = format!(" at {path}");
+    let guess = match &meant {
+        Some(meant) => format!("{asked}; perhaps you mean: fit api {method} {meant}"),
+        None => format!("{asked} (or your account may not see it)"),
+    };
+    error.message = error.message.replace(&hub.perhaps_elsewhere(), &guess);
+    error.details["path"] = json!(path);
+    error.details["use"] = json!(meant);
+    error
+}
+
 /// `fit api`: whatever has no command of its own.
 pub fn api(
     repo: Option<&Repo>,
     which: &Which,
-    method: &str,
+    method: Option<&str>,
     path: &str,
     data: Option<&str>,
     output: Option<&Path>,
 ) -> Result<Report> {
+    let only_a_method = method.is_none() && METHODS.contains(&path.to_ascii_uppercase().as_str());
+    // What is sent changes something, and how is not for fit to guess.
+    if only_a_method || (method.is_none() && data.is_some()) {
+        return Err(Error::new(
+            "bad_arguments",
+            "say both the method and the path, as in: fit api POST repos/{owner}/{repo}/labels",
+        ));
+    }
     let hub = Hub::open(repo, which)?;
-    let method = method.to_ascii_uppercase();
-    if !["GET", "POST", "PUT", "PATCH", "DELETE"].contains(&method.as_str()) {
+    let method = method.unwrap_or("GET").to_ascii_uppercase();
+    if !METHODS.contains(&method.as_str()) {
         return Err(Error::new(
             "bad_arguments",
             format!(
@@ -715,14 +779,16 @@ pub fn api(
             // Unlike renaming, this never replaces a file.
             .and_then(|_| std::fs::hard_link(part, file).map_err(Error::from));
         let _ = std::fs::remove_file(part);
-        saved?;
+        saved.map_err(|e| nothing_at(e, &hub, &method, &path))?;
         let size = file.metadata()?.len();
         return done(
             json!({ "saved": file, "size": size }),
             format!("saved {size} bytes in {}", file.display()),
         );
     }
-    let bytes = hub.ask(&method, &path, body.as_ref(), None)?;
+    let bytes = hub
+        .ask(&method, &path, body.as_ref(), None)
+        .map_err(|e| nothing_at(e, &hub, &method, &path))?;
     let answer = match parse(&bytes) {
         Ok(answer) => answer,
         // Such as the log of a job.

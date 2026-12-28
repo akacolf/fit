@@ -397,6 +397,9 @@ enum Cmd {
         /// Only count the lines
         #[arg(long)]
         stat: bool,
+        /// Only list the files that changed
+        #[arg(long, conflicts_with_all = ["stat", "all"])]
+        name_only: bool,
         /// Unless in a terminal, long files are left out: show them too
         #[arg(long)]
         all: bool,
@@ -443,11 +446,14 @@ enum Cmd {
         /// Only count the lines
         #[arg(long)]
         stat: bool,
+        /// Only list the files that changed
+        #[arg(long, conflicts_with_all = ["stat", "all"])]
+        name_only: bool,
         /// Unless in a terminal, long files are left out: show them too
         #[arg(long)]
         all: bool,
         /// Write the file here, of any size and kind, instead of showing it
-        #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "paths", "stat"])]
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "name_only", "paths", "stat"])]
         output: Option<PathBuf>,
     },
     /// Make the changes of a commit again, in a workspace
@@ -1152,6 +1158,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             mut place,
             paths,
             stat,
+            name_only,
             all,
         } => {
             if let (Some(name), None, None, false) =
@@ -1168,6 +1175,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                     to,
                     paths,
                     stat,
+                    name_only,
                     all,
                 },
             )
@@ -1198,11 +1206,21 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             what,
             paths,
             stat,
+            name_only,
             all,
             output,
         } => match output {
             Some(file) => inspect::write_file(&repo, &cwd, &what, &file),
-            None => inspect::show(&repo, &what, inspect::Part { paths, stat, all }),
+            None => inspect::show(
+                &repo,
+                &what,
+                inspect::Part {
+                    paths,
+                    stat,
+                    name_only,
+                    all,
+                },
+            ),
         },
         Cmd::Commit {
             message,

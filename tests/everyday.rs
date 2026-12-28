@@ -2191,6 +2191,37 @@ fn what_agents_try_first_works() {
     assert_eq!(stat["commit"]["patch"], Value::Null);
     fit_err(&s.repo, &["show", "main:b.txt", "--stat"], "bad_arguments");
 
+    // Nothing but the names, to use in other commands.
+    let text = |line: &str| {
+        let args: Vec<&str> = line.split(' ').collect();
+        let out = command(&s.repo, &args).output().unwrap();
+        assert!(out.status.success(), "fit {line}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(text("show --name-only main"), "b.txt\ndir/x.txt\n");
+    assert_eq!(text("show main --name-only --path dir"), "dir/x.txt\n");
+    assert_eq!(text("diff --name-only main~1 main"), "b.txt\ndir/x.txt\n");
+    assert_eq!(text("diff --name-only main main"), "");
+    let names = fit(&s.repo, &["show", "main", "--name-only"]);
+    assert_eq!(names["commit"]["files"][0]["status"], "modified");
+    assert_eq!(names["commit"]["files"][1]["status"], "added");
+    assert_eq!(names["commit"]["patch"], Value::Null);
+    let names = fit(&s.repo, &["diff", "main~1", "main", "--name-only"]);
+    assert_eq!(names["files"], json!(["b.txt", "dir/x.txt"]));
+    assert_eq!(names["patch"], Value::Null);
+    fit_err(
+        &s.repo,
+        &["show", "main:b.txt", "--name-only"],
+        "bad_arguments",
+    );
+    // In a workspace, with a file that is not saved yet.
+    let ws = s.spawn("names");
+    write(&ws, "new.txt", "new\n");
+    assert_eq!(
+        fit(&ws, &["diff", "--name-only"])["files"],
+        json!(["new.txt"])
+    );
+
     let at = fit(&s.repo, &["files", "--at", "main~1"]);
     assert_eq!(fit(&s.repo, &["files", "main~1"])["files"], at["files"]);
     let below = fit(&s.repo, &["files", "main", "dir"]);

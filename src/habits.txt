@@ -59,8 +59,8 @@ config -l --list --get-regexp
 
 diff --cached --staged
     leave it out: fit has no staging area, so fit diff shows every change
-diff --name-only --name-status --numstat --shortstat
-    for the names of the files: fit diff --stat, or `files` in fit diff --json
+diff --name-status --numstat --shortstat
+    for the names of the files: --name-only, or to count the lines: --stat
 diff -p -u --patch --no-color --no-ext-diff --no-pager
     leave it out: this is what fit does anyway
 diff <more>
@@ -182,8 +182,8 @@ revert -m --mainline
 
 show -p --patch --no-pager --no-color
     leave it out: this is what fit does anyway
-show --name-only --name-status --oneline --format --pretty
-    for the names of the files: --stat, or `files` in fit show --json
+show --name-status --oneline --format --pretty
+    for the names of the files: --name-only, or with how each changed: `files` in fit show --json
 show -s --no-patch
     to see only messages: fit history
 show <more>

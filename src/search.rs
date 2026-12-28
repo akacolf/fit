@@ -142,9 +142,9 @@ fn hits_in(path: &str, content: &[u8], pattern: &Pattern, args: &Grep) -> Hits {
             continue;
         }
         if matches {
-            for before in next.max(i.saturating_sub(args.before))..i {
-                hits.lines
-                    .push((before + 1, false, shortened(lines[before])));
+            let start = next.max(i.saturating_sub(args.before));
+            for (number, before) in (start + 1..).zip(&lines[start..i]) {
+                hits.lines.push((number, false, shortened(before)));
             }
             until = i.saturating_add(args.after);
         }

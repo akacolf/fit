@@ -1358,3 +1358,37 @@ fn failed_checks_show_what_failed() {
             .contains("test: no log")
     );
 }
+
+#[test]
+fn several_pull_requests_are_checked_at_once() {
+    let s = Sandbox::new();
+    let commits = ["a".repeat(40), "b".repeat(40), "c".repeat(40)];
+    for (number, commit) in (7..).zip(&commits) {
+        let mut one = pull(number, "x");
+        one["head"]["sha"] = commit.as_str().into();
+        s.answer(&format!("GET repos/o/n/pulls/{number}"), 200, one);
+        s.checked(commit, "success");
+    }
+    let out = s.fit(&["pr", "checks", "7", "8", "7", "--watch"]);
+    assert_eq!(out["state"], "passed");
+    let numbers = |rows: &Value| -> Vec<Value> {
+        let rows = rows.as_array().unwrap();
+        rows.iter().map(|row| row["number"].clone()).collect()
+    };
+    assert_eq!(numbers(&out["pull_requests"]), [7, 8]);
+
+    // One that failed counts, and the others are still there.
+    s.checked(&commits[1], "failure");
+    let (code, out) = s.raw(&["pr", "checks", "7", "8", "9", "--watch"]);
+    assert_eq!((code, &out["error"]["code"]), (4, &"checks_failed".into()));
+    let rows = &out["error"]["details"]["pull_requests"];
+    assert_eq!(numbers(rows), [7, 8, 9]);
+    let states: Vec<&Value> = (0..3).map(|i| &rows[i]["state"]).collect();
+    assert_eq!(states, ["passed", "failed", "passed"]);
+    let said = out["error"]["message"].as_str().unwrap();
+    assert!(said.contains("#7 passed\n"), "{said}");
+    assert!(
+        said.contains("#8 at bbbbbbbbbb has failed checks"),
+        "{said}"
+    );
+}

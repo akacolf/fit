@@ -9,7 +9,8 @@ repositories in a temporary directory. For GitHub, use `fit pr`, `fit issue`, `f
 
 The steps:
 
-- Start: `fit branch <name> --from main && fit spawn <name> --onto <name> --warm target`,
+- Look: `fit status` in the main working tree also shows the newest commits, and who works on what.
+- Start: `fit start <name> --from main --warm target`,
   then work in `../fit.fit/<name>`. Do not edit the main working tree.
 - After each working step: `fit checkpoint -m "<what>"`
 - To back out of a mistake: `fit undo`
@@ -42,7 +43,7 @@ refuse what the one here accepts. The same steps one by one, if you need them:
 ```sh
 fit land -m "<commit message>" --verify "<as above>"   # only moves your local branch
 fit pr open <name> --base main --title "<title>" --body "<what and why>"   # pushes too
-fit pr checks <name> --watch
+fit pr checks <name> --watch   # takes several names, and waits for all of them
 fit pr merge <name> --author-email "$(fit config user.email)" --delete-branch
 fit pull main
 ```

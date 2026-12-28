@@ -171,8 +171,13 @@ fn status_tells_where_you_are() {
         { "path": "b.txt", "status": "deleted" }, { "path": "new.txt", "status": "added" },
     ]);
     assert_eq!(out["changes"], changes);
+    assert_eq!(out["recent"][0]["id"], out["head"]);
+    assert_eq!(out["workspaces"], json!([]));
 
     let ws = s.spawn("one");
+    fit(&ws, &["claim", "issue 12"]);
+    let expected = json!([{ "name": "one", "target": "main", "claims": ["issue 12"] }]);
+    assert_eq!(fit(&s.repo, &["status"])["workspaces"], expected);
     commit(&s.repo, "d.txt", "d\n");
     write(&ws, "a.txt", "x\n");
     let out = fit(&ws, &["status"]);

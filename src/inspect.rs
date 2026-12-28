@@ -1,5 +1,6 @@
 //! Looking at the repository: where you are, and what is in its history.
 
+use crate::claims;
 use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
 use crate::files;
@@ -100,13 +101,77 @@ pub fn status(repo: &Repo, ws: Option<Workspace>) -> Result<Report> {
     if rows.is_empty() {
         text += "no changes\n";
     }
+    let recent = recent(here, head.as_deref())?;
+    if !recent.is_empty() {
+        text += "newest commits:\n";
+    }
+    for commit in &recent {
+        let id = commit["id"].as_str().unwrap_or_default();
+        text += &format!("  {}  {}\n", short(id), subject(commit));
+    }
+    let (workspaces, lines) = who_is_here(repo)?;
+    text += &lines;
     report(
         json!({
             "workspace": null, "branch": branch, "head": head, "remote": remote,
-            "changes": rows, "in_progress": busy,
+            "changes": rows, "in_progress": busy, "recent": recent, "workspaces": workspaces,
         }),
         text,
     )
+}
+
+/// How many commits and workspaces `status` names. It is to say where one is, not everything.
+const RECENT: usize = 3;
+const WORKSPACES: usize = 10;
+
+fn recent(here: &Git, head: Option<&str>) -> Result<Vec<Value>> {
+    let Some(head) = head else {
+        return Ok(Vec::new());
+    };
+    let wanted = history::Wanted {
+        limit: RECENT,
+        paths: Vec::new(),
+        author: None,
+        grep: None,
+        since: None,
+        until: None,
+    };
+    here.with(|r| {
+        let found = history::find(r, head, &wanted)?;
+        let row = |id: &store::Oid| {
+            let commit = history::describe(r, &id.to_string())?;
+            Ok(json!({ "id": commit["id"], "message": commit["message"] }))
+        };
+        found.iter().map(row).collect()
+    })
+}
+
+/// The workspaces and what they claim. Unlike `list`, this does not look at their files, which
+/// takes longer.
+fn who_is_here(repo: &Repo) -> Result<(Vec<Value>, String)> {
+    let all = repo.workspaces()?;
+    if all.is_empty() {
+        return Ok((Vec::new(), String::new()));
+    }
+    let claims = claims::all(repo)?;
+    let mut text = "workspaces:\n".to_string();
+    let mut rows = Vec::new();
+    for (i, ws) in all.iter().enumerate() {
+        let of_this = claims.iter().filter(|c| c.workspace == ws.name);
+        let claimed: Vec<&str> = of_this.map(|c| c.task.as_str()).collect();
+        if i < WORKSPACES {
+            text += &format!("  {}, lands on {}", ws.name, ws.target);
+            if !claimed.is_empty() {
+                text += &format!("  (claimed: {})", claimed.join(", "));
+            }
+            text.push('\n');
+        }
+        rows.push(json!({ "name": ws.name, "target": ws.target, "claims": claimed }));
+    }
+    if all.len() > WORKSPACES {
+        text += &format!("  and {} more: fit list\n", all.len() - WORKSPACES);
+    }
+    Ok((rows, text))
 }
 
 /// The files that differ from the newest commit, each with a letter for how.

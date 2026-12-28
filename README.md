@@ -563,8 +563,9 @@ fit pull                                                # get the merged result
 - Name a pull request by its number, its URL or its branch.
 - `pr merge` only merges the commit that it looked at, so not one that was pushed in
   the same moment. To fix the commit yourself, use `--at`.
-- `pr checks` exits with 4 if a check failed, and shows the end of the log of up to three failed jobs
-  of GitHub Actions. It exits with 1 and `no_checks` if there are
+- `pr checks` exits with 4 if a check failed, and shows what failed in the log of up to three failed
+  jobs of GitHub Actions. Given several, as in `fit pr checks 12 13 --watch`, it waits for all of them
+  at once, and shows one log of each. It exits with 1 and `no_checks` if there are
   none: that nothing failed does not mean that something was tested. While some are
   still running, `--watch` waits, and without it the `state` is `pending`.
 - `run watch <run>` waits for one run, such as that of a release, and then shows it. It exits

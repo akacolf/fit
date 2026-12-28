@@ -94,6 +94,7 @@ fit drop                              # remove the workspace, keep its history
 | `grep <pattern> [<path>...]` | Find lines in those files, now or `--at` a commit. |
 | `claim <task>...` | Say what a workspace works on. Fails if another one has claimed it. Without a task, list all claims. |
 | `overlaps` | Find workspaces that edit the same files, and which would really conflict. |
+| `retro` | Show [what keeps going wrong](#what-fit-remembers), and how many commands a landed change takes. |
 | `sync` | Bring newly landed work into a workspace. |
 | `pick`, `revert` | Make the changes of a commit again, or take them back, in a workspace. |
 | `restore <path>...` | Give files back the contents they had, in the base or `--from` any commit or checkpoint. |
@@ -270,6 +271,27 @@ fit keeps a record of what came of each command, to find out what keeps going wr
   test command is only there as a hash.
 - It takes at most 2 MB. To keep none: `fit config fit.journal false`. You can delete it at
   any time.
+
+What for? Agents forget everything between sessions, so each of them runs into the same
+trouble again. fit does not:
+
+```sh
+fit retro                             # what keeps going wrong, and what to do about it
+fit retro --all                       # also what happened only once or twice
+fit retro --in ../api --in ../web     # together with the records of other repositories
+```
+
+- It finds files that are in conflict again and again, tests that both fail and pass on the
+  same files, errors that come back, and options and commands that fit does not have but is
+  asked for. `about` says whether it is up to your `project` or to `fit`.
+- It counts occasions, not failures: what happens in one workspace without a break of half an
+  hour is one. Something needs three of them to be listed, so an agent that tries the same
+  thing ten times, or tests what fit does with nonsense, does not count for much.
+- When something reaches three, `land` says so once, in `noticed`. Nobody has to think of
+  looking.
+- `commands_per_landing` is the number to watch: the fewer, the less your agents have to think
+  about version control. `unused` lists commands that nobody used, once the record goes back
+  30 days.
 
 ## Big repositories
 

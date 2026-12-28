@@ -29,6 +29,7 @@ mod queue;
 mod refs;
 mod remote;
 mod repo;
+mod retro;
 mod rules;
 mod search;
 mod settings;
@@ -437,6 +438,18 @@ enum Cmd {
     },
     /// Find workspaces that touch the same files or would conflict
     Overlaps,
+    /// Show what keeps going wrong here, and how many commands a landed change takes
+    Retro {
+        /// How far to look back
+        #[arg(long, value_name = "DAYS", default_value_t = 30)]
+        days: u32,
+        /// Also use the record of the repository in this directory (repeatable)
+        #[arg(long = "in", value_name = "DIR")]
+        others: Vec<PathBuf>,
+        /// Also show what happened only once or twice
+        #[arg(long)]
+        all: bool,
+    },
     /// Bring newly landed work into a workspace
     Sync {
         #[command(flatten)]
@@ -1033,6 +1046,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             }
         }
         Cmd::Overlaps => commands::overlaps(&repo),
+        Cmd::Retro { days, others, all } => retro::retro(&repo, days, &others, all),
         Cmd::Sync { target } => {
             let pull = Outside::Other("to get what is new on the remote: fit pull");
             commands::sync(&repo, &select(target, pull)?)

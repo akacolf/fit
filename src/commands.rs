@@ -838,7 +838,7 @@ pub fn land(repo: &Repo, ws: &Workspace, args: Land) -> Result<Report> {
         }
     }
     let checked = checked.as_deref();
-    let landed = match args.verify {
+    let mut landed = match args.verify {
         Some(command) => {
             let limits = (args.timeout_secs, args.reruns, args.jobs);
             land_tested(repo, ws, message, command, limits, checked)
@@ -846,6 +846,7 @@ pub fn land(repo: &Repo, ws: &Workspace, args: Land) -> Result<Report> {
         None => land_now(repo, ws, &message, args.verified, checked),
     }?;
     crate::gc::if_needed(repo);
+    crate::retro::tell(repo, &mut landed);
     Ok(landed)
 }
 

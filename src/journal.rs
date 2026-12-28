@@ -7,9 +7,7 @@
 //! No command fails or says anything because this could not be written.
 
 use crate::env::now;
-use crate::error::Error;
-#[cfg(test)]
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::git::Git;
 use crate::repo::Repo;
 use crate::store::{ObjectType, Oid};
@@ -18,9 +16,7 @@ use clap::CommandFactory;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::{self, File};
-#[cfg(test)]
-use std::io::ErrorKind;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -127,7 +123,6 @@ fn append(state: &Path, event: &Event) -> std::io::Result<()> {
 
 /// All that is known, oldest first. Lines that make no sense are left out: a newer fit may
 /// have written them, or one that was killed.
-#[cfg(test)]
 pub fn read(state: &Path) -> Result<Vec<Event>> {
     let mut events: Vec<Event> = Vec::new();
     for name in ["journal.old.jsonl", "journal.jsonl"] {

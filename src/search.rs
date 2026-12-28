@@ -94,6 +94,66 @@ pub struct Grep {
     pub ignore_case: bool,
     /// Only say which files.
     pub names: bool,
+    /// Only say how many lines in each file.
+    pub count: bool,
+    /// How many lines to show around each match.
+    pub before: usize,
+    pub after: usize,
+}
+
+/// The lines of one file that match, and those around them, by number.
+struct Hits {
+    path: String,
+    count: usize,
+    /// Number, whether it matches, and text.
+    lines: Vec<(usize, bool, String)>,
+}
+
+/// What of a line to show.
+fn shortened(line: &[u8]) -> String {
+    let text = String::from_utf8_lossy(line);
+    text.trim_end_matches('\r').chars().take(WIDTH).collect()
+}
+
+/// Find the matches in one file.
+fn hits_in(path: &str, content: &[u8], pattern: &Pattern, args: &Grep) -> Hits {
+    let mut lines: Vec<&[u8]> = content.split(|b| *b == b'\n').collect();
+    // What follows the last line break is no line.
+    if lines.last().is_some_and(|last| last.is_empty()) {
+        lines.pop();
+    }
+    let mut hits = Hits {
+        path: path.to_string(),
+        count: 0,
+        lines: Vec::new(),
+    };
+    // The first line that is not shown yet, and where the lines after a match end.
+    let (mut next, mut until) = (0, 0);
+    for (i, line) in lines.iter().enumerate() {
+        let matches = pattern.matches(line);
+        if matches {
+            hits.count += 1;
+            if args.names {
+                break;
+            }
+        }
+        // No more than this many matches are ever shown.
+        if args.count || hits.count > MATCHES {
+            continue;
+        }
+        if matches {
+            for before in next.max(i.saturating_sub(args.before))..i {
+                hits.lines
+                    .push((before + 1, false, shortened(lines[before])));
+            }
+            until = i.saturating_add(args.after);
+        }
+        if matches || (until > 0 && i <= until) {
+            hits.lines.push((i + 1, matches, shortened(line)));
+            next = i + 1;
+        }
+    }
+    hits
 }
 
 pub fn grep(repo: &Repo, args: Grep) -> Result<Report> {
@@ -103,7 +163,7 @@ pub fn grep(repo: &Repo, args: Grep) -> Result<Report> {
     let parts: Vec<&[(String, String)]> = found.files.chunks(64).collect();
     let all = in_parallel(&parts, |part| {
         let pattern = Pattern::extended(&args.pattern, args.ignore_case)?;
-        let mut hits = Vec::new();
+        let mut all = Vec::new();
         for (id, path) in *part {
             let content = match &found.top {
                 // Absent on purpose, or a link to nowhere: then take what is saved.
@@ -116,43 +176,70 @@ pub fn grep(repo: &Repo, args: Grep) -> Result<Report> {
             {
                 continue;
             }
-            for (i, line) in content.split(|b| *b == b'\n').enumerate() {
-                if pattern.matches(line) {
-                    let text = String::from_utf8_lossy(line);
-                    let text = text.trim_end_matches('\r');
-                    let short: String = text.chars().take(WIDTH).collect();
-                    hits.push((path.clone(), i + 1, short));
-                    if args.names {
-                        break;
-                    }
-                }
+            let hits = hits_in(path, &content, &pattern, &args);
+            if hits.count > 0 {
+                all.push(hits);
             }
         }
-        Ok(hits)
+        Ok(all)
     })?;
-    let all: Vec<_> = all.into_iter().flatten().collect();
-    let count = all.len();
+    let all: Vec<Hits> = all.into_iter().flatten().collect();
     if args.names {
-        let names: Vec<&str> = all.iter().map(|(path, ..)| path.as_str()).collect();
+        let names: Vec<&str> = all.iter().map(|hits| hits.path.as_str()).collect();
         return report(json!({ "files": names }), names.join("\n"));
     }
-    let shown = &all[..count.min(MATCHES)];
-    let mut text: String = shown
-        .iter()
-        .map(|(path, line, text)| format!("{path}:{line}:{text}\n"))
-        .collect();
-    if count > MATCHES {
+    let count: usize = all.iter().map(|hits| hits.count).sum();
+    if args.count {
+        let rows: Vec<Value> = all
+            .iter()
+            .map(|hits| json!({ "path": hits.path, "count": hits.count }))
+            .collect();
+        let text: String = all
+            .iter()
+            .map(|hits| format!("{}:{}\n", hits.path, hits.count))
+            .collect();
+        return report(json!({ "files": rows, "count": count }), text);
+    }
+
+    let around = args.before > 0 || args.after > 0;
+    let mut text = String::new();
+    let mut rows: Vec<Value> = Vec::new();
+    // The lines around matches fill the context just as matches do.
+    let (mut shown, mut lines) = (0, 0);
+    let mut last: Option<(&str, usize)> = None;
+    'files: for hits in &all {
+        for (line, matches, content) in &hits.lines {
+            if lines == MATCHES {
+                break 'files;
+            }
+            lines += 1;
+            let path = hits.path.as_str();
+            if around && last.is_some_and(|last| last != (path, line - 1)) {
+                text += "--\n";
+            }
+            last = Some((path, *line));
+            let mut row = json!({ "path": path, "line": line, "text": content });
+            // As grep does it, so that matches can be told from what is around them.
+            if *matches {
+                shown += 1;
+                text += &format!("{path}:{line}:{content}\n");
+            } else {
+                text += &format!("{path}-{line}-{content}\n");
+            }
+            if around {
+                row["match"] = json!(matches);
+            }
+            rows.push(row);
+        }
+    }
+    if count > shown {
         text += &format!(
             "({} more; name some paths, or add --names for just the files)\n",
-            count - MATCHES
+            count - shown
         );
     }
-    let rows: Vec<Value> = shown
-        .iter()
-        .map(|(path, line, text)| json!({ "path": path, "line": line, "text": text }))
-        .collect();
     report(
-        json!({ "matches": rows, "count": count, "truncated": count > MATCHES }),
+        json!({ "matches": rows, "count": count, "truncated": count > shown }),
         text,
     )
 }

@@ -1,5 +1,6 @@
 use crate::claims;
 use crate::crash::step;
+use crate::env::{self, Env};
 use crate::error::{Error, Result};
 use crate::git::{By, Expect, Git};
 use crate::hooks;
@@ -95,20 +96,22 @@ pub struct Spawn {
     pub warm: Vec<PathBuf>,
     pub only: Vec<String>,
     pub agent: Option<String>,
+    /// A command to prepare it with.
+    pub setup: Option<String>,
 }
 
 pub fn spawn(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
     validate_name(&args.name)?;
-    let _ws_lock = repo.lock(&args.name)?;
+    let ws_lock = repo.lock(&args.name)?;
     let lock = repo.lock_repo()?;
     check_free(repo, &args.name)?;
-    spawn_locked(repo, cwd, args, lock)
+    spawn_locked(repo, cwd, args, ws_lock, lock)
 }
 
 /// Create a branch at `from`, and a workspace of the same name that lands on it.
 pub fn start(repo: &Repo, cwd: &Path, from: Option<String>, mut args: Spawn) -> Result<Report> {
     validate_name(&args.name)?;
-    let _ws_lock = repo.lock(&args.name)?;
+    let ws_lock = repo.lock(&args.name)?;
     let lock = repo.lock_repo()?;
     check_free(repo, &args.name)?;
     let name = args.name.clone();
@@ -119,7 +122,7 @@ pub fn start(repo: &Repo, cwd: &Path, from: Option<String>, mut args: Spawn) -> 
         e
     })?;
     args.onto = Some(name.clone());
-    let mut done = spawn_locked(repo, cwd, args, lock).inspect_err(|_| {
+    let mut done = spawn_locked(repo, cwd, args, ws_lock, lock).inspect_err(|_| {
         // Leave nothing half-made here either.
         let branch = format!("refs/heads/{name}");
         let _ = repo.git.delete_ref(&branch, Some(&tip));
@@ -139,9 +142,9 @@ fn check_free(repo: &Repo, name: &str) -> Result<()> {
     }
 }
 
-/// The caller holds the lock of the workspace. `lock` is the one on the repository, which is
-/// released while files are written: with many agents, someone is always waiting for it.
-fn spawn_locked(repo: &Repo, cwd: &Path, args: Spawn, lock: Lock) -> Result<Report> {
+/// `lock` is the one on the repository, which is released while files are written: with many
+/// agents, someone is always waiting for it.
+fn spawn_locked(repo: &Repo, cwd: &Path, args: Spawn, ws_lock: Lock, lock: Lock) -> Result<Report> {
     let target = match args.onto {
         Some(branch) => branch,
         None => repo
@@ -205,15 +208,37 @@ fn spawn_locked(repo: &Repo, cwd: &Path, args: Spawn, lock: Lock) -> Result<Repo
         }
     };
 
+    let port = env::port(repo, &ws.name)?;
+    drop(ws_lock);
+    if let Some(command) = &args.setup
+        && let Err(e) = env::set_up(repo, &ws, command)
+    {
+        // What it did outside of the workspace has to go as well.
+        if let Err(trouble) = drop_workspace(repo, &ws, true) {
+            eprintln!("warning: {} was not removed: {}", ws.name, trouble.message);
+        }
+        return Err(e);
+    }
+
+    let mut text = format!(
+        "spawned '{}' at {}\n  lands on {} (based on {})",
+        ws.name,
+        ws.path.display(),
+        ws.target,
+        short(&base)
+    );
+    if let Some(port) = port {
+        text += &format!("\n  has ports {port} to {}", port + env::PORTS - 1);
+    }
     report(
-        json!({ "workspace": ws, "base": base, "head": head.id }),
-        format!(
-            "spawned '{}' at {}\n  lands on {} (based on {})",
-            ws.name,
-            ws.path.display(),
-            ws.target,
-            short(&base)
-        ),
+        json!({
+            "workspace": ws,
+            "base": base,
+            "head": head.id,
+            "port": port,
+            "setup": args.setup,
+        }),
+        text,
     )
 }
 
@@ -365,6 +390,7 @@ pub fn list(repo: &Repo) -> Result<Report> {
             "target": ws.target,
             "agent": ws.agent,
             "claims": claimed,
+            "port": env::known_port(repo, &ws.name)?,
             "base": base,
             "head": head.id,
             "changed_files": changed,
@@ -393,7 +419,7 @@ pub struct CheckpointArgs {
 }
 
 /// Show the end of what a failed command printed, and where the rest is.
-fn show_failure(output: &str, log: Option<&str>) {
+pub fn show_failure(output: &str, log: Option<&str>) {
     if !output.is_empty() {
         eprintln!("{output}");
     }
@@ -403,6 +429,7 @@ fn show_failure(output: &str, log: Option<&str>) {
 }
 
 pub fn checkpoint(repo: &Repo, ws: &Workspace, args: CheckpointArgs) -> Result<Report> {
+    let _busy = env::busy(repo, &ws.name)?;
     let lock = repo.lock(&ws.name)?;
     let base = repo.head(ws)?.meta.base;
     let tree = repo.snapshot(ws)?;
@@ -411,10 +438,11 @@ pub fn checkpoint(repo: &Repo, ws: &Workspace, args: CheckpointArgs) -> Result<R
     let mut verify = None;
     let (mut output, mut log) = (None, None);
     if let Some(command) = args.verify {
+        let env = Env::of(repo, &ws.name)?;
         // Only a person at a terminal wants to watch all of it go by.
         let exit_code = if args.as_json || !std::io::stderr().is_terminal() {
             let logs = repo.state.join("logs");
-            let outcome = run_logged(&ws.path, &command, Duration::MAX, &logs)?;
+            let outcome = run_logged(&ws.path, &command, &env, Duration::MAX, &logs)?;
             if !args.as_json && outcome.exit_code != 0 {
                 show_failure(
                     &outcome.output,
@@ -424,7 +452,7 @@ pub fn checkpoint(repo: &Repo, ws: &Workspace, args: CheckpointArgs) -> Result<R
             (output, log) = (Some(outcome.output), outcome.log);
             outcome.exit_code
         } else {
-            run_shown(&ws.path, &command)?
+            run_shown(&ws.path, &command, &env)?
         };
         verify = Some(Verify {
             command,
@@ -795,6 +823,7 @@ pub fn land(repo: &Repo, ws: &Workspace, args: Land) -> Result<Report> {
     if args.message.trim().is_empty() {
         return Err(Error::new("empty_message", "the commit message is empty"));
     }
+    let _busy = env::busy(repo, &ws.name)?;
     // Before the hooks, as one of them may check for it.
     let message = args.signoff.apply(&repo.git, &args.message)?;
     let mut message = format!("{}\n", message.trim_end());
@@ -1110,8 +1139,84 @@ fn land_now(
     landed(repo, ws, &head, &commit, advanced, None)
 }
 
-pub fn drop_workspace(repo: &Repo, ws: &Workspace) -> Result<Report> {
+/// Whether all that a workspace has is on its target branch. The caller holds its lock.
+fn has_unlanded(repo: &Repo, ws: &Workspace) -> Result<bool> {
+    let head = repo.head(ws)?;
+    let tree = match ws.path.exists() {
+        true => repo.snapshot(ws)?,
+        false => head.tree,
+    };
+    Ok(tree != repo.git.tree_of(&head.meta.base)?)
+}
+
+/// Why a workspace is not one that has done its work.
+fn unfinished(repo: &Repo, ws: &Workspace, idle_secs: u64) -> Result<Option<&'static str>> {
+    if env::last_active(repo, ws)? + idle_secs > env::now() {
+        return Ok(Some("active"));
+    }
+    let _lock = repo.lock(&ws.name)?;
+    if !repo.has_workspace(&ws.name) {
+        return Ok(Some("dropped by someone else"));
+    }
+    if has_unlanded(repo, ws)? {
+        return Ok(Some("has changes that have not landed"));
+    }
+    let landed = repo
+        .history(ws, DEEP)?
+        .iter()
+        .any(|c| c.meta.kind == Kind::Land);
+    Ok((!landed).then_some("nothing has landed from it"))
+}
+
+/// Remove the workspaces whose work has landed and that nobody has used for a while.
+pub fn drop_landed(repo: &Repo, idle_secs: u64, teardown: bool) -> Result<Report> {
+    let here = repo.current()?.map(|ws| ws.name);
+    let (mut gone, mut kept, mut texts) = (Vec::new(), Vec::new(), Vec::new());
+    for ws in repo.workspaces()? {
+        let why = match here.as_ref() == Some(&ws.name) {
+            true => Some("you are in it"),
+            false => unfinished(repo, &ws, idle_secs)?,
+        };
+        let why = match why {
+            Some(why) => why.to_string(),
+            None => match drop_if(repo, &ws, teardown, true) {
+                Ok(done) => {
+                    texts.push(done.text);
+                    gone.push(done.json);
+                    continue;
+                }
+                // The others can go all the same.
+                Err(e) => e.message,
+            },
+        };
+        texts.push(format!("kept '{}': {why}", ws.name));
+        kept.push(json!({ "workspace": ws.name, "reason": why }));
+    }
+    if texts.is_empty() {
+        texts.push("no workspaces".into());
+    }
+    report(
+        json!({ "workspaces": gone, "kept": kept }),
+        texts.join("\n"),
+    )
+}
+
+pub fn drop_workspace(repo: &Repo, ws: &Workspace, teardown: bool) -> Result<Report> {
+    drop_if(repo, ws, teardown, false)
+}
+
+/// With `only_landed`, look again whether there is something to land, now that no one else can
+/// change the workspace.
+fn drop_if(repo: &Repo, ws: &Workspace, teardown: bool, only_landed: bool) -> Result<Report> {
+    // Without the lock, as the command may use fit.
+    let warning = match teardown {
+        true => env::tear_down(repo, ws)?,
+        false => None,
+    };
     let _ws_lock = repo.lock(&ws.name)?;
+    if only_landed && (!repo.has_workspace(&ws.name) || has_unlanded(repo, ws)?) {
+        return Err(Error::new("workspace_changed", "it changed just now"));
+    }
     let exists = ws.path.exists();
     let head = if exists {
         repo.autosave(ws)?.0
@@ -1139,14 +1244,18 @@ pub fn drop_workspace(repo: &Repo, ws: &Workspace) -> Result<Report> {
         queue::tidy(repo);
     }
 
+    let mut text = format!(
+        "dropped '{}'\n  to bring it back: fit spawn {} --onto {} --from {}",
+        ws.name,
+        ws.name,
+        ws.target,
+        short(&head.id)
+    );
+    if let Some(w) = &warning {
+        text += &format!("\nwarning: {w}");
+    }
     report(
-        json!({ "dropped": ws.name, "head": head.id, "ref": kept }),
-        format!(
-            "dropped '{}'\n  to bring it back: fit spawn {} --onto {} --from {}",
-            ws.name,
-            ws.name,
-            ws.target,
-            short(&head.id)
-        ),
+        json!({ "dropped": ws.name, "head": head.id, "ref": kept, "warning": warning }),
+        text,
     )
 }

@@ -1,6 +1,7 @@
 //! Finding the commit that broke something.
 
 use crate::commands::{Report, check_warm, clone_path, report, short};
+use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::git::{Git, oid};
 use crate::queue::{remove, remove_mine, renew_all};
@@ -60,7 +61,9 @@ impl<'a> Site<'a> {
         let git = Git::at(&self.path);
         // By force: the command may have changed files, such as a lock file.
         files::reset(&git.open()?, oid(commit)?, false, self.warm)?;
-        let outcome = run_logged(&self.path, command, limit, &self.repo.state.join("logs"))?;
+        let env = Env::at(self.repo, &self.path)?;
+        let logs = self.repo.state.join("logs");
+        let outcome = run_logged(&self.path, command, &env, limit, &logs)?;
         if outcome.timed_out {
             return Err(Error::new(
                 "bisect_failed",

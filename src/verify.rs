@@ -1,5 +1,6 @@
 //! Running a test command.
 
+use crate::env::Env;
 use crate::error::Result;
 use crate::git::REDIRECTING_VARS;
 use std::fs::{self, File};
@@ -40,7 +41,7 @@ impl Outcome {
     }
 }
 
-fn shell(dir: &Path, command: &str) -> Command {
+fn shell(dir: &Path, command: &str, env: &Env) -> Command {
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(command)
@@ -49,6 +50,7 @@ fn shell(dir: &Path, command: &str) -> Command {
     for var in REDIRECTING_VARS {
         cmd.env_remove(var);
     }
+    env.give(&mut cmd);
     cmd
 }
 
@@ -59,8 +61,8 @@ fn code(status: ExitStatus) -> i32 {
 
 /// Run a command, showing its output on stderr so that stdout stays
 /// machine-readable.
-pub fn run_shown(dir: &Path, command: &str) -> Result<i32> {
-    let status = shell(dir, command)
+pub fn run_shown(dir: &Path, command: &str, env: &Env) -> Result<i32> {
+    let status = shell(dir, command, env)
         .stdout(Stdio::from(std::io::stderr()))
         .status()?;
     Ok(code(status))
@@ -68,7 +70,13 @@ pub fn run_shown(dir: &Path, command: &str) -> Result<i32> {
 
 /// Run a command, collecting its output in a file in `logs`. Only the end of it is
 /// returned, because all of it could fill an agent's context.
-pub fn run_logged(dir: &Path, command: &str, limit: Duration, logs: &Path) -> Result<Outcome> {
+pub fn run_logged(
+    dir: &Path,
+    command: &str,
+    env: &Env,
+    limit: Duration,
+    logs: &Path,
+) -> Result<Outcome> {
     fs::create_dir_all(logs)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -80,7 +88,7 @@ pub fn run_logged(dir: &Path, command: &str, limit: Duration, logs: &Path) -> Re
     let file = File::create(log)?;
     // Everything the command starts inherits the log, and the lock with it.
     file.lock()?;
-    let mut child = shell(dir, command)
+    let mut child = shell(dir, command, env)
         .stdout(Stdio::from(file.try_clone()?))
         .stderr(Stdio::from(file))
         .spawn()?;

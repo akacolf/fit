@@ -19,8 +19,21 @@ pub const DELETE_BRANCH: &str = "fit.deleteBranch";
 
 /// How many tests `land` may run at once.
 pub const JOBS: &str = "fit.jobs";
+/// The command that prepares a new workspace.
+pub const SETUP: &str = "fit.setup";
+/// The command that cleans up before a workspace is removed.
+pub const TEARDOWN: &str = "fit.teardown";
 
-const ALL: [&str; 6] = [VERIFY, WARM, JOBS, SIGNOFF, AUTHOR_EMAIL, DELETE_BRANCH];
+const ALL: [&str; 8] = [
+    VERIFY,
+    WARM,
+    SETUP,
+    TEARDOWN,
+    JOBS,
+    SIGNOFF,
+    AUTHOR_EMAIL,
+    DELETE_BRANCH,
+];
 
 /// A misspelled setting would be ignored, and work would land untested.
 pub fn check_key(key: &str) -> Result<()> {

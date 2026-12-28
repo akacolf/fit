@@ -7,6 +7,7 @@ mod commands;
 mod conflicts;
 mod crash;
 mod credential;
+mod env;
 mod error;
 mod files;
 mod filter;
@@ -94,6 +95,18 @@ struct Warm {
     no_warm: bool,
 }
 
+/// How to prepare a new workspace.
+#[derive(Args)]
+struct Setup {
+    /// Run this in the new workspace, and make none if it fails [default: the setting
+    /// fit.setup]
+    #[arg(long, value_name = "COMMAND")]
+    setup: Option<String>,
+    /// Run nothing, whatever fit.setup says
+    #[arg(long, conflicts_with = "setup")]
+    no_setup: bool,
+}
+
 /// Like `Target`, for commands that also work on the main working tree.
 #[derive(Args)]
 struct Place {
@@ -102,6 +115,113 @@ struct Place {
     /// Use what `save` and `watch` recorded of the main working tree
     #[arg(long, conflicts_with = "workspace")]
     main: bool,
+}
+
+// The larger commands have their arguments in a struct: otherwise one function describes all of
+// them, and without optimization it needs more stack than a thread has.
+
+#[derive(Args)]
+struct StartArgs {
+    name: String,
+    /// Where the branch starts [default: the branch you are on or land on]
+    #[arg(long, value_name = "COMMIT")]
+    from: Option<String>,
+    /// Where to put the workspace [default: ../<repo>.fit/<name>]
+    #[arg(long)]
+    path: Option<PathBuf>,
+    #[command(flatten)]
+    warm: Warm,
+    #[command(flatten)]
+    setup: Setup,
+    /// Write only this directory and the files above it (repeatable)
+    #[arg(long, value_name = "DIR")]
+    only: Vec<String>,
+    /// Name of the agent working here
+    #[arg(long)]
+    agent: Option<String>,
+}
+
+#[derive(Args)]
+struct SpawnArgs {
+    name: String,
+    /// Branch to start from and land on [default: current branch]
+    #[arg(long)]
+    onto: Option<String>,
+    /// Start from an existing checkpoint, even one of a dropped workspace
+    #[arg(long, value_name = "CHECKPOINT")]
+    from: Option<String>,
+    /// Where to put it [default: ../<repo>.fit/<name>]
+    #[arg(long)]
+    path: Option<PathBuf>,
+    #[command(flatten)]
+    warm: Warm,
+    #[command(flatten)]
+    setup: Setup,
+    /// Write only this directory and the files above it (repeatable)
+    #[arg(long, value_name = "DIR")]
+    only: Vec<String>,
+    /// Name of the agent working here
+    #[arg(long)]
+    agent: Option<String>,
+}
+
+#[derive(Args)]
+struct LandArgs {
+    #[command(flatten)]
+    target: Target,
+    #[arg(short, long, allow_hyphen_values = true)]
+    message: String,
+    #[command(flatten)]
+    signoff: SignOff,
+    /// Refuse unless exactly these files passed checkpoint --verify
+    #[arg(long)]
+    verified: bool,
+    /// Run this on the merged result first, and land only if it passes
+    /// [default: the setting fit.verify]
+    #[arg(long, value_name = "COMMAND", conflicts_with = "verified")]
+    verify: Option<String>,
+    /// Land without a test, whatever fit.verify says
+    #[arg(long, conflicts_with_all = ["verify", "verified"])]
+    no_verify: bool,
+    /// Skip the hooks pre-commit, prepare-commit-msg and commit-msg
+    #[arg(long)]
+    no_hooks: bool,
+    /// Seconds before the test is stopped and counts as failed [default: 1800]
+    #[arg(long, value_name = "SECONDS", conflicts_with_all = ["verified", "no_verify"])]
+    verify_timeout: Option<u64>,
+    /// If the test fails, run it up to this many times more before refusing
+    /// [default: 0]
+    #[arg(long, value_name = "TIMES", conflicts_with_all = ["verified", "no_verify"])]
+    reruns: Option<u32>,
+    /// If changes fail together, run up to this many tests at once to find out which
+    /// [default: the setting fit.jobs, or 1]
+    #[arg(long, value_name = "NUMBER", conflicts_with_all = ["verified", "no_verify"])]
+    jobs: Option<NonZeroUsize>,
+}
+
+#[derive(Args)]
+struct CheckArgs {
+    /// [default: the branch you are on or land on]
+    branch: Option<String>,
+    /// The command that must pass [default: the setting fit.verify]
+    #[arg(long, value_name = "COMMAND")]
+    verify: Option<String>,
+    /// A commit that passes [default: the newest that did in an earlier check]
+    #[arg(long, value_name = "COMMIT")]
+    good: Option<String>,
+    #[command(flatten)]
+    warm: Warm,
+    /// Seconds before a run is stopped and counts as failed
+    #[arg(long, value_name = "SECONDS", default_value_t = 1800)]
+    verify_timeout: u64,
+    /// If a commit fails, test it up to this many times more to be sure
+    #[arg(long, value_name = "TIMES", default_value_t = 0)]
+    reruns: u32,
+    /// Take the commit that broke it back, if the branch passes without it
+    #[arg(long)]
+    revert: bool,
+    #[command(flatten)]
+    signoff: SignOff,
 }
 
 #[derive(Subcommand)]
@@ -140,44 +260,9 @@ enum Cmd {
     /// Show where you are and what changed
     Status,
     /// Create a branch, and a workspace of the same name that lands on it
-    Start {
-        name: String,
-        /// Where the branch starts [default: the branch you are on or land on]
-        #[arg(long, value_name = "COMMIT")]
-        from: Option<String>,
-        /// Where to put the workspace [default: ../<repo>.fit/<name>]
-        #[arg(long)]
-        path: Option<PathBuf>,
-        #[command(flatten)]
-        warm: Warm,
-        /// Write only this directory and the files above it (repeatable)
-        #[arg(long, value_name = "DIR")]
-        only: Vec<String>,
-        /// Name of the agent working here
-        #[arg(long)]
-        agent: Option<String>,
-    },
+    Start(StartArgs),
     /// Create an isolated workspace
-    Spawn {
-        name: String,
-        /// Branch to start from and land on [default: current branch]
-        #[arg(long)]
-        onto: Option<String>,
-        /// Start from an existing checkpoint, even one of a dropped workspace
-        #[arg(long, value_name = "CHECKPOINT")]
-        from: Option<String>,
-        /// Where to put it [default: ../<repo>.fit/<name>]
-        #[arg(long)]
-        path: Option<PathBuf>,
-        #[command(flatten)]
-        warm: Warm,
-        /// Write only this directory and the files above it (repeatable)
-        #[arg(long, value_name = "DIR")]
-        only: Vec<String>,
-        /// Name of the agent working here
-        #[arg(long)]
-        agent: Option<String>,
-    },
+    Spawn(SpawnArgs),
     /// Show all workspaces
     List,
     /// Save the workspace's current files, including untracked ones
@@ -339,6 +424,10 @@ enum Cmd {
         /// Even if another workspace has it
         #[arg(long, requires = "tasks", conflicts_with = "release")]
         take: bool,
+        /// With --take: only if the other one has done nothing for so long. Edits, checkpoints
+        /// and running tests count
+        #[arg(long, value_name = "MINUTES", requires = "take")]
+        idle: Option<u32>,
         /// Give these up, or all of the workspace
         #[arg(long)]
         release: bool,
@@ -383,57 +472,9 @@ enum Cmd {
         spot: String,
     },
     /// Turn the workspace's changes into one commit on its target branch
-    Land {
-        #[command(flatten)]
-        target: Target,
-        #[arg(short, long, allow_hyphen_values = true)]
-        message: String,
-        #[command(flatten)]
-        signoff: SignOff,
-        /// Refuse unless exactly these files passed checkpoint --verify
-        #[arg(long)]
-        verified: bool,
-        /// Run this on the merged result first, and land only if it passes
-        /// [default: the setting fit.verify]
-        #[arg(long, value_name = "COMMAND", conflicts_with = "verified")]
-        verify: Option<String>,
-        /// Land without a test, whatever fit.verify says
-        #[arg(long, conflicts_with_all = ["verify", "verified"])]
-        no_verify: bool,
-        /// Skip the hooks pre-commit, prepare-commit-msg and commit-msg
-        #[arg(long)]
-        no_hooks: bool,
-        /// Seconds before the test is stopped and counts as failed [default: 1800]
-        #[arg(long, value_name = "SECONDS", conflicts_with_all = ["verified", "no_verify"])]
-        verify_timeout: Option<u64>,
-        /// If the test fails, run it up to this many times more before refusing
-        /// [default: 0]
-        #[arg(long, value_name = "TIMES", conflicts_with_all = ["verified", "no_verify"])]
-        reruns: Option<u32>,
-        /// If changes fail together, run up to this many tests at once to find out which
-        /// [default: the setting fit.jobs, or 1]
-        #[arg(long, value_name = "NUMBER", conflicts_with_all = ["verified", "no_verify"])]
-        jobs: Option<NonZeroUsize>,
-    },
+    Land(LandArgs),
     /// Test a branch as it is, and find the commit that broke it
-    Check {
-        /// [default: the branch you are on or land on]
-        branch: Option<String>,
-        /// The command that must pass [default: the setting fit.verify]
-        #[arg(long, value_name = "COMMAND")]
-        verify: Option<String>,
-        /// A commit that passes [default: the newest that did in an earlier check]
-        #[arg(long, value_name = "COMMIT")]
-        good: Option<String>,
-        #[command(flatten)]
-        warm: Warm,
-        /// Seconds before a run is stopped and counts as failed
-        #[arg(long, value_name = "SECONDS", default_value_t = 1800)]
-        verify_timeout: u64,
-        /// If a commit fails, test it up to this many times more to be sure
-        #[arg(long, value_name = "TIMES", default_value_t = 0)]
-        reruns: u32,
-    },
+    Check(CheckArgs),
     /// Create a branch, or list all branches
     Branch {
         /// Name of the new branch; leave out to list
@@ -508,6 +549,8 @@ Settings of fit, which options override:
   fit.verify        The command that `land` and `check` run
   fit.warm          Git-ignored paths to copy to new workspaces and checkouts for
                     tests, separated by commas
+  fit.setup         A command to run in every new workspace, such as npm ci
+  fit.teardown      A command to run in a workspace before `drop` removes it
   fit.jobs          How many tests `land` may run at once to find what fails
   fit.signoff       true if `land`, `commit`, `merge` and `init` are to add a line
                     Signed-off-by
@@ -661,6 +704,15 @@ Settings of fit, which options override:
     Drop {
         #[command(flatten)]
         target: Target,
+        /// Remove all others whose work has landed and that nobody uses any more
+        #[arg(long, conflicts_with = "workspace")]
+        landed: bool,
+        /// With --landed: only if nothing happened there for so long [default: 60]
+        #[arg(long, value_name = "MINUTES", requires = "landed")]
+        idle: Option<u32>,
+        /// Do not run the command of the setting fit.teardown
+        #[arg(long)]
+        no_teardown: bool,
     },
     /// Replace fit itself with the latest release
     Update {
@@ -766,14 +818,15 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
         }
     };
     match command {
-        Cmd::Start {
+        Cmd::Start(StartArgs {
             name,
             from,
             path,
             warm,
+            setup,
             only,
             agent,
-        } => commands::start(
+        }) => commands::start(
             &repo,
             &cwd,
             from,
@@ -785,17 +838,19 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 warm: settings::warm(&repo, warm.warm, warm.no_warm)?,
                 only,
                 agent,
+                setup: env::command(&repo, setup.setup, setup.no_setup, settings::SETUP)?,
             },
         ),
-        Cmd::Spawn {
+        Cmd::Spawn(SpawnArgs {
             name,
             onto,
             from,
             path,
             warm,
+            setup,
             only,
             agent,
-        } => commands::spawn(
+        }) => commands::spawn(
             &repo,
             &cwd,
             Spawn {
@@ -806,6 +861,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 warm: settings::warm(&repo, warm.warm, warm.no_warm)?,
                 only,
                 agent,
+                setup: env::command(&repo, setup.setup, setup.no_setup, settings::SETUP)?,
             },
         ),
         Cmd::List => commands::list(&repo),
@@ -957,9 +1013,15 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
         Cmd::Claim {
             tasks,
             take,
+            idle,
             release,
             target,
         } => {
+            let take = match (take, idle) {
+                (_, Some(minutes)) => claims::Take::Idle(u64::from(minutes) * 60),
+                (true, None) => claims::Take::Always,
+                (false, None) => claims::Take::Never,
+            };
             if tasks.is_empty() && !release {
                 return claims::list(&repo);
             }
@@ -974,7 +1036,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             let pull = Outside::Other("to get what is new on the remote: fit pull");
             commands::sync(&repo, &select(target, pull)?)
         }
-        Cmd::Land {
+        Cmd::Land(LandArgs {
             target,
             message,
             signoff,
@@ -985,7 +1047,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             verify_timeout,
             reruns,
             jobs,
-        } => {
+        }) => {
             let commit = Outside::Other("to commit what changed here: fit commit -m <message>");
             let workspace = select(target, commit)?;
             let verify = match verify {
@@ -1016,14 +1078,16 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             };
             commands::land(&repo, &workspace, args)
         }
-        Cmd::Check {
+        Cmd::Check(CheckArgs {
             branch,
             verify,
             good,
             warm,
             verify_timeout,
             reruns,
-        } => check::check(
+            revert,
+            signoff,
+        }) => check::check(
             &repo,
             &Check {
                 branch: remote::branch_or_default(&repo, &cwd, branch)?,
@@ -1041,6 +1105,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 warm: settings::warm(&repo, warm.warm, warm.no_warm)?,
                 timeout_secs: verify_timeout,
                 reruns,
+                revert: revert.then_some(signoff),
             },
         ),
         Cmd::Branch {
@@ -1139,7 +1204,18 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             remote,
             replacing,
         } => remote::push(&repo, &cwd, branch, to, remote, replacing),
-        Cmd::Drop { target } => commands::drop_workspace(&repo, &pick(target)?),
+        Cmd::Drop {
+            target,
+            landed,
+            idle,
+            no_teardown,
+        } => match landed {
+            true => {
+                let secs = u64::from(idle.unwrap_or(60)) * 60;
+                commands::drop_landed(&repo, secs, !no_teardown)
+            }
+            false => commands::drop_workspace(&repo, &pick(target)?, !no_teardown),
+        },
         Cmd::Update { .. }
         | Cmd::Init { .. }
         | Cmd::Clone { .. }

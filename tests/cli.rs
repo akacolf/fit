@@ -3550,3 +3550,290 @@ fn check_can_run_a_flaky_command_again_and_stops_one_that_hangs() {
     assert_eq!(e["error"]["details"]["timed_out"], true);
     assert_eq!(e["error"]["details"]["runs"], 1);
 }
+
+// --- what a workspace has besides its files
+
+fn ports_of(file: &Path) -> Vec<u16> {
+    let text = fs::read_to_string(file).unwrap();
+    text.lines().map(|l| l.trim().parse().unwrap()).collect()
+}
+
+#[test]
+fn every_checkout_has_ports_of_its_own() {
+    let s = Sandbox::new();
+    let seen = s.repo.with_file_name("ports");
+    let note = format!("echo $FIT_PORT >> '{}'", seen.display());
+    let one = fit(&s.repo, &["spawn", "one"]);
+    let two = fit(&s.repo, &["spawn", "two"]);
+    let (first, second) = (one["port"].as_u64().unwrap(), two["port"].as_u64().unwrap());
+    assert!(first.abs_diff(second) >= 10, "{first} {second}");
+    let one = PathBuf::from(one["workspace"]["path"].as_str().unwrap());
+
+    // It stays the same, whatever the agent's own shell says.
+    let verify = ["checkpoint", "--verify", &note];
+    for _ in 0..2 {
+        let out = fit_command(&one, &verify).env("FIT_PORT", "1").output();
+        assert!(out.unwrap().status.success());
+    }
+    // The checkout for tests has others.
+    write(&one, "n.txt", "n");
+    fit(&one, &["land", "-m", "n", "--verify", &note]);
+    fit(&s.repo, &["check", "--verify", &note]);
+    let seen = ports_of(&seen);
+    assert_eq!(seen[..2], [first as u16; 2]);
+    assert!(!seen[2..].contains(&(first as u16)) && !seen[2..].contains(&(second as u16)));
+    assert_eq!(fit(&s.repo, &["list"])["workspaces"][0]["port"], first);
+
+    // Those of a dropped workspace can be used again.
+    fit(&s.repo, &["drop", "-w", "one"]);
+    assert_eq!(fit(&s.repo, &["spawn", "three"])["port"], first);
+}
+
+#[test]
+fn tests_at_the_same_time_have_different_ports() {
+    let s = Sandbox::new();
+    let (seen, go) = (s.repo.with_file_name("ports"), s.repo.with_file_name("go"));
+    let command = format!(
+        "echo $FIT_PORT >> '{}'; while [ ! -e '{}' ]; do sleep 0.05; done",
+        seen.display(),
+        go.display()
+    );
+    let mut lands = Vec::new();
+    for name in ["one", "two", "three"] {
+        let ws = fit(&s.repo, &["start", name]);
+        let ws = PathBuf::from(ws["workspace"]["path"].as_str().unwrap());
+        write(&ws, "n.txt", "n");
+        lands.push(start(&ws, &["land", "-m", "n", "--verify", &command]));
+    }
+    wait_until("all are being tested", || {
+        fs::read_to_string(&seen).is_ok_and(|t| t.lines().count() == 3)
+    });
+    fs::write(&go, "").unwrap();
+    for child in lands {
+        assert_eq!(finish(child).0, 0);
+    }
+    let mut ports = ports_of(&seen);
+    ports.sort();
+    ports.dedup();
+    assert_eq!(ports.len(), 3);
+}
+
+#[test]
+fn a_workspace_can_be_set_up_and_torn_down() {
+    let s = Sandbox::new();
+    let gone = s.repo.with_file_name("gone");
+    // It can use fit, also for the workspace that it is in.
+    let fit_path = env!("CARGO_BIN_EXE_fit");
+    let setup = format!(
+        "mkdir cache && echo $FIT_WORKSPACE $FIT_PORT > cache/env && cat \"$FIT_ROOT/b.txt\" \
+         >> cache/env && '{fit_path}' list && '{fit_path}' checkpoint -m prepared"
+    );
+    let teardown = format!("echo $FIT_WORKSPACE >> '{}'", gone.display());
+    fit(&s.repo, &["config", "fit.setup", &setup]);
+    fit(&s.repo, &["config", "fit.teardown", &teardown]);
+    let out = fit(&s.repo, &["spawn", "one"]);
+    let one = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    assert_eq!(read(&one, "cache/env"), format!("one {}\nb\n", out["port"]));
+    fit(&s.repo, &["drop", "-w", "one"]);
+    assert_eq!(fs::read_to_string(&gone).unwrap(), "one\n");
+
+    // Options win.
+    let out = fit(&s.repo, &["spawn", "two", "--no-setup"]);
+    let two = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    assert!(!two.join("cache").exists());
+    fit(&s.repo, &["drop", "-w", "two", "--no-teardown"]);
+    assert_eq!(fs::read_to_string(&gone).unwrap(), "one\n");
+
+    // If it fails, nothing is left, not even the branch.
+    let bad = ["start", "three", "--setup", "echo oops; exit 7"];
+    let e = fit_err(&s.repo, &bad, "setup_failed");
+    assert_eq!(e["error"]["details"]["exit_code"], 7, "{e}");
+    assert_eq!(e["error"]["details"]["output"], "oops");
+    assert_eq!(fs::read_to_string(&gone).unwrap(), "one\nthree\n");
+    assert_eq!(git(&s.repo, &["branch", "--list", "three"]), "");
+    fit(&s.repo, &["start", "three", "--setup", "true"]);
+
+    // A teardown that fails does not keep the workspace.
+    fit(&s.repo, &["config", "fit.teardown", "exit 3"]);
+    let out = fit(&s.repo, &["drop", "-w", "three"]);
+    let warning = out["warning"].as_str().unwrap();
+    assert!(warning.contains("exited with 3"), "{out}");
+    assert_eq!(fit(&s.repo, &["list"])["workspaces"], serde_json::json!([]));
+}
+
+/// Make the newest checkpoint of a workspace look older.
+fn age(s: &Sandbox, name: &str, secs: u64) {
+    let name = format!("refs/fit/ws/{name}");
+    let text = git(&s.repo, &["cat-file", "commit", &name]);
+    let (before, rest) = text.split_once("\"created_unix\":").unwrap();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap();
+    let then = rest[..end].parse::<u64>().unwrap() - secs;
+    let raw = s.repo.with_file_name("raw");
+    let text = format!("{before}\"created_unix\":{then}{}\n", &rest[end..]);
+    fs::write(&raw, text).unwrap();
+    let raw = raw.to_str().unwrap();
+    let id = git(&s.repo, &["hash-object", "-t", "commit", "-w", raw]);
+    git(&s.repo, &["update-ref", &name, &id]);
+}
+
+/// The same for its claims.
+fn age_claims(s: &Sandbox) {
+    let file = s.repo.join(".git/fit/claims.json");
+    let mut all: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for claim in all.as_array_mut().unwrap() {
+        claim["since_unix"] = 1000.into();
+    }
+    fs::write(&file, all.to_string()).unwrap();
+}
+
+#[test]
+fn only_an_idle_agent_loses_its_task() {
+    let s = Sandbox::new();
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    fit(&one, &["claim", "docs"]);
+    let take = ["claim", "docs", "--take", "--idle", "30"];
+    fit_err(&two, &take, "claimed");
+    age_claims(&s);
+    // The claim is old, but not the last checkpoint.
+    fit_err(&two, &take, "claimed");
+    age(&s, "one", 3600);
+
+    // It has not saved for an hour, but is running a test.
+    let (begun, go) = (s.repo.with_file_name("begun"), s.repo.with_file_name("go"));
+    let command = format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done",
+        begun.display(),
+        go.display()
+    );
+    let test = start(&one, &["checkpoint", "--verify", &command]);
+    wait_until("the test runs", || begun.exists());
+    fit_err(&two, &take, "claimed");
+    fs::write(&go, "").unwrap();
+    assert_eq!(finish(test).0, 0);
+
+    // Or it has edited a file since.
+    age(&s, "one", 3600);
+    write(&one, "n.txt", "n");
+    fit_err(&two, &take, "claimed");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let file = fs::File::options().write(true).open(one.join("n.txt"));
+    file.unwrap().set_modified(old).unwrap();
+    assert_eq!(fit(&two, &take)["taken_from"][0]["workspace"], "one");
+    fit_err(&two, &["claim", "x", "--idle", "5"], "bad_usage");
+}
+
+#[test]
+fn finished_workspaces_can_be_dropped_together() {
+    let s = Sandbox::new();
+    let names = ["done", "edited", "fresh", "here", "recent"];
+    let spaces: Vec<PathBuf> = names.iter().map(|n| s.spawn(n)).collect();
+    for (i, ws) in spaces.iter().enumerate().filter(|(i, _)| *i != 2) {
+        write(ws, &format!("{i}.txt"), "x");
+        fit(ws, &["land", "-m", "x"]);
+    }
+    write(&spaces[1], "more.txt", "x");
+    fit(&spaces[1], &["checkpoint"]);
+    names[..4].iter().for_each(|name| age(&s, name, 7200));
+
+    let out = fit(&spaces[3], &["drop", "--landed"]);
+    let dropped = out["workspaces"].as_array().unwrap();
+    assert_eq!(dropped.len(), 1, "{out}");
+    assert_eq!(dropped[0]["dropped"], "done");
+    let reasons = out["kept"].as_array().unwrap().iter();
+    let reasons = reasons.map(|k| k["reason"].as_str().unwrap());
+    let expected = [
+        "has changes that have not landed",
+        "nothing has landed from it",
+        "you are in it",
+        "active",
+    ];
+    assert_eq!(reasons.collect::<Vec<_>>(), expected);
+    assert!(!spaces[0].exists() && spaces[1..].iter().all(|p| p.exists()));
+
+    let out = fit(&s.repo, &["drop", "--landed", "--idle", "0"]);
+    assert_eq!(out["workspaces"].as_array().unwrap().len(), 2, "{out}");
+}
+
+#[test]
+fn check_can_take_back_what_broke_the_branch() {
+    let s = Sandbox::new();
+    let command = "test ! -e bad.txt";
+    let check = ["check", "main", "--verify", command, "--revert"];
+    fit(&s.repo, &check);
+    let ws = s.spawn("one");
+    for file in ["1.txt", "bad.txt", "2.txt"] {
+        write(&ws, file, "x");
+        fit(&ws, &["land", "-m", file]);
+    }
+    let bad = git(&s.repo, &["rev-parse", "main~1"]);
+    let out = fit(&s.repo, &check);
+    assert_eq!(out["reverted"]["commit"], bad, "{out}");
+    assert_eq!(out["passed"], true);
+    assert_eq!(out["commit"], git(&s.repo, &["rev-parse", "main"]));
+    let message = git(&s.repo, &["log", "-1", "--format=%B", "main"]);
+    assert!(message.starts_with("Revert \"bad.txt\"\n\nThis reverts commit "));
+    // The files of the main working tree follow, and the rest stays.
+    assert!(!s.repo.join("bad.txt").exists() && s.repo.join("2.txt").exists());
+    assert_eq!(git(&s.repo, &["status", "--porcelain"]), "");
+    // It is known to pass.
+    assert_eq!(fit(&s.repo, &check)["runs"], 0);
+}
+
+#[test]
+fn check_leaves_the_branch_alone_if_taking_back_does_not_help() {
+    let s = Sandbox::new();
+    let command = "test ! -e bad.txt && test ! -e worse.txt";
+    let check = ["check", "main", "--verify", command, "--revert"];
+    fit(&s.repo, &check);
+    let ws = s.spawn("one");
+    for file in ["bad.txt", "worse.txt"] {
+        write(&ws, file, "x");
+        fit(&ws, &["land", "-m", file]);
+    }
+    let tip = git(&s.repo, &["rev-parse", "main"]);
+    let e = fit_err(&s.repo, &check, "verify_failed");
+    let why = &e["error"]["details"]["not_reverted"]["reason"];
+    assert!(why.as_str().unwrap().contains("does not pass"), "{e}");
+    assert_eq!(git(&s.repo, &["rev-parse", "main"]), tip);
+
+    // Something was built on it.
+    fs::remove_file(ws.join("worse.txt")).unwrap();
+    write(&ws, "bad.txt", "y");
+    fit(&ws, &["land", "-m", "on top"]);
+    let tip = git(&s.repo, &["rev-parse", "main"]);
+    let e = fit_err(&s.repo, &check, "verify_failed");
+    let refused = &e["error"]["details"]["not_reverted"];
+    assert_eq!(refused["details"]["files"][0], "bad.txt", "{e}");
+    assert_eq!(git(&s.repo, &["rev-parse", "main"]), tip);
+}
+
+#[test]
+fn a_commit_is_taken_back_while_others_land() {
+    let s = Sandbox::new();
+    let (begun, go) = (s.repo.with_file_name("begun"), s.repo.with_file_name("go"));
+    // Without the bad file, it waits: that is the test of the branch without the commit.
+    let command = format!(
+        "test ! -e bad.txt || exit 1; test -e 1.txt || exit 0
+         touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done",
+        begun.display(),
+        go.display()
+    );
+    let check = ["check", "main", "--verify", &command, "--revert"];
+    fit(&s.repo, &check);
+    let ws = s.spawn("one");
+    for file in ["bad.txt", "1.txt"] {
+        write(&ws, file, "x");
+        fit(&ws, &["land", "-m", file]);
+    }
+    let running = start(&s.repo, &check);
+    wait_until("it is tested without the commit", || begun.exists());
+    write(&ws, "2.txt", "x");
+    fit(&ws, &["land", "-m", "meanwhile"]);
+    fs::write(&go, "").unwrap();
+    let (code, out) = finish(running);
+    assert_eq!(code, 0, "{out}");
+    // What landed meanwhile has not been tested with it.
+    assert_eq!(out["passed"], false);
+    assert!(!s.repo.join("bad.txt").exists() && s.repo.join("2.txt").exists());
+    assert_eq!(fit(&s.repo, &check)["runs"], 1);
+}

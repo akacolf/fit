@@ -301,6 +301,13 @@ impl Repo {
         Ok(Lock(file))
     }
 
+    /// Several can hold it like this, but not while someone has it for themselves.
+    pub fn share_lock(&self, name: &str) -> Result<Lock> {
+        let file = File::create(self.state.join("locks").join(name))?;
+        file.lock_shared()?;
+        Ok(Lock(file))
+    }
+
     /// `None` if someone else holds it.
     pub fn try_lock(&self, name: &str) -> Result<Option<Lock>> {
         let file = File::create(self.state.join("locks").join(name))?;
@@ -371,6 +378,11 @@ impl Repo {
         }
         all.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(all)
+    }
+
+    /// Without reading it, and for any name.
+    pub fn has_workspace(&self, name: &str) -> bool {
+        self.state_file(name).exists()
     }
 
     pub fn find(&self, name: &str) -> Result<Option<Workspace>> {

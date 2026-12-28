@@ -13,7 +13,7 @@ use std::process::Command;
 
 const INSTALL: &str = include_str!("../install.sh");
 const REPO: &str = env!("CARGO_PKG_REPOSITORY");
-const CURRENT: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 pub fn update(check_only: bool) -> Result<Report> {
     let latest = latest()?;
@@ -37,7 +37,7 @@ pub fn update(check_only: bool) -> Result<Report> {
     let exe = fs::canonicalize(std::env::current_exe()?)?;
     let dir = exe.parent().ok_or_else(|| failed("fit has no directory"))?;
     if installed_by_cargo(dir) {
-        let command = format!("cargo install --git {REPO} --tag v{latest} fit-vcs");
+        let command = with_cargo(&latest);
         return Err(Error::new(
             "installed_by_cargo",
             format!("cargo installed this fit; to update it, run: {command}"),
@@ -72,16 +72,37 @@ pub fn update(check_only: bool) -> Result<Report> {
     )
 }
 
+fn with_cargo(latest: &str) -> String {
+    format!("cargo install --git {REPO} --tag v{latest} fit-vcs")
+}
+
+/// What to run to get this version.
+pub fn command(latest: &str) -> String {
+    let exe = std::env::current_exe().and_then(fs::canonicalize);
+    match exe.as_deref().map(Path::parent) {
+        Ok(Some(dir)) if installed_by_cargo(dir) => with_cargo(latest),
+        _ => "fit update".into(),
+    }
+}
+
 fn failed(message: impl Into<String>) -> Error {
     Error::new("update_failed", message)
 }
 
 /// The version that `releases/latest` redirects to.
-fn latest() -> Result<String> {
+pub fn latest() -> Result<String> {
     let page = format!("{REPO}/releases/latest");
     let out = Command::new("curl")
         .args(["--proto", "=https", "--tlsv1.2", "-fsSL", "--retry", "3"])
-        .args(["--connect-timeout", "20", "-I", "-o", "/dev/null"])
+        .args([
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "60",
+            "-I",
+            "-o",
+            "/dev/null",
+        ])
         .args(["-w", "%{url_effective}", &page])
         .output()
         .map_err(|e| failed(format!("could not run curl: {e}")))?;
@@ -104,7 +125,7 @@ fn parse(version: &str) -> Option<[u64; 3]> {
     parts.next().is_none().then_some(numbers)
 }
 
-fn is_newer(version: &str, than: &str) -> Option<bool> {
+pub fn is_newer(version: &str, than: &str) -> Option<bool> {
     // A pre-release such as 1.0.0-rc.1 comes before 1.0.0.
     let (number, pre) = match than.split_once('-') {
         Some((number, _)) => (number, true),

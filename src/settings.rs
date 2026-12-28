@@ -30,7 +30,10 @@ pub const MAX_JOBS: &str = "fit.maxJobs";
 /// Up to how often fit may run a failing test again if nobody says how often.
 pub const MAX_RERUNS: &str = "fit.maxReruns";
 
-const ALL: [&str; 11] = [
+/// Whether to say that there is a newer fit, which is on unless turned off.
+pub const UPDATE_NOTICE: &str = "fit.updateNotice";
+
+const ALL: [&str; 12] = [
     VERIFY,
     WARM,
     SETUP,
@@ -42,6 +45,7 @@ const ALL: [&str; 11] = [
     JOURNAL,
     MAX_JOBS,
     MAX_RERUNS,
+    UPDATE_NOTICE,
 ];
 
 /// A misspelled setting would be ignored, and work would land untested.

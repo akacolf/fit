@@ -532,6 +532,7 @@ def show(rows, header):
 
 
 def main():
+    os.environ["FIT_NO_UPDATE_NOTICE"] = "1"  # so that no run looks for updates meanwhile
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("what", choices=["land", "break", "lose", "kill", "scale", "summary"])
     p.add_argument("results", nargs="*", help="files written with --json (summary)")

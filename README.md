@@ -71,8 +71,18 @@ fit update           # replace fit with the latest release
 fit update --check   # only say whether there is one
 ```
 
-fit 0.3.0 and older do not have this command: run the install command again. fit
-never looks for updates by itself. If you installed it with cargo, `fit update`
+When there is a newer release, fit says so after a command, at most once a day:
+
+```text
+fit 0.14.0 is available, you have 0.13.5. Run "fit update" to update fit to the latest version.
+```
+
+It goes to standard error, and never appears with `--json` or where `CI` is set. To know, fit asks
+GitHub for the latest version once a day, in the background, and sends nothing about you or your
+repositories. It installs nothing by itself. To turn this off: `fit config --global
+fit.updateNotice false`, or set `FIT_NO_UPDATE_NOTICE=1`.
+
+fit 0.3.0 and older do not have `fit update`: run the install command again. If you installed it with cargo, `fit update`
 shows the cargo command to run instead.
 
 ## Use
@@ -158,6 +168,7 @@ fit config fit.signoff true               # sign off your commits
 fit config fit.authorEmail me@example.com # for the commits of `pr merge`
 fit config fit.deleteBranch true          # `pr merge` deletes the branch on GitHub
 fit config fit.journal false              # keep no record of what came of each command
+fit config fit.updateNotice false         # do not look for a newer fit, or say that there is one
 ```
 
 Then this is a change from beginning to end:

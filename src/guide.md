@@ -42,6 +42,8 @@ Commands of the last kind are for when the user asked for them. Run each by itse
 with others, so that whoever has to approve it sees what it is. If the user is tired of being
 asked about the others, tell them about `fit guide permissions`. Do not change your own permissions.
 
+If fit says that a newer version is available, tell the user. Run `fit update` when they want it.
+
 ## A change from beginning to end
 
 ```sh

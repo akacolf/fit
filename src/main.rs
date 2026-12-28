@@ -389,6 +389,10 @@ enum Cmd {
         /// Compare up to this commit, or the files of this workspace, instead of the files as
         /// they are now
         to: Option<String>,
+        /// Only these files or directories, as with --path. They come after the commits, and
+        /// can also be all there is
+        #[arg(value_name = "PATH", value_parser = names::Name)]
+        more: Vec<String>,
         #[command(flatten)]
         place: Place,
         /// Only this file or directory (repeatable)
@@ -406,6 +410,10 @@ enum Cmd {
         /// The name of a workspace stands for the branch it lands on [default: the branch you
         /// are on or land on]
         range: Option<String>,
+        /// Only commits that changed these, as with --path. They come after the range, and can
+        /// also be all there is
+        #[arg(value_name = "PATH", value_parser = names::Name)]
+        more: Vec<String>,
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
         /// Only commits that changed this file or directory (repeatable)
@@ -437,6 +445,9 @@ enum Cmd {
     Show {
         #[arg(value_name = "COMMIT[:PATH]", value_parser = names::Name)]
         what: String,
+        /// Only what the commit changed at these, as with --path
+        #[arg(value_name = "PATH", value_parser = names::Name)]
+        more: Vec<String>,
         /// Only what the commit changed in this file or directory (repeatable)
         #[arg(long = "path", value_name = "PATH", value_parser = names::Name)]
         paths: Vec<String>,
@@ -447,7 +458,7 @@ enum Cmd {
         #[arg(long)]
         all: bool,
         /// Write the file here, of any size and kind, instead of showing it
-        #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "paths", "stat"])]
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "more", "paths", "stat"])]
         output: Option<PathBuf>,
     },
     /// Make the changes of a commit again, in a workspace
@@ -1126,13 +1137,17 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             inspect::status(&repo, ws)
         }
         Cmd::Diff {
-            mut from,
+            from,
             to,
+            more,
             mut place,
-            paths,
+            mut paths,
             stat,
             all,
         } => {
+            let typed = from.into_iter().chain(to).chain(more).collect();
+            let mut revs = inspect::without_paths(&repo, typed, 2, &mut paths)?.into_iter();
+            let (mut from, to) = (revs.next(), revs.next());
             if let (Some(name), None, None, false) =
                 (&from, &to, &place.target.workspace, place.main)
                 && repo.instead_of_commit(name)?.is_some()
@@ -1153,36 +1168,45 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
         }
         Cmd::History {
             range,
+            more,
             limit,
-            paths,
+            mut paths,
             author,
             grep,
             since,
             until,
-        } => inspect::history(
-            &repo,
-            &cwd,
-            inspect::History {
-                range,
-                limit,
-                paths,
-                author,
-                grep,
-                since,
-                until,
-            },
-        ),
+        } => {
+            let typed = range.into_iter().chain(more).collect();
+            let range = inspect::without_paths(&repo, typed, 1, &mut paths)?.pop();
+            inspect::history(
+                &repo,
+                &cwd,
+                inspect::History {
+                    range,
+                    limit,
+                    paths,
+                    author,
+                    grep,
+                    since,
+                    until,
+                },
+            )
+        }
         Cmd::Base { one, other, all } => inspect::base(&repo, &cwd, &one, other, all),
         Cmd::Show {
             what,
-            paths,
+            more,
+            mut paths,
             stat,
             all,
             output,
-        } => match output {
-            Some(file) => inspect::write_file(&repo, &cwd, &what, &file),
-            None => inspect::show(&repo, &what, inspect::Part { paths, stat, all }),
-        },
+        } => {
+            inspect::without_paths(&repo, more, 0, &mut paths)?;
+            match output {
+                Some(file) => inspect::write_file(&repo, &cwd, &what, &file),
+                None => inspect::show(&repo, &what, inspect::Part { paths, stat, all }),
+            }
+        }
         Cmd::Commit {
             message,
             signoff,
@@ -1556,7 +1580,13 @@ fn read_again(args: &[String], error: clap::Error) -> std::result::Result<Cli, c
     if std::env::args_os().any(|arg| arg.to_str().is_none()) {
         return Err(error);
     }
-    let mut rest = args.to_vec();
+    let mut rest = habits::with_limit(args);
+    if rest != args
+        && let Ok(cli) =
+            Cli::try_parse_from(std::iter::once("fit").chain(rest.iter().map(String::as_str)))
+    {
+        return Ok(cli);
+    }
     let mut found = habits::drop_needless(&mut rest, &error);
     while found {
         match Cli::try_parse_from(std::iter::once("fit").chain(rest.iter().map(String::as_str))) {

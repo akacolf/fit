@@ -1113,9 +1113,6 @@ fn what_is_no_commit_is_explained() {
     for (args, way) in [
         (&["diff", "main~1..main"][..], "fit diff main~1 main"),
         (&["diff", "main~1..", "--main"], "fit diff main~1 HEAD"),
-        (&["diff", "--main", "a.txt"], "--path a.txt"),
-        (&["diff", "main", "a.txt"], "--path a.txt"),
-        (&["history", "a.txt"], "--path a.txt"),
     ] {
         let out = fit_err(&s.repo, args, "unknown_revision");
         let said = out["error"]["message"].as_str().unwrap();
@@ -1123,6 +1120,72 @@ fn what_is_no_commit_is_explained() {
     }
     let out = fit_err(&s.repo, &["diff", "x", "y"], "unknown_revision");
     assert_eq!(out["error"]["message"], "no such commit: x");
+}
+
+#[test]
+fn paths_can_follow_commits_or_stand_alone() {
+    let s = Sandbox::new();
+    commit(&s.repo, "b.txt", "B\n");
+    commit(&s.repo, "c.txt", "C\n");
+    write(&s.repo, "b.txt", "more\n");
+    write(&s.repo, "c.txt", "more\n");
+    for (typed, same) in [
+        ("diff --main b.txt", "diff --main --path b.txt"),
+        ("diff --main HEAD b.txt", "diff --main HEAD --path b.txt"),
+        (
+            "diff main~2 main b.txt c.txt",
+            "diff main~2 main --path b.txt --path c.txt",
+        ),
+        ("diff main~2 main -- b.txt", "diff main~2 main --path b.txt"),
+        ("history b.txt", "history --path b.txt"),
+        (
+            "history main b.txt c.txt",
+            "history main --path b.txt --path c.txt",
+        ),
+        (
+            "history main~2..main c.txt",
+            "history main~2..main --path c.txt",
+        ),
+        ("history -2", "history -n 2"),
+        ("history main -1 b.txt", "history main -n 1 --path b.txt"),
+        ("show main~1 b.txt", "show main~1 --path b.txt"),
+    ] {
+        let run = |line: &str| fit(&s.repo, &line.split(' ').collect::<Vec<_>>());
+        assert_eq!(run(typed), run(same), "fit {typed}");
+    }
+    assert_eq!(
+        fit(&s.repo, &["diff", "--main", "b.txt"])["files"],
+        json!(["b.txt"])
+    );
+    let commits = fit(&s.repo, &["history", "b.txt"])["commits"].clone();
+    assert_eq!(commits.as_array().unwrap().len(), 1);
+
+    // What would seem to say that nothing changed is refused.
+    fit_err(&s.repo, &["show", "main", "main~1"], "bad_arguments");
+    fit_err(
+        &s.repo,
+        &["diff", "--main", "b.txt", "main"],
+        "bad_arguments",
+    );
+    fit_err(
+        &s.repo,
+        &["diff", "main~2", "main~1", "main"],
+        "bad_arguments",
+    );
+    fit_err(&s.repo, &["history", "nothing"], "unknown_revision");
+    fit_err(&s.repo, &["diff", "main", "nothing"], "unknown_revision");
+    // A commit goes before a file of the same name.
+    fit(&s.repo, &["branch", "both", "--from", "main~2"]);
+    write(&s.repo, "both", "");
+    let all = fit(&s.repo, &["history", "both"])["commits"].clone();
+    assert_eq!(all, fit(&s.repo, &["history", "main~2"])["commits"]);
+
+    // The name of a workspace is still one.
+    let ws = s.spawn("one");
+    write(&ws, "b.txt", "one\n");
+    write(&ws, "c.txt", "one\n");
+    let changed = fit(&s.repo, &["diff", "one", "b.txt"]);
+    assert_eq!(changed["files"], json!(["b.txt"]));
 }
 
 #[test]

@@ -1658,6 +1658,14 @@ fn misread(args: &[String], running: journal::Running, error: &clap::Error) -> E
     if !error.use_stderr() {
         error.exit(); // help or the version
     }
+    // To ask what there is is no mistake. winget also starts a program like this to see whether
+    // it works, and takes any other exit code for a failure.
+    if args.is_empty() {
+        return match <Cli as clap::CommandFactory>::command().print_help() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     let explained = habits::explain(args, error);
     let e = explained.clone().unwrap_or_else(|| {
         let why = error.to_string();

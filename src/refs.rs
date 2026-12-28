@@ -3,12 +3,13 @@
 //! Only sure answers are given. For all else, such as `main@{1}` or a damaged file, the
 //! answer is `None`, and the caller asks libgit2.
 
-use crate::objects::{Mapped, Object, first_id, ids};
+use crate::objects::{Object, first_id, ids};
 use crate::rules::is_ref_name;
 use crate::store::{ObjectFormat, ObjectType, Oid};
+use crate::sys::Mapped;
+use crate::sys::MetadataExt;
 use std::fs;
 use std::io::ErrorKind::{IsADirectory, NotADirectory, NotFound};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -56,7 +57,11 @@ impl Refs {
         };
         match fs::read(dir.join(name)) {
             Ok(content) => self.parse(&content),
-            Err(e) if matches!(e.kind(), NotFound | NotADirectory | IsADirectory) => {
+            Err(e)
+                if matches!(e.kind(), NotFound | NotADirectory | IsADirectory)
+                    // Windows says that a directory may not be read.
+                    || (cfg!(windows) && dir.join(name).is_dir()) =>
+            {
                 self.packed(name)
             }
             Err(_) => None,
@@ -106,7 +111,7 @@ impl Refs {
             return Some(Some(pack.clone()));
         }
         // If it is replaced just now, this is a newer one, and is read again next time.
-        let pack = Arc::new(Mapped::open(&path)?);
+        let pack = Arc::new(Mapped::open_replaceable(&path)?);
         *known = Some((stamp, pack.clone()));
         Some(Some(pack))
     }

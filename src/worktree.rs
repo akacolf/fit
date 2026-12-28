@@ -6,11 +6,11 @@ use crate::error::{Error, Result};
 use crate::git::{Git, oid};
 use crate::repo::Lock;
 use crate::store::Repository;
+use crate::sys::{self, OsStringExt};
 use crate::{files, hooks, sparse};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 /// The main working tree of a repository, also if it is somewhere else than usual.
@@ -60,7 +60,7 @@ const MAIN_FILE: &str = "fit/main";
 
 fn remember(common: &Path, main: &Path) -> Result<()> {
     let file = common.join(MAIN_FILE);
-    let main = main.as_os_str().as_bytes();
+    let main = crate::sys::git_path(main);
     if fs::read(&file).is_ok_and(|known| known == main) {
         return Ok(());
     }
@@ -70,7 +70,7 @@ fn remember(common: &Path, main: &Path) -> Result<()> {
 
 /// Whether a working tree still belongs to this repository.
 fn leads_to(tree: &Path, common: &Path) -> bool {
-    let same = |a: &Path| fs::canonicalize(a).ok() == fs::canonicalize(common).ok();
+    let same = |a: &Path| crate::sys::canonicalize(a).ok() == crate::sys::canonicalize(common).ok();
     Repository::open(tree).is_ok_and(|r| !r.is_worktree() && same(r.commondir()))
 }
 
@@ -139,7 +139,7 @@ pub fn add(
 /// Write down that there is a working tree at `path`.
 fn register(repo: &Repository, path: &Path, commit: &str) -> Result<PathBuf> {
     fs::create_dir_all(path)?;
-    let path = fs::canonicalize(path)?;
+    let path = crate::sys::canonicalize(path)?;
     let home = repo.commondir().join("worktrees");
     fs::create_dir_all(&home)?;
     let name = path.file_name().unwrap_or(OsStr::new("worktree"));
@@ -161,7 +161,7 @@ fn register(repo: &Repository, path: &Path, commit: &str) -> Result<PathBuf> {
         admin = home.join(other);
     }
     let link = path.join(".git");
-    let line = |path: &Path| [path.as_os_str().as_bytes(), b"\n"].concat();
+    let line = |path: &Path| [crate::sys::git_path(path).as_slice(), b"\n"].concat();
     // Git takes it for abandoned while this is missing, so it comes first.
     fs::write(admin.join("gitdir"), line(&link))?;
     fs::write(admin.join("commondir"), "../..\n")?;
@@ -174,7 +174,7 @@ fn register(repo: &Repository, path: &Path, commit: &str) -> Result<PathBuf> {
     } else {
         fs::write(admin.join("HEAD"), format!("{commit}\n"))?;
     }
-    let admin = fs::canonicalize(admin)?;
+    let admin = crate::sys::canonicalize(admin)?;
     fs::write(link, [b"gitdir: ".as_slice(), &line(&admin)].concat())?;
     if tables {
         let id = oid(commit)?;
@@ -220,7 +220,7 @@ fn all(repo: &Repository) -> Result<Vec<(PathBuf, Option<PathBuf>)>> {
         let link = fs::read(admin.join("gitdir")).ok().and_then(|mut line| {
             line.truncate(line.trim_ascii_end().len());
             // It can be relative to where it is written down.
-            let link = admin.join(PathBuf::from(std::ffi::OsString::from_vec(line)));
+            let link = admin.join(PathBuf::from(OsString::from_vec(line)));
             link.parent().map(Path::to_path_buf)
         });
         all.push((admin, link));
@@ -261,10 +261,11 @@ pub fn with_branch(git: &Git, main: &Path, branch: &str) -> Result<Option<PathBu
 
 /// Remove a working tree with all that is in it, unless someone has locked it.
 pub fn remove(git: &Git, path: &Path) -> Result<()> {
-    let real = fs::canonicalize(path).unwrap_or(path.to_path_buf());
+    let real = crate::sys::canonicalize(path).unwrap_or(path.to_path_buf());
     git.with(|r| {
-        let same =
-            |p: &Path| p == path || p == real || fs::canonicalize(p).is_ok_and(|p| p == real);
+        let same = |p: &Path| {
+            p == path || p == real || crate::sys::canonicalize(p).is_ok_and(|p| p == real)
+        };
         let (admin, _) = all(r)?
             .into_iter()
             .find(|(_, found)| found.as_ref().is_some_and(|p| same(p)))
@@ -283,6 +284,7 @@ pub fn remove(git: &Git, path: &Path) -> Result<()> {
                 format!("{} is locked: {}", path.display(), why.trim_end()),
             ));
         }
+        sys::leave(path, r.commondir());
         remove_all(path)?;
         remove_all(&admin)?;
         let _ = fs::remove_dir(r.commondir().join("worktrees")); // if it was the last
@@ -297,9 +299,20 @@ fn remove_all(path: &Path) -> Result<()> {
         match fs::remove_dir_all(path) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty && tries < 5 => tries += 1,
+            // On Windows, what a program has open stays until a moment after its end.
+            Err(_) if cfg!(windows) && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            // Windows keeps a directory that a shell is in. Empty, it is in nobody's way.
+            Err(_) if cfg!(windows) && is_empty(path) => return Ok(()),
             other => return Ok(other?),
         }
     }
+}
+
+fn is_empty(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|mut found| found.next().is_none())
 }
 
 /// Forget the working trees whose directories are gone.

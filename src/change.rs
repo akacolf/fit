@@ -10,8 +10,8 @@ use crate::git::{By, Git};
 use crate::limit;
 use crate::names;
 use crate::repo::{Kind, Meta, Repo, Workspace};
+use crate::sys::OsStrExt;
 use serde_json::json;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Component;
 
 #[derive(Clone, Copy, PartialEq)]

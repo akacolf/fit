@@ -33,8 +33,7 @@ pub use git2::{
 
 /// Let `repo` put new objects in `dir`, and also look for them there, as long as it is open.
 pub fn write_objects_to(repo: &Repository, dir: &std::path::Path) -> Result<(), Error> {
-    use std::os::unix::ffi::OsStrExt;
-    let dir = std::ffi::CString::new(dir.as_os_str().as_bytes())
+    let dir = std::ffi::CString::new(crate::sys::git_path(dir))
         .map_err(|_| Error::from_str("the path of the temporary directory has a NUL in it"))?;
     let odb = repo.odb()?;
     let check = |code| match code {
@@ -52,6 +51,32 @@ pub fn write_objects_to(repo: &Repository, dir: &std::path::Path) -> Result<(), 
         ))?;
         // Before those of the repository, as the first that can write is the one that does.
         check(raw::git_odb_add_backend(odb.raw(), backend, 1000))
+    }
+}
+
+/// Have `repo` use this index. It then heeds the settings about modes and links, which say that
+/// what the disk cannot hold, as on Windows, is to stay as it was. It does not heed the one
+/// about case: a file whose name changes only in that would keep the old name.
+pub fn use_index(repo: &Repository, index: &mut Index) -> Result<(), Error> {
+    use std::ffi::c_int;
+    unsafe extern "C" {
+        fn git_index_caps(index: *const raw::git_index) -> c_int;
+        fn git_index_set_caps(index: *mut raw::git_index, caps: c_int) -> c_int;
+    }
+    const FROM_OWNER: c_int = -1;
+    const IGNORE_CASE: c_int = 1;
+    repo.set_index(index)?;
+    let index = index.raw();
+    // SAFETY: the index is valid, and now belongs to the repository.
+    let code = unsafe {
+        match git_index_set_caps(index, FROM_OWNER) {
+            0 => git_index_set_caps(index, git_index_caps(index) & !IGNORE_CASE),
+            code => code,
+        }
+    };
+    match code {
+        0 => Ok(()),
+        code => Err(Error::last_error(code)),
     }
 }
 

@@ -22,7 +22,23 @@ libz-sys = { version = "1.1", default-features = false, features = ["libc"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# What Windows itself lacks: regular expressions, and names for its functions.
+[target.'cfg(windows)'.dependencies]
+memchr = "2"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
+regex = "1"
 tempfile = "3"
 
 # Agents start fit all the time. This makes the binary smaller and a little quicker to

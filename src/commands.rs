@@ -191,7 +191,7 @@ fn spawn_locked(repo: &Repo, cwd: &Path, args: Spawn, ws_lock: Lock, lock: Lock)
 
     let ws = Workspace {
         name: args.name,
-        path: fs::canonicalize(&path)?,
+        path: crate::sys::canonicalize(&path)?,
         target,
         agent: args.agent,
         warm: args.warm,

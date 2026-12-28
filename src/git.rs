@@ -13,12 +13,12 @@ use crate::store::{
     DiffStatsFormat, Index, IndexEntry, IndexTime, MergeFileInput, MergeFileOptions, MergeOptions,
     ObjectFormat, ObjectType, Oid, Repository, RepositoryOpenFlags, Signature, Tree, TreeEntry,
 };
+use crate::sys::MetadataExt;
+use crate::sys::OsStrExt;
 use crate::{files, filter, hooks, names, sign};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CStr, OsStr, c_char};
 use std::fs::{File, Metadata};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -237,7 +237,7 @@ impl Git {
             })?;
         if let Some(path) = &self.index {
             let mut index = Index::open_ext(path, repo.object_format())?;
-            repo.set_index(&mut index)?;
+            store::use_index(&repo, &mut index)?;
         }
         if let Some(dir) = crate::access::scratch_objects() {
             store::write_objects_to(&repo, &dir)?;
@@ -941,7 +941,7 @@ impl Git {
     pub fn is_ignored(&self, path: &Path) -> Result<bool> {
         self.with(|r| {
             let index = r.index()?;
-            let below = [path.as_os_str().as_bytes(), b"/"].concat();
+            let below = [crate::sys::git_path(path).as_slice(), b"/"].concat();
             Ok(index.get_path(path, 0).is_none()
                 && index.find_prefix(below).is_err()
                 && r.is_path_ignored(path)?)
@@ -1558,7 +1558,7 @@ pub fn renew_entries(
                 && known.ctime == e.ctime
                 && known.ino == e.ino
                 && known.file_size == e.file_size
-                && (e.mode == 0o100755) == (before.mode() & 0o100 != 0);
+                && crate::sys::runs_as(e.mode == 0o100755, &before);
             Ok(same.then(|| index_entry(e, &found)))
         })
         .filter_map(std::io::Result::transpose)
@@ -1567,7 +1567,7 @@ pub fn renew_entries(
 
 /// Flush refs to disk before they take effect, so that a power cut cannot leave
 /// a workspace pointing at nothing. libgit2 does not do this by default.
-fn with_fsync<T>(f: impl FnOnce() -> T) -> T {
+pub fn with_fsync<T>(f: impl FnOnce() -> T) -> T {
     // The setting is global, so only one thread at a time may rely on it.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());

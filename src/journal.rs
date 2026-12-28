@@ -114,7 +114,7 @@ fn append(state: &Path, event: &Event) -> std::io::Result<()> {
     if file.metadata()?.len() > FULL {
         let lock = File::create(state.join("locks").join("_journal"))?;
         // Someone may have done it since.
-        if lock.try_lock().is_ok() && fs::metadata(&path)?.len() > FULL {
+        if crate::sys::try_lock(&lock).unwrap_or(false) && fs::metadata(&path)?.len() > FULL {
             fs::rename(&path, state.join("journal.old.jsonl"))?;
         }
     }

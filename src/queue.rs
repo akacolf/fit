@@ -124,7 +124,7 @@ impl Ticket {
         let tmp = queue.join(format!("{id}.tmp"));
         // Lock it before it can be seen, or it would look abandoned.
         let alive = File::create(&tmp)?;
-        alive.lock()?;
+        crate::sys::lock(&alive)?;
         fs::write(&tmp, serde_json::to_vec(request)?)?;
         fs::rename(&tmp, &path)?;
         Ok(Self {
@@ -199,7 +199,7 @@ fn waiting(repo: &Repo, target: &str) -> Result<Vec<Waiting>> {
         let Ok(file) = File::open(&path) else {
             continue; // withdrawn just now
         };
-        if file.try_lock().is_ok() {
+        if crate::sys::try_lock(&file).unwrap_or(false) {
             let _ = fs::remove_file(path.with_extension("answer"));
             let _ = fs::remove_file(&path);
             continue;

@@ -148,7 +148,7 @@ fn covers(about: &str, url: &str) -> bool {
 
 /// Where helpers are that come with a git, if one happens to be installed.
 fn find(name: &str) -> Option<PathBuf> {
-    let file = format!("git-credential-{name}");
+    let file = format!("git-credential-{name}{}", crate::sys::EXE);
     let path = std::env::var_os("PATH").unwrap_or_default();
     let known = [
         "/Library/Developer/CommandLineTools/usr/libexec/git-core",
@@ -157,6 +157,9 @@ fn find(name: &str) -> Option<PathBuf> {
         "/usr/local/opt/git/libexec/git-core",
         "/usr/lib/git-core",
         "/usr/libexec/git-core",
+        r"C:\Program Files\Git\mingw64\bin",
+        r"C:\Program Files\Git\clangarm64\bin",
+        r"C:\Program Files\Git\mingw64\libexec\git-core",
     ];
     std::env::split_paths(&path)
         .chain(known.iter().map(PathBuf::from))
@@ -166,11 +169,11 @@ fn find(name: &str) -> Option<PathBuf> {
 
 fn command(helper: &str, action: &str) -> Option<Command> {
     let mut cmd = if let Some(script) = helper.strip_prefix('!') {
-        let mut cmd = Command::new("sh");
+        let mut cmd = crate::sys::sh().ok()?;
         cmd.args(["-c", &format!("{script} {action}")]);
         cmd
     } else if Path::new(helper.split(' ').next()?).is_absolute() {
-        let mut cmd = Command::new("sh");
+        let mut cmd = crate::sys::sh().ok()?;
         cmd.args(["-c", &format!("{helper} {action}")]);
         cmd
     } else {

@@ -51,14 +51,14 @@ pub fn run(repo: &Repo) -> Result<Report> {
         let dir = r.commondir().join("objects/pack");
         fs::create_dir_all(&dir)?;
         // libgit2 checks everything as it writes the index of the pack.
-        pack.write(&dir, 0o444)?;
+        crate::git::with_fsync(|| pack.write(&dir, 0o444))?;
         let name = pack
             .name()?
             .ok_or_else(|| Error::new("git_failed", "the pack has no name"))?;
         let file = dir.join(format!("pack-{name}.pack"));
-        fs::File::open(&file)?.sync_all()?;
-        fs::File::open(file.with_extension("idx"))?.sync_all()?;
-        fs::File::open(&dir)?.sync_all()?;
+        for written in [&file, &file.with_extension("idx"), &dir] {
+            crate::sys::flush(written)?;
+        }
         if pack.written() < all.len() {
             return Err(Error::new("git_failed", "the pack lacks objects"));
         }
@@ -107,7 +107,7 @@ pub fn if_needed(repo: &Repo) {
     }
     if let Ok(fit) = std::env::current_exe() {
         // It goes on when we are done. If it cannot start, the next landing tries again.
-        let _ = Command::new(fit)
+        let _ = crate::sys::detach(&mut Command::new(fit))
             .arg("gc")
             .current_dir(&repo.root)
             .stdin(Stdio::null())

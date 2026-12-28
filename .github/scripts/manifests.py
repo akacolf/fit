@@ -135,7 +135,7 @@ def winget(version, package):
             "License: MIT",
             f"LicenseUrl: {REPO}/blob/main/LICENSE",
             f"ShortDescription: {ABOUT}",
-            "Moniker: fit-vcs",
+            "Moniker: fit",
             "Tags:",
             "- agents",
             "- cli",

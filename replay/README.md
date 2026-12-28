@@ -6,16 +6,24 @@ for agents, or only looks like it.
 
 ```sh
 replay/replay.py check                                    # do the tasks make sense? No AI, no cost
-replay/replay.py run --json before.json --agent 'claude -p "$PROMPT" --permission-mode acceptEdits --allowedTools "Bash(fit:*)"'
+replay/replay.py run --json before.json --agent replay/claude.sh
 # ... change fit, build it ...
-replay/replay.py run --json after.json --fit target/release/fit --agent '...'
+replay/replay.py run --json after.json --fit target/release/fit --agent replay/claude.sh
 replay/replay.py compare before.json after.json
 ```
 
 **`run` starts an agent for every task, which costs what 20 short sessions of it cost.** Agents
 differ from run to run, so use `--repeat 3` or more before you believe a small difference. Any
 agent will do that takes its task from `$PROMPT` and can run commands. It works in a throwaway
-repository, but it is not locked in there: give it no more permissions than it needs.
+repository, but `run` does not lock it in there: that is up to the command that you name.
+
+[`claude.sh`](claude.sh) does it for Claude Code on macOS. The agent may run any command, but the
+system lets these commands write only to the throwaway repository, without a network, and `git`
+only answers that it should use fit. Do not replace this with a list of allowed commands: Claude
+Code refuses loops and `$(...)` whatever is on the list, and tasks then fail for reasons that are
+not fit's. Results are only comparable if the agent, its model and its permissions are the same.
+
+On a busy computer, use `--jobs 1`, and `--only <task>` for a few of the tasks.
 
 ## How it judges
 

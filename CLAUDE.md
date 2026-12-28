@@ -16,30 +16,38 @@ The steps:
 - Test: run only the tests your change is about, as in `cargo test --locked <test name>`.
   The full suite runs on CI. Several sessions share this computer, and full
   runs at the same time overload it.
-- To deliver:
+- To deliver, up to the merged result:
 
   ```sh
-  fit land -m "<commit message>" --verify "cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings"
+  fit deliver -m "<commit message>" --title "<title>" --body "<what and why>" --base main \
+    --verify "cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings" \
+    --merge --drop --timeout 3600 --author-email "$(fit config user.email)"
   ```
 
+  This lands, pushes, opens the pull request, waits for its checks, merges it, updates the local
+  `main`, and removes the branch and the workspace with its git-ignored files. Without
+  `--merge --drop --author-email`, it stops once the checks have passed.
+- If a check fails, nothing is merged and the error shows the end of the log. Fix it in the
+  workspace and run the same command again. If something else stopped it, go on with
+  `fit deliver --landed` and the same options, but without `-m` and `--verify`.
 - On exit code 3: run `fit conflicts`, write the merged version of each file
   into the workspace, then `fit resolve --at <target_commit> <files>`.
 - To learn why a line is there: `fit why <file>:<line>`
 - After changing the hook: `python3 .claude/hooks/test_no_git.py`
-- When done: `fit drop`. It deletes git-ignored files in the workspace.
+- When done without `--drop`: `fit drop`. It deletes git-ignored files in the workspace.
 
-Landing only moves your local branch. GitHub's `main` takes pull requests whose tests
-pass, so publish like this. If a check fails, fix it in the workspace, then land and
-push again.
+GitHub's `main` takes only pull requests whose tests pass. CI uses the newest Rust, so its Clippy can
+refuse what the one here accepts. The same steps one by one, if you need them:
 
 ```sh
+fit land -m "<commit message>" --verify "<as above>"   # only moves your local branch
 fit pr open <name> --base main --title "<title>" --body "<what and why>"   # pushes too
 fit pr checks <name> --watch
 fit pr merge <name> --author-email "$(fit config user.email)" --delete-branch
 fit pull main
 ```
 
-`pr merge` makes a merge commit. Do not use squash or rebase: those would leave the local `main` with
+`deliver --merge` and `pr merge` make a merge commit. Do not use squash or rebase: those would leave the local `main` with
 different commits. `--author-email` keeps private addresses out of the merge commit.
 
 Commit messages and pull requests carry no AI attribution.

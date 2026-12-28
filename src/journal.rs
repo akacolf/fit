@@ -152,6 +152,7 @@ pub struct Running {
 impl Running {
     pub fn new(args: &[String]) -> Self {
         let (command, unknown) = name(args);
+        crate::access::begin(&command, args);
         Self {
             since: Instant::now(),
             at_unix: now(),

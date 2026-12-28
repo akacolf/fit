@@ -36,7 +36,7 @@ This checks the download's SHA-256 and puts `fit` in `~/.local/bin`. To choose a
 `FIT_INSTALL_DIR` for `sh`:
 
 ```sh
-curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.13.0 sh
+curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.14.0 sh
 ```
 
 ### Let your agent install it
@@ -139,7 +139,7 @@ fit drop                              # remove the workspace, keep its history
 | `gc` | Pack the repository, which makes it smaller and faster. Deletes nothing. |
 | `pr`, `issue`, `release`, `run`, `repo`, `api` | Work with [GitHub](#github). |
 | `drop` | Remove a workspace. Its checkpoints stay available. `--landed` removes all that are done and idle. |
-| `guide [<topic>]` | Print [what an agent has to know](#for-agents): the handbook, all `commands`, or what to use instead of `git`. |
+| `guide [<topic>]` | Print [what an agent has to know](#for-agents): the handbook, all `commands`, what to use instead of `git`, or rules for `permissions`. |
 | `agents` | Show which coding agents are here and whether they know fit; `add`, `refresh` or `remove` what teaches them. |
 | `update` | Replace fit with the latest release. `--check` only looks. |
 
@@ -590,9 +590,14 @@ fit guide git                         # what to use for each command and option 
 - To install fit without this, set `FIT_AGENTS=no` for `sh`, like `FIT_VERSION`
   [above](#install).
 - Some agents, such as Codex, run commands in a sandbox where they cannot write to `.git` or next to
-  the repository. They need your permission to run fit, as they do for `git commit`. Give it for all
-  commands that begin with `fit`, or you will be asked each time. Where nobody can be asked, as in
-  `codex exec`, allow it beforehand.
+  the repository. Commands that only look, such as `status`, `diff` and `list`, work there: what they
+  would save in `.git` goes to a temporary directory. All others stop with `read_only` before they
+  change anything, until you allow them to run outside of the sandbox.
+- `fit guide permissions` prints rules for Claude Code, Codex and Antigravity, so that they need not
+  ask you for every command. They allow what only looks, and what changes only a workspace and can be
+  taken back. They leave out what others see, such as `push` and `pr merge`, and what runs any
+  command that it is given, such as `land --verify`. fit does not install them: what your agent may
+  do is for you to say.
 - An agent in the cloud does not see your home directory: install fit there too.
 
 What else helps agents:

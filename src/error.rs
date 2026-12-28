@@ -53,8 +53,8 @@ fn about_sandbox(message: &str) -> &'static str {
     ];
     match refused.iter().any(|why| message.contains(why)) {
         true => {
-            "; if you are in a sandbox, ask to run fit outside of it: also to look around, it \
-             writes to .git, and workspaces are in ../<repo>.fit"
+            "; if you are in a sandbox, ask to run this command outside of it: fit writes to \
+             .git and to ../<repo>.fit"
         }
         false => "",
     }

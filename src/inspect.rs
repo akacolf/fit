@@ -114,7 +114,7 @@ fn uncommitted(r: &store::Repository) -> Result<Vec<(String, String)>> {
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
-        .update_index(true);
+        .update_index(crate::access::scratch().is_none());
     let index = files::index_of(r)?;
     // To compare the index with the newest commit, libgit2 reads every directory of it. If
     // the index itself says that it holds the very tree of that commit, leave that out.

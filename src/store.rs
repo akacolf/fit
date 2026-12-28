@@ -31,6 +31,30 @@ pub use git2::{
     RemoteCallbacks, transport,
 };
 
+/// Let `repo` put new objects in `dir`, and also look for them there, as long as it is open.
+pub fn write_objects_to(repo: &Repository, dir: &std::path::Path) -> Result<(), Error> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| Error::from_str("the path of the temporary directory has a NUL in it"))?;
+    let odb = repo.odb()?;
+    let check = |code| match code {
+        0 => Ok(()),
+        _ => Err(Error::last_error(code)),
+    };
+    // SAFETY: the pointers are valid for these calls. The database takes over the backend,
+    // and the repository keeps the database that `odb` refers to.
+    unsafe {
+        let mut backend = std::ptr::null_mut();
+        check(raw::git_odb_backend_loose(
+            &mut backend,
+            dir.as_ptr(),
+            std::ptr::null_mut(),
+        ))?;
+        // Before those of the repository, as the first that can write is the one that does.
+        check(raw::git_odb_add_backend(odb.raw(), backend, 1000))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;

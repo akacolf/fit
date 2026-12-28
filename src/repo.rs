@@ -4,6 +4,7 @@
 //! ends in a line of JSON. The newest checkpoint is the single source of truth
 //! for a workspace's base commit; the state file only holds fixed facts.
 
+use crate::access;
 use crate::crash::step;
 use crate::error::{Error, Result};
 use crate::git::{By, CHECKPOINT_PREFIX, Expect, Git, Merge, SKIP_WORKTREE, oid, tree_at};
@@ -206,7 +207,7 @@ impl SharedIndex {
             index,
             lock,
         };
-        match copy_index(&shared.index, &shared.copy) {
+        match access::copy_file(&shared.index, &shared.copy) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             other => other?,
         }
@@ -264,12 +265,12 @@ impl Repo {
         }
         let common = fs::canonicalize(r.commondir())?;
         let root = fs::canonicalize(worktree::main_of(&r)?)?;
-        let state = common.join("fit");
-        for dir in ["workspaces", "index", "locks", "guards", "queue"] {
-            fs::create_dir_all(state.join(dir))?;
-        }
+        let state = access::state(common.join("fit"))?;
         // The repository that was opened to find all this serves for what follows.
-        let (git, elsewhere) = if top == root {
+        let (git, elsewhere) = if access::scratch().is_some() {
+            // It was opened before it was clear that objects have to go elsewhere.
+            (Git::at(&root), (top != root).then(|| Git::at(&top)))
+        } else if top == root {
             (Git::keeping(&root, r), None)
         } else {
             (Git::at(&root), Some(Git::keeping(&top, r)))
@@ -456,6 +457,10 @@ impl Repo {
                 return Ok(None); // no commits yet
             };
             self.init_index(&ws, &base)?;
+            // To look at the files, `head` can do without.
+            if access::scratch().is_some() {
+                return Ok(Some(ws));
+            }
             let meta = Meta::new(&ws, Kind::Spawn, &base);
             self.write(&ws, &self.git.tree_of(&base)?, &[&base], None, meta)?;
         }
@@ -739,7 +744,7 @@ impl Repo {
     /// snapshot found, so the workspace must have been locked since. Remove it afterwards.
     pub fn index_for_hooks(&self, ws: &Workspace) -> Result<PathBuf> {
         let copy = Git::at(&ws.path).open()?.path().join("index.fit-hooks");
-        copy_index(&self.index_file(&ws.name), &copy)?;
+        access::copy_file(&self.index_file(&ws.name), &copy)?;
         Ok(copy)
     }
 
@@ -830,7 +835,7 @@ impl Repo {
         // first snapshot need not read them all again. It also has which files are absent on
         // purpose.
         let own = Git::at(&ws.path).open()?;
-        if copy_index(&own.path().join("index"), &self.index_file(&ws.name)).is_ok() {
+        if access::copy_file(&own.path().join("index"), &self.index_file(&ws.name)).is_ok() {
             return Ok(());
         }
         let private = self.ws_git(ws)?.open()?;
@@ -842,7 +847,17 @@ impl Repo {
     /// The newest checkpoint. The caller holds the workspace's lock.
     pub fn head(&self, ws: &Workspace) -> Result<Checkpoint> {
         self.finish_move(ws)?;
-        self.checkpoint(&Self::ws_ref(&ws.name))
+        let name = Self::ws_ref(&ws.name);
+        if access::scratch().is_some() && ws.is_main() && self.git.commit_id(&name).is_err() {
+            // Nothing was ever saved here, and now it cannot be.
+            let base = self.git.commit_id("HEAD")?;
+            return Ok(Checkpoint {
+                tree: self.git.tree_of(&base)?,
+                meta: Meta::new(ws, Kind::Spawn, &base),
+                id: base,
+            });
+        }
+        self.checkpoint(&name)
     }
 
     /// Give the workspace new files and the newer base they belong to.
@@ -881,6 +896,10 @@ impl Repo {
 
     /// Finish what `move_forward` was killed during, if anything.
     fn finish_move(&self, ws: &Workspace) -> Result<()> {
+        // Whoever only looks and may not write leaves that to the next one.
+        if access::scratch().is_some() {
+            return Ok(());
+        }
         let file = self.move_file(&ws.name);
         let plan: Move = match fs::read(&file) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
@@ -1076,14 +1095,6 @@ fn describe(meta: &Meta) -> Result<String> {
         meta.workspace,
         serde_json::to_string(meta)?
     ))
-}
-
-fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
-    let modified = fs::metadata(from)?.modified()?;
-    fs::copy(from, to)?;
-    // Git re-reads files as new as their index, since they may have changed
-    // unnoticed. A later time on the copy would weaken that check.
-    File::options().write(true).open(to)?.set_modified(modified)
 }
 
 pub fn validate_name(name: &str) -> Result<()> {

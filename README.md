@@ -770,7 +770,11 @@ credential helpers keep. fit never starts git.
   `--prompt`. It knows nothing about work landed before 0.3.0.
 - Prompts and checkpoints stay local: a normal `git push` does not send
   `refs/fit/`, but `git push --mirror` does.
-- Git-ignored files are not checkpointed, and `drop` deletes them.
+- Git-ignored files are not checkpointed. `drop` first copies single ones, such as `.env` or a small
+  database, to `.git/fit/dropped/<workspace>/<checkpoint>`, unless the main working tree has the
+  same file. It deletes ignored directories, such as `node_modules`, files over 10 MB, and what is
+  left after 100 files, and names them. The copies can hold secrets, stay on this computer, and are
+  never removed: delete them if you do not need them.
 - `drop --landed` removes the workspaces from which something has landed, that have nothing
   more to land, and where nothing happened for an hour, or for `--idle <minutes>`. It looks at
   the branch they land on, not at whether its pull request was merged. It never removes the

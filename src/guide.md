@@ -56,7 +56,7 @@ fit undo                                # go back one state; can itself be undon
 fit diff                                # everything changed so far
 fit land -m "Add login form" --verify "npm test"   # one tested commit on `login`
 fit push login                          # send it to the remote
-fit drop                                # when done; deletes git-ignored files in the workspace
+fit drop                                # when done; deletes git-ignored directories, keeps files such as .env
 ```
 
 - `cd` into the workspace, or your edits go to the main working tree. If your shell forgets the

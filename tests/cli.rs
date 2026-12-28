@@ -3934,3 +3934,96 @@ fn what_keeps_going_wrong_is_found_and_told_once() {
         serde_json::json!([])
     );
 }
+
+/// Add to the record a command that began `ago` seconds ago.
+fn note(s: &Sandbox, ago: i64, mut event: Value) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    event["at_unix"] = (now.unwrap().as_secs() as i64 - ago).into();
+    event["fit"] = "0.1.0".into();
+    let path = s.repo.join(".git/fit/journal.jsonl");
+    let mut options = fs::File::options();
+    let mut file = options.append(true).create(true).open(path).unwrap();
+    std::io::Write::write_all(&mut file, format!("{event}\n").as_bytes()).unwrap();
+}
+
+fn note_conflict(s: &Sandbox, file: &str, hours: i64) {
+    let event = serde_json::json!({
+        "command": "sync", "workspace": "old", "error": "conflict", "files": [file],
+    });
+    note(s, hours * 3600, event);
+}
+
+#[test]
+fn what_keeps_going_wrong_becomes_a_change_that_is_judged() {
+    let s = Sandbox::new();
+    fs::create_dir(s.repo.join(".fit")).unwrap();
+    let rules = r#"{ "protected": ["b.txt"], "add_only": ["a.txt"] }"#;
+    write(&s.repo, ".fit/evolve.json", rules);
+    fit(&s.repo, &["commit", "-m", "rules"]);
+    assert_eq!(fit(&s.repo, &["evolve"])["begun"], false);
+    for hours in [2, 4, 6] {
+        note_conflict(&s, "a.txt", hours);
+        // About fit, so there is nothing to do about it here.
+        fit_raw(&s.repo, &["diff", "--zoom"]);
+    }
+
+    let begun = fit(&s.repo, &["evolve"]);
+    assert_eq!(begun["finding"]["id"], "conflicts:a.txt");
+    assert_eq!(begun["workspace"]["name"], "evolve-conflicts-a-txt");
+    assert!(
+        begun["brief"]
+            .as_str()
+            .unwrap()
+            .contains("Do not change: b.txt")
+    );
+    let ws = PathBuf::from(begun["workspace"]["path"].as_str().unwrap());
+    // Someone is on it.
+    assert_eq!(fit(&s.repo, &["evolve"])["begun"], false);
+    fit_err(&s.repo, &["evolve", "option:x"], "unknown_finding");
+
+    // What judges the change stays as it is, whatever the workspace says about that.
+    write(&ws, "b.txt", "easier\n");
+    write(&ws, "a.txt", "0\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    write(&ws, ".fit/evolve.json", "{}");
+    for land in [
+        vec!["land", "-m", "x"],
+        vec!["land", "-m", "x", "--verify", "true"],
+    ] {
+        let e = fit_err(&ws, &land, "protected");
+        let all = serde_json::json!([".fit/evolve.json", "a.txt", "b.txt"]);
+        assert_eq!(e["error"]["details"]["files"], all);
+    }
+    fit(&ws, &["restore", "a.txt", "b.txt", ".fit/evolve.json"]);
+    write(&ws, "a.txt", "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+    // This is merged much later than it was made, and what happened in between does not count.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let early = now.unwrap().as_secs() - 7000;
+    let earlier = format!("@{early} +0000");
+    let mut land = fit_command(&ws, &["land", "-m", "Split it"]);
+    let landed = land.env("GIT_COMMITTER_DATE", earlier).output().unwrap();
+    assert!(landed.status.success(), "{landed:?}");
+    let status = serde_json::json!({ "command": "status", "workspace": "old" });
+    (0..60).for_each(|_| note(&s, 3600, status.clone()));
+
+    let state = || fit(&s.repo, &["evolve", "--review"])["changes"][0]["state"].clone();
+    assert_eq!(state(), "not_merged");
+    let commit = git(
+        &s.repo,
+        &["log", "-1", "--format=%ct", "evolve-conflicts-a-txt"],
+    );
+    assert_eq!(commit, early.to_string());
+    fit(&s.repo, &["merge", "evolve-conflicts-a-txt"]);
+    assert_eq!(state(), "too_early");
+    // As many commands as there were for five conflicts.
+    (0..60).for_each(|_| note(&s, -5, status.clone()));
+    let review = fit(&s.repo, &["evolve", "--review"]);
+    assert_eq!(review["changes"][0]["state"], "helped", "{review}");
+    assert_eq!(review["kinds"]["conflicts"]["helped"], 1);
+    // It is over, although the old conflicts are still in the record.
+    assert_eq!(fit(&s.repo, &["evolve"])["begun"], false);
+
+    // Everybody else may change what is protected.
+    let other = s.spawn("other");
+    write(&other, "b.txt", "new\n");
+    fit(&other, &["land", "-m", "x"]);
+}

@@ -17,6 +17,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Leave alone what judges a change made by fit evolve
+        if: startsWith(github.head_ref, 'evolve-')
+        run: python3 .github/evolve_guard.py ${{ github.event.pull_request.base.sha }}
       - run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
       - run: python3 .claude/hooks/test_no_git.py
       - run: cargo fmt --check

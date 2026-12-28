@@ -1,6 +1,6 @@
 //! End-to-end tests: real git repositories, driven through the fit binary.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -3092,7 +3092,7 @@ fn plain(dir: &Path, args: &[&str]) -> (i32, String, String) {
 #[test]
 fn plain_errors_have_their_code() {
     let s = Sandbox::new();
-    let (code, out, err) = plain(&s.repo, &["log"]);
+    let (code, out, err) = plain(&s.repo, &["undo"]);
     assert_eq!((code, out.as_str()), (1, ""));
     assert!(err.starts_with("error[no_workspace]: "), "{err}");
 }
@@ -4078,4 +4078,66 @@ fn claiming_tells_what_others_are_changing_and_often_conflicts() {
     ]);
     assert_eq!(claimed["contested"], expected);
     assert_eq!(fit(&one, &["claim", "z"])["contested"], none);
+}
+
+#[test]
+fn status_diff_and_log_take_the_name_of_a_workspace() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    write(&ws, "new.txt", "new");
+    fit(&ws, &["checkpoint", "-m", "a step"]);
+
+    for args in [&["status", "one"][..], &["status", "-w", "one"]] {
+        let out = fit(&s.repo, args);
+        assert_eq!(out["workspace"], "one");
+        assert_eq!(out["changes"][0]["path"], "new.txt");
+    }
+    assert_eq!(fit(&s.repo, &["status"])["workspace"], Value::Null);
+    fit_err(&s.repo, &["status", "nope"], "unknown_workspace");
+
+    let whole = fit(&s.repo, &["diff", "-w", "one"]);
+    assert_eq!(fit(&s.repo, &["diff", "one"]), whole);
+    assert_eq!(whole["files"], json!(["new.txt"]));
+    fit_err(&s.repo, &["diff", "nope"], "unknown_revision");
+    // A branch of that name goes first, as it always did.
+    fit(&s.repo, &["branch", "one"]);
+    fit_err(&s.repo, &["diff", "one"], "no_workspace");
+
+    let log = fit(&s.repo, &["log", "one"]);
+    assert_eq!(log["checkpoints"][0]["message"], "a step");
+    assert_eq!(fit(&ws, &["log"]), log);
+    // Neither is a workspace, and the second not even a name that one can have.
+    for given in ["main", "main~1..main"] {
+        let (code, _, err) = plain(&s.repo, &["log", given]);
+        assert_eq!(code, 2, "{err}");
+        assert!(err.starts_with("error[unknown_option]: "), "{err}");
+        assert!(err.contains("for commits: fit history"), "{err}");
+    }
+}
+
+#[test]
+fn log_outside_a_workspace_shows_some_of_each() {
+    let s = Sandbox::new();
+    let (code, out, _) = plain(&s.repo, &["log"]);
+    assert!(code == 0 && out.contains("no workspaces"), "{out}");
+    assert!(out.contains("for commits: fit history"), "{out}");
+    assert!(out.contains("fit log --main"), "{out}");
+
+    let one = s.spawn("one");
+    s.spawn("two");
+    for n in 0..6 {
+        write(&one, "n.txt", &n.to_string());
+        fit(&one, &["checkpoint", "-m", &format!("step {n}")]);
+    }
+    let all = fit(&s.repo, &["log"]);
+    let rows = all["workspaces"].as_array().unwrap();
+    let of = |name| rows.iter().find(|r| r["workspace"] == name).unwrap();
+    assert_eq!(of("one")["checkpoints"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        (&of("one")["more"], &of("two")["more"]),
+        (&json!(true), &json!(false))
+    );
+    let (_, out, _) = plain(&s.repo, &["log"]);
+    assert!(out.contains("step 5") && !out.contains("step 0"), "{out}");
+    assert!(out.contains("use fit log one"), "{out}");
 }

@@ -98,6 +98,19 @@ pub fn explain(args: &[String], error: &clap::Error) -> Option<Error> {
     Some(Error::new("unknown_command", why + &more).with(json!({ "use": use_ })))
 }
 
+/// A command takes the name of a workspace, but was given something else, as git allows.
+pub fn not_a_workspace(command: &str, given: &str, error: Error) -> Error {
+    let Some(advice) = about(command, MORE) else {
+        return error;
+    };
+    let why = format!("fit {command} does not take '{given}': {advice}");
+    let mut found = Error::new("unknown_option", why).with(json!({ "use": advice }));
+    if error.code == "unknown_workspace" {
+        found.message += &format!(" ({})", error.message);
+    }
+    found
+}
+
 /// A command line that makes no sense to fit.
 pub fn usage(why: String) -> Error {
     Error::new("bad_usage", why)

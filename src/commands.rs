@@ -542,39 +542,89 @@ pub fn checkpoint(repo: &Repo, ws: &Workspace, args: CheckpointArgs) -> Result<R
 /// Enough history for any question about a single workspace.
 const DEEP: usize = 10_000;
 
-pub fn log(repo: &Repo, ws: &Workspace, limit: usize, all: bool) -> Result<Report> {
-    // Background saves would drown out the rest.
-    let all = all || ws.is_main();
-    let mut history = repo.history(ws, if all { limit } else { DEEP })?;
-    let mut hidden = 0;
-    if !all {
-        let before = history.len();
-        history.retain(|c| c.meta.kind != Kind::Watch);
-        hidden = before - history.len();
-        history.truncate(limit);
+/// The newest checkpoints of a workspace.
+struct Newest {
+    checkpoints: Vec<Checkpoint>,
+    /// There are older ones, which the limit leaves out.
+    more: bool,
+    hidden: usize,
+}
+
+impl Newest {
+    fn of(repo: &Repo, ws: &Workspace, limit: usize, all: bool) -> Result<Newest> {
+        // Background saves would drown out the rest.
+        let all = all || ws.is_main();
+        let deep = if all { limit.saturating_add(1) } else { DEEP };
+        let mut checkpoints = repo.history(ws, deep)?;
+        let mut hidden = 0;
+        if !all {
+            let before = checkpoints.len();
+            checkpoints.retain(|c| c.meta.kind != Kind::Watch);
+            hidden = before - checkpoints.len();
+        }
+        let more = checkpoints.len() > limit;
+        checkpoints.truncate(limit);
+        Ok(Newest {
+            checkpoints,
+            more,
+            hidden,
+        })
     }
-    let mut text = String::new();
-    for c in &history {
-        let kind = format!("{:?}", c.meta.kind).to_lowercase();
-        let verify = match &c.meta.verify {
-            Some(v) if v.exit_code == 0 => " [passed]",
-            Some(_) => " [failed]",
-            None => "",
-        };
-        let note = match (&c.meta.message, &c.meta.restored) {
-            (Some(m), _) => m.clone(),
-            (None, Some(r)) => format!("back to {}", short(r)),
-            _ => String::new(),
-        };
-        text += &format!("{}  {kind:<6}{verify} {note}\n", short(&c.id));
+
+    fn text(&self) -> String {
+        let mut text = String::new();
+        for c in &self.checkpoints {
+            let kind = format!("{:?}", c.meta.kind).to_lowercase();
+            let verify = match &c.meta.verify {
+                Some(v) if v.exit_code == 0 => " [passed]",
+                Some(_) => " [failed]",
+                None => "",
+            };
+            let note = match (&c.meta.message, &c.meta.restored) {
+                (Some(m), _) => m.clone(),
+                (None, Some(r)) => format!("back to {}", short(r)),
+                _ => String::new(),
+            };
+            text += &format!("{}  {kind:<6}{verify} {note}\n", short(&c.id));
+        }
+        if self.hidden > 0 {
+            text += &format!("({} background saves not shown; use --all)\n", self.hidden);
+        }
+        text
     }
-    if hidden > 0 {
-        text += &format!("({hidden} background saves not shown; use --all)\n");
-    }
+}
+
+pub fn log(repo: &Repo, ws: &Workspace, limit: Option<usize>, all: bool) -> Result<Report> {
+    let newest = Newest::of(repo, ws, limit.unwrap_or(50), all)?;
+    let text = newest.text();
     report(
-        json!({ "checkpoints": history, "hidden_saves": hidden }),
+        json!({ "checkpoints": newest.checkpoints, "hidden_saves": newest.hidden }),
         text,
     )
+}
+
+/// Outside of a workspace there is none to prefer, so show a little of each.
+pub fn log_of_each(repo: &Repo, limit: Option<usize>, all: bool) -> Result<Report> {
+    let (mut text, mut rows) = (String::new(), Vec::new());
+    for ws in repo.workspaces()? {
+        let newest = Newest::of(repo, &ws, limit.unwrap_or(5), all)?;
+        text += &format!("workspace {}\n{}", ws.name, newest.text());
+        if newest.more {
+            text += &format!("(older ones not shown; use fit log {})\n", ws.name);
+        }
+        rows.push(json!({
+            "workspace": ws.name, "checkpoints": newest.checkpoints,
+            "hidden_saves": newest.hidden, "more": newest.more,
+        }));
+    }
+    if rows.is_empty() {
+        text += "there are no workspaces, and so no checkpoints\n";
+    }
+    text += "for commits: fit history\n";
+    if !repo.is_bare() {
+        text += "for the main working tree: fit log --main\n";
+    }
+    report(json!({ "workspaces": rows }), text)
 }
 
 /// Follow undo checkpoints to the checkpoint whose state they restored.

@@ -47,8 +47,6 @@ pub enum Outside {
     Workspaces,
     /// It has the option `--main`.
     Main,
-    /// The same for `log`, which people from git expect to list commits.
-    Log,
     /// `fit save` does this for the main working tree.
     Save,
     /// Another command does this here.
@@ -405,7 +403,7 @@ impl Repo {
             .find(|w| fs::canonicalize(&w.path).is_ok_and(|p| p == self.cwd_top)))
     }
 
-    fn is_bare(&self) -> bool {
+    pub fn is_bare(&self) -> bool {
         !self.root.join(".git").exists()
     }
 
@@ -500,7 +498,7 @@ impl Repo {
         let has_commits = self.has_commits();
         let mut ways = Vec::new();
         match outside {
-            Outside::Main | Outside::Log if has_commits && !self.is_bare() => ways.push(format!(
+            Outside::Main if has_commits && !self.is_bare() => ways.push(format!(
                 "for the main working tree{}, add --main",
                 self.unless_here()
             )),
@@ -519,9 +517,6 @@ impl Repo {
             ways.push("to create a workspace: fit spawn <name>".into());
         } else {
             ways.push(NO_COMMITS.into());
-        }
-        if matches!(outside, Outside::Log) && has_commits {
-            ways.push("for commits: fit history".into());
         }
         let why = format!("not inside a fit workspace; {}", ways.join("; "));
         Ok(Error::new("no_workspace", why).with(json!({ "workspaces": names })))

@@ -285,7 +285,13 @@ enum Cmd {
         depth: Option<u32>,
     },
     /// Show where you are and what changed
-    Status,
+    Status {
+        /// Show this workspace instead
+        #[arg(conflicts_with = "workspace")]
+        name: Option<String>,
+        #[command(flatten)]
+        target: Target,
+    },
     /// Create a branch, and a workspace of the same name that lands on it
     Start(StartArgs),
     /// Create an isolated workspace
@@ -309,12 +315,16 @@ enum Cmd {
         #[arg(long, value_name = "COMMAND")]
         verify: Option<String>,
     },
-    /// Show a workspace's checkpoints
+    /// Show a workspace's checkpoints, or outside of one the newest of every workspace
     Log {
+        /// Show this workspace
+        #[arg(conflicts_with_all = ["workspace", "main"])]
+        name: Option<String>,
         #[command(flatten)]
         place: Place,
-        #[arg(short = 'n', long, default_value_t = 50)]
-        limit: usize,
+        /// [default: 50, or 5 of each if it shows every workspace]
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
         /// Include background saves
         #[arg(long)]
         all: bool,
@@ -339,7 +349,8 @@ enum Cmd {
     },
     /// Show what a workspace changed since its base, or what differs between commits
     Diff {
-        /// Compare with this commit instead of the base
+        /// Compare with this commit instead of the base; or the name of a workspace, to see
+        /// what it changed
         from: Option<String>,
         /// Compare up to this commit instead of the files as they are now
         to: Option<String>,
@@ -964,8 +975,28 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 as_json,
             },
         ),
-        Cmd::Log { place, limit, all } => {
-            commands::log(&repo, &find(place, Outside::Log)?, limit, all)
+        Cmd::Log {
+            name: Some(name),
+            limit,
+            all,
+            ..
+        } => {
+            // People who know git expect to list commits, also of a range, which is no valid name.
+            let ws = repo.select(Some(&name), Outside::Workspaces);
+            let ws = ws.map_err(|e| match e.code {
+                "unknown_workspace" | "invalid_name" => habits::not_a_workspace("log", &name, e),
+                _ => e,
+            })?;
+            commands::log(&repo, &ws, limit, all)
+        }
+        Cmd::Log {
+            place, limit, all, ..
+        } => {
+            if place.main || place.target.workspace.is_some() || repo.current()?.is_some() {
+                commands::log(&repo, &find(place, Outside::Main)?, limit, all)
+            } else {
+                commands::log_of_each(&repo, limit, all)
+            }
         }
         Cmd::Undo { place, steps, to } => {
             commands::undo(&repo, &find(place, Outside::Main)?, steps.into(), to)
@@ -982,25 +1013,42 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             conflicts::resolve(&repo, &pick(target)?, &at, &files)
         }
         Cmd::Why { spot } => why::why(&repo, &cwd, &spot),
-        Cmd::Status => inspect::status(&repo),
+        Cmd::Status { name, target } => {
+            let ws = match name.or(target.workspace) {
+                Some(name) => Some(repo.select(Some(&name), Outside::Workspaces)?),
+                None => repo.current()?,
+            };
+            inspect::status(&repo, ws)
+        }
         Cmd::Diff {
-            from,
+            mut from,
             to,
-            place,
+            mut place,
             paths,
             stat,
             all,
-        } => inspect::diff(
-            &repo,
-            || find(place, Outside::Main),
-            inspect::Diff {
-                from,
-                to,
-                paths,
-                stat,
-                all,
-            },
-        ),
+        } => {
+            // A commit goes first: a workspace is often called like its branch.
+            if let (Some(name), None, None, false) =
+                (&from, &to, &place.target.workspace, place.main)
+                && repo.git_here().commit_id(name).is_err()
+                // A range such as a..b is not even a valid name, which `diff` explains.
+                && matches!(repo.find(name), Ok(Some(_)))
+            {
+                place.target.workspace = from.take();
+            }
+            inspect::diff(
+                &repo,
+                || find(place, Outside::Main),
+                inspect::Diff {
+                    from,
+                    to,
+                    paths,
+                    stat,
+                    all,
+                },
+            )
+        }
         Cmd::History {
             range,
             limit,

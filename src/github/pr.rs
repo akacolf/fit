@@ -831,7 +831,7 @@ fn checks(hub: &Hub, commit: &str) -> Result<(Vec<Value>, &'static str)> {
             "name": run["name"], "state": state, "conclusion": run["conclusion"],
             "url": run["details_url"],
             // Of a job of GitHub Actions, this is the number of the job too.
-            "job": Some(&run["id"]).filter(|_| run["app"]["slug"] == "github-actions"),
+            "job": (run["app"]["slug"] == "github-actions").then_some(&run["id"]),
         }));
     }
     // An older way to report results, which some services still use.

@@ -7,6 +7,7 @@ bench/bench.py break                   # does the branch ever break?
 bench/bench.py lose                    # what survives a wiped working tree?
 bench/bench.py kill                    # what survives kill -9 during a landing?
 bench/bench.py scale --files 20000     # how long do commands take in a big repository?
+bench/bench.py everyday --files 10000  # the same everyday steps, with git and with fit
 ```
 
 This needs Python 3 and git. Jujutsu is included if `jj` is installed, or with
@@ -66,6 +67,34 @@ queues such as GitHub's, which can also test changes together, were not measured
 **Where fit is slower:** a single agent, by 0.1 to 0.2 seconds here, because fit makes a clean
 checkout for the tests while the others test in the agent's own directory. Every failing change also
 costs extra runs, so the more changes fail, the smaller the gain.
+
+## Everyday steps
+
+One agent does the same steps with git and with fit, in turns, in a repository with 10,000 files.
+fit at the commit before 0.16.0, git 2.56.1, on 2026-12-28. Medians of three fresh machines each, on
+which every step ran 9 times with each tool, and the last one 5 times.
+
+| Step | Linux, git | Linux, fit | macOS, git | macOS, fit |
+| --- | ---: | ---: | ---: | ---: |
+| status, nothing changed | 11 ms | 26 ms | 36 ms | 63 ms |
+| history, 20 commits | 2 ms | 3 ms | 13 ms | 12 ms |
+| list the files | 2 ms | 27 ms | 12 ms | 58 ms |
+| search in all files | 40 ms | 95 ms | 260 ms | 432 ms |
+| status, 1 file changed | 12 ms | 32 ms | 33 ms | 68 ms |
+| diff, 1 file changed | 7 ms | 34 ms | 28 ms | 86 ms |
+| save 1 changed file | 23 ms | 34 ms | 72 ms | 73 ms |
+| save 50 changed files | 38 ms | 56 ms | 122 ms | 131 ms |
+| branch and working tree | 260 ms | 327 ms | 1103 ms | 272 ms |
+
+**fit is slower than git at most of these.** Whenever fit looks at a workspace, it also saves it, and
+it looks at one file after the other, while git uses several threads. Creating a workspace is faster
+on macOS, where files can be cloned. What fit gains comes from
+[landing at once](#landing-at-once) and from needing fewer commands, which this does not show.
+
+The numbers come from
+[this public run](https://github.com/akacolf/fit/actions/runs/52374376357), and every measurement is in
+[`results/everyday`](results/everyday). To measure again, start the workflow `bench.yml` with `what`
+set to `everyday`.
 
 ## Breaking the branch
 

@@ -549,7 +549,7 @@ fit pull                                                # get the merged result
 | `release` | `list`, `show`, `create`, `upload`, `download`, `delete` |
 | `run` | `list`, `show` with the logs of failed jobs, `watch`, `rerun`, `cancel` |
 | `repo` | `show`, `create`, `fork` |
-| `api <method> <path>` | Anything else, as in `fit api GET repos/{owner}/{repo}/labels` |
+| `api [<method>] <path>` | Anything else, as in `fit api repos/{owner}/{repo}/labels`. Without a method it is GET. |
 
 - `api` prints JSON, or text such as the log of a job:
   `fit api GET repos/{owner}/{repo}/actions/jobs/<job>/logs`. Anything else, such as a zip,

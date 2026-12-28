@@ -749,9 +749,10 @@ Settings of fit, which options override:
     /// Repositories on GitHub
     Repo(github::repos::Repos),
     /// Ask GitHub for anything else
+    #[command(allow_missing_positional = true)]
     Api {
-        /// GET, POST, PUT, PATCH or DELETE
-        method: String,
+        /// GET, POST, PUT, PATCH or DELETE [default: GET]
+        method: Option<String>,
         /// As in repos/{owner}/{repo}/labels, where the braces are filled in; or graphql
         path: String,
         /// JSON to send, or @<file>, or @- for standard input
@@ -999,7 +1000,14 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
         } => {
             let repo = maybe_repo()?;
             let (data, output) = (data.as_deref(), output.as_deref());
-            return github::api(repo.as_ref(), &which, &method, &path, data, output);
+            return github::api(
+                repo.as_ref(),
+                &which,
+                method.as_deref(),
+                &path,
+                data,
+                output,
+            );
         }
         other => other,
     };

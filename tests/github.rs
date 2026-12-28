@@ -751,6 +751,46 @@ fn anything_else_can_be_asked_for() {
 }
 
 #[test]
+fn api_looks_unless_told_otherwise() {
+    let s = Sandbox::new();
+    s.answer("GET repos/o/n/labels", 200, json!([{ "name": "bug" }]));
+    let out = s.fit(&["api", "repos/{owner}/{repo}/labels"]);
+    assert_eq!(out["response"][0]["name"], "bug");
+    // What to do with data is not guessed, and a method alone is no path.
+    s.err(
+        &["api", "repos/o/n/labels", "--data", "{}"],
+        "bad_arguments",
+    );
+    s.err(&["api", "post"], "bad_arguments");
+    assert_eq!(s.sent().len(), 0);
+}
+
+#[test]
+fn api_says_what_it_did_not_find() {
+    let s = Sandbox::new();
+    let said = |path: &str| {
+        let e = s.err(&["api", "GET", path], "not_found")["error"].clone();
+        let message = e["message"].as_str().unwrap().to_string();
+        assert!(!message.contains("is it in"), "{message}");
+        (message, e["details"]["use"].clone())
+    };
+    let (message, meant) = said("repos/x/y/nothing");
+    assert!(message.contains("at repos/x/y/nothing"), "{message}");
+    assert_eq!(meant, Value::Null);
+    for (typed, right) in [
+        ("pulls/7", "repos/{owner}/{repo}/pulls/7"),
+        ("/labels?page=2", "repos/{owner}/{repo}/labels?page=2"),
+        ("o/n/labels", "repos/o/n/labels"),
+        ("{owner}/{repo}", "repos/o/n"),
+    ] {
+        let (message, meant) = said(typed);
+        assert_eq!(meant, right);
+        let way = format!("fit api GET {right}");
+        assert!(message.contains(&way), "{message}");
+    }
+}
+
+#[test]
 fn answers_that_are_not_json_can_be_had_too() {
     let s = Sandbox::new();
     let answer = |name: &str, bytes: &[u8]| {

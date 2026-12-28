@@ -4027,3 +4027,55 @@ fn what_keeps_going_wrong_becomes_a_change_that_is_judged() {
     write(&other, "b.txt", "new\n");
     fit(&other, &["land", "-m", "x"]);
 }
+
+#[test]
+fn tests_that_fail_for_nothing_are_repeated_within_the_limit() {
+    let s = Sandbox::new();
+    fit(&s.repo, &["config", "fit.maxReruns", "2"]);
+    let ws = s.spawn("one");
+    let count = s.repo.join("../count");
+    // Fails every other time.
+    let test = format!(
+        "echo x >> '{0}'; test $(($(wc -l < '{0}') % 2)) = 0",
+        count.display()
+    );
+    let land = ["land", "-m", "x", "--verify", test.as_str()];
+    for time in 1..=3 {
+        write(&ws, "n.txt", &format!("{time}"));
+        fit_err(&ws, &land, "verify_failed");
+        assert_eq!(fit(&ws, &land)["tuned"], serde_json::json!([]));
+        age_journal(&s, 3600);
+    }
+    // Now fit knows them.
+    write(&ws, "n.txt", "4");
+    let landed = fit(&ws, &land);
+    assert_eq!(landed["verify"]["failed_before"], 1);
+    let why = landed["tuned"][0].as_str().unwrap();
+    assert!(why.starts_with("reruns 1, as "), "{why}");
+    // What someone says counts more, and without a limit nothing is tuned.
+    write(&ws, "n.txt", "5");
+    let strict = [&land[..], &["--reruns", "0"]].concat();
+    fit_err(&ws, &strict, "verify_failed");
+    fit(&s.repo, &["config", "fit.maxReruns", "--unset"]);
+    assert_eq!(fit(&ws, &land)["tuned"], serde_json::json!([]));
+}
+
+#[test]
+fn claiming_tells_what_others_are_changing_and_often_conflicts() {
+    let s = Sandbox::new();
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    write(&one, "a.txt", "one\n");
+    write(&one, "b.txt", "one\n");
+    fit(&one, &["checkpoint"]);
+    let none = serde_json::json!([]);
+    assert_eq!(fit(&two, &["claim", "x"])["contested"], none);
+    for hours in [2, 4, 6] {
+        note_conflict(&s, "a.txt", hours);
+    }
+    let claimed = fit(&two, &["claim", "y"]);
+    let expected = serde_json::json!([
+        { "file": "a.txt", "occasions": 3, "workspaces": ["one"] }
+    ]);
+    assert_eq!(claimed["contested"], expected);
+    assert_eq!(fit(&one, &["claim", "z"])["contested"], none);
+}

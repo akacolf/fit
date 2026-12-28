@@ -72,6 +72,12 @@ pub struct Seen {
     occasion: usize,
 }
 
+impl Seen {
+    pub fn occasion(&self) -> usize {
+        self.occasion
+    }
+}
+
 /// Put the events of several repositories together, each on its occasion.
 pub fn occasions(records: Vec<Vec<Event>>) -> Vec<Seen> {
     let mut last: HashMap<(usize, Option<String>), (u64, usize)> = HashMap::new();
@@ -136,7 +142,8 @@ fn describe(key: &Key) -> (&'static str, About, String, String) {
                          $FIT_WORKSPACE, or set fit.jobs to 1"
                     .into(),
                 false => "find what the tests depend on besides the files, such as time, order \
-                          or network; until then: fit land --reruns 1"
+                          or network; until then: fit land --reruns 1, or to \
+                          have fit decide: fit config fit.maxReruns 2"
                     .into(),
             },
         ),

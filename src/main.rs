@@ -42,6 +42,7 @@ mod store;
 mod tags;
 mod transport;
 mod tree;
+mod tune;
 mod update;
 mod verify;
 mod watch;
@@ -1118,9 +1119,19 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                      fit.verify",
                 ));
             }
-            let jobs = match jobs {
-                None if verify.is_some() => settings::jobs(&repo.git)?,
-                given => given.map_or(1, NonZeroUsize::get),
+            let tuned = match &verify {
+                Some(command) => {
+                    let jobs = match jobs {
+                        None => settings::jobs(&repo.git)?,
+                        given => given.map(NonZeroUsize::get),
+                    };
+                    tune::landing(&repo, command, reruns, jobs)?
+                }
+                None => tune::Tuned {
+                    reruns: 0,
+                    jobs: 1,
+                    why: Vec::new(),
+                },
             };
             let args = Land {
                 message,
@@ -1129,8 +1140,9 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 verified,
                 verify,
                 timeout_secs: verify_timeout.unwrap_or(1800),
-                reruns: reruns.unwrap_or(0),
-                jobs,
+                reruns: tuned.reruns,
+                jobs: tuned.jobs,
+                tuned: tuned.why,
             };
             commands::land(&repo, &workspace, args)
         }

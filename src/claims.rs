@@ -9,6 +9,7 @@ use crate::commands::{Report, report};
 use crate::env::{self, now};
 use crate::error::{Error, Result};
 use crate::repo::{Repo, Workspace};
+use crate::tune;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -174,12 +175,23 @@ pub fn claim(repo: &Repo, ws: &Workspace, tasks: &[String], take: Take) -> Resul
         }
     }
     save(repo, &claims)?;
+    // Good to know, but no reason to fail.
+    let contested = tune::contested(repo, ws).unwrap_or_default();
     let mut text = format!("claimed for {}: {}", ws.name, tasks.join(", "));
     for c in &taken {
         text += &format!("\ntaken from {}: {}", c.workspace, c.task);
     }
+    for c in &contested {
+        text += &format!(
+            "\n{} is often in conflict, and being changed in {}: stay out of it if you can",
+            c.file,
+            c.workspaces.join(", ")
+        );
+    }
     report(
-        json!({ "workspace": ws.name, "claimed": tasks, "taken_from": rows }),
+        json!({
+            "workspace": ws.name, "claimed": tasks, "taken_from": rows, "contested": contested,
+        }),
         text,
     )
 }

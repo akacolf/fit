@@ -224,7 +224,7 @@ fn millis(time: Duration) -> u64 {
 }
 
 /// Commands can have passwords in them, so they are not written down.
-fn digest(text: &str) -> String {
+pub fn digest(text: &str) -> String {
     Oid::hash_object(ObjectType::Blob, text.as_bytes())
         .map_or(String::new(), |id| id.to_string()[..12].into())
 }

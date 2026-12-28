@@ -505,7 +505,7 @@ pub fn instead_of(name: &str) -> Known {
         "add" | "stash" => "fit checkpoint",
         "am" | "apply" => "the patch program, then fit checkpoint",
         "bisect" => "fit bisect",
-        "blame" | "annotate" => "fit why <file>:<line>",
+        "blame" | "annotate" => "fit why <file>:<line>, or <file>:<first>-<last>",
         "branch" => "fit branch",
         "cat-file" => "fit show <commit>:<path>, with --output <file> for binary files",
         "checkout" => "fit switch or fit restore",

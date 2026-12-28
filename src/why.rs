@@ -8,8 +8,11 @@ use crate::error::{Error, Result};
 use crate::git::{Blame, By, Git};
 use crate::names;
 use crate::repo::{Checkpoint, Kind, Repo, Verify};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
+
+/// Each line is traced on its own, through all of the history if need be.
+const LINES: usize = 100;
 
 struct Trail {
     /// The ordinary commit that brought the line in, and its landing record.
@@ -25,13 +28,23 @@ pub fn why(repo: &Repo, cwd: &Path, spot: &str) -> Result<Report> {
     let usage = || {
         Error::new(
             "bad_location",
-            "say which line, as in: fit why src/main.rs:42",
+            "say which line, as in: fit why src/main.rs:42, or which lines: src/main.rs:42-50",
         )
     };
-    let (file, line) = spot.rsplit_once(':').ok_or_else(usage)?;
-    let line: usize = line.parse().map_err(|_| usage())?;
-    if line == 0 {
+    let (file, lines) = spot.rsplit_once(':').ok_or_else(usage)?;
+    let number = |text: &str| text.parse::<usize>().map_err(|_| usage());
+    let (first, last) = match lines.split_once('-') {
+        Some((first, last)) => (number(first)?, number(last)?),
+        None => (number(lines)?, number(lines)?),
+    };
+    if first == 0 || last < first {
         return Err(usage());
+    }
+    if last - first >= LINES {
+        return Err(Error::new(
+            "bad_location",
+            format!("that is more than {LINES} lines: ask for fewer at once"),
+        ));
     }
     let full = match crate::sys::canonicalize(cwd.join(names::path(file))) {
         Ok(full) => full,
@@ -46,7 +59,56 @@ pub fn why(repo: &Repo, cwd: &Path, spot: &str) -> Result<Report> {
     })?;
     let path = names::shown(&crate::sys::git_path(path));
 
-    let (found, trail) = trace(repo, &path, line)?;
+    if !lines.contains('-') {
+        let Origin { text, facts, rows } = origin(repo, &path, first)?;
+        let mut all = json!({ "file": path, "line": first, "text": text });
+        if let (Some(all), Value::Object(facts)) = (all.as_object_mut(), facts) {
+            all.extend(facts);
+        }
+        return report(all, format!("{path}:{first}  {}\n{rows}", text.trim()));
+    }
+
+    // Lines that came in together are explained together.
+    let mut parts: Vec<(usize, Vec<String>, Value, String)> = Vec::new();
+    for line in first..=last {
+        let Origin { text, facts, rows } = origin(repo, &path, line)?;
+        match parts.last_mut() {
+            Some((_, texts, same, _)) if *same == facts => texts.push(text),
+            _ => parts.push((line, vec![text], facts, rows)),
+        }
+    }
+    let mut text = String::new();
+    let mut ranges = Vec::new();
+    for (from, texts, mut facts, rows) in parts {
+        let to = from + texts.len() - 1;
+        text += &match from == to {
+            true => format!("{path}:{from}\n"),
+            false => format!("{path}:{from}-{to}\n"),
+        };
+        for line in &texts {
+            text += format!("  | {line}").trim_end();
+            text.push('\n');
+        }
+        text += &rows;
+        facts["from"] = json!(from);
+        facts["to"] = json!(to);
+        facts["lines"] = json!(texts);
+        ranges.push(facts);
+    }
+    report(json!({ "file": path, "ranges": ranges }), text)
+}
+
+/// All that is known about one line.
+struct Origin {
+    text: String,
+    /// The same for all lines that came in together.
+    facts: Value,
+    /// The facts, for people.
+    rows: String,
+}
+
+fn origin(repo: &Repo, path: &str, line: usize) -> Result<Origin> {
+    let (found, trail) = trace(repo, path, line)?;
     let commit_message = match &trail.commit {
         Some(id) => repo
             .git
@@ -90,7 +152,7 @@ pub fn why(repo: &Repo, cwd: &Path, spot: &str) -> Result<Report> {
         (None, None) => "unsaved",
     };
 
-    let mut text = format!("{path}:{line}  {}\n", found.text.trim());
+    let mut text = String::new();
     let mut row = |name: &str, value: Option<String>| {
         if let Some(v) = value {
             text += &format!("  {name:<11}{}\n", v.replace('\n', "\n             "));
@@ -122,11 +184,8 @@ pub fn why(repo: &Repo, cwd: &Path, spot: &str) -> Result<Report> {
         "committed" => text += "  not landed by fit, so nothing more is known\n",
         _ => {}
     }
-    report(
-        json!({
-            "file": path,
-            "line": line,
-            "text": found.text,
+    Ok(Origin {
+        facts: json!({
             "status": status,
             "commit": trail.commit,
             "commit_message": commit_message,
@@ -138,8 +197,9 @@ pub fn why(repo: &Repo, cwd: &Path, spot: &str) -> Result<Report> {
             "prompt": told.and_then(|m| m.prompt.as_ref()),
             "verify": tested,
         }),
-        text,
-    )
+        text: found.text,
+        rows: text,
+    })
 }
 
 /// Where a file would be that the workspace has, but that `spawn --only` left out.

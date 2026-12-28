@@ -562,6 +562,7 @@ enum Cmd {
     },
     /// Show the agent, prompt and test run behind a line
     Why {
+        /// Or several lines, as in src/main.rs:42-50
         #[arg(value_name = "FILE:LINE", value_parser = names::Name)]
         spot: String,
     },

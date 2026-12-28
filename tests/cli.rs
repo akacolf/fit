@@ -1935,13 +1935,31 @@ fn why_finds_the_prompt_behind_a_line() {
         assert_eq!(w["checkpoint"], second["checkpoint"]["id"]);
         assert_eq!(fit(dir, &["why", "a.txt:1"])["workspace"], "two");
         assert_eq!(fit(dir, &["why", "a.txt:2"])["status"], "committed");
+
+        // Several lines at once, those that came in together as one.
+        let ranges = fit(dir, &["why", "a.txt:1-12"])["ranges"].clone();
+        let ranges = ranges.as_array().unwrap();
+        let ends = |r: &Value| (r["from"].as_u64().unwrap(), r["to"].as_u64().unwrap());
+        assert_eq!(
+            ranges.iter().map(ends).collect::<Vec<_>>(),
+            [(1, 1), (2, 10), (11, 11), (12, 12)]
+        );
+        assert_eq!(ranges[0]["workspace"], "two");
+        assert_eq!(ranges[1]["lines"][8], "9");
+        assert_eq!(ranges[2]["prompt"], "count on");
+        assert_eq!(ranges[3]["lines"], serde_json::json!(["eleven"]));
+        let one = fit(dir, &["why", "a.txt:12-12"]);
+        assert_eq!(one["ranges"].as_array().unwrap().len(), 1);
     }
 
     // It still works once the workspace is gone.
     fit(&one, &["drop"]);
     assert_eq!(fit(&s.repo, &["why", "a.txt:12"])["prompt"], "go on");
     fit_err(&s.repo, &["why", "a.txt:99"], "unknown_line");
-    fit_err(&s.repo, &["why", "a.txt"], "bad_location");
+    fit_err(&s.repo, &["why", "a.txt:11-13"], "unknown_line");
+    for wrong in ["a.txt", "a.txt:0-2", "a.txt:3-2", "a.txt:1-", "a.txt:1-101"] {
+        fit_err(&s.repo, &["why", wrong], "bad_location");
+    }
     fit_err(&s.repo, &["why", "nope.txt:1"], "unknown_file");
 }
 

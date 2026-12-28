@@ -37,7 +37,7 @@ nothing, and any git repository works at once: there is nothing to convert or se
 | --- | --- |
 | Only look | `status`, `list`, `log`, `diff`, `show`, `history`, `files`, `grep`, `why`, `overlaps`, `conflicts`, `moves`, `retro`, `guide`; `list`, `show`, `checks` and the like of `pr`, `issue`, `run` and `release` |
 | Change only this computer, and can be taken back | `start`, `spawn`, `checkpoint`, `undo`, `save`, `sync`, `restore`, `pick`, `revert`, `resolve`, `claim`, `land`, `fetch` |
-| Others see it, or it cannot be taken back | `push`, `pr open`, `pr merge`, `tag --push`, `branch --delete`, `release`, `api` other than GET, `drop` |
+| Others see it, or it cannot be taken back | `deliver`, `push`, `pr open`, `pr merge`, `tag --push`, `branch --delete`, `release`, `api` other than GET, `drop` |
 
 Commands of the last kind are for when the user asked for them. Run each by itself, not in one line
 with others, so that whoever has to approve it sees what it is. If the user is tired of being
@@ -67,10 +67,22 @@ fit drop                                # when done; deletes git-ignored files i
 - `--verify` runs the command on the merged result, in a clean checkout. If it fails, nothing
   lands and the exit code is 4: repair it in the workspace and land again.
 - After landing you can go on in the same workspace and land again.
+- For several commits, land a part at a time: `fit land -m "<message>" --path <file or directory>`.
 - If the user wants a plain commit of what is in the main working tree:
   `fit commit -m "<message>"`. It takes everything that changed.
 
 ## GitHub
+
+From a change to a pull request with one command, or to the merged result:
+
+```sh
+fit deliver -m "Add login form"         # land, push, open the pull request, wait for the checks
+fit deliver -m "Add login form" --merge # then merge and pull: only when asked to merge
+fit deliver --landed                    # go on after a failure, or with what landed before
+```
+
+It takes the options of `land` and of `pr open`. If the checks fail, repair the change and run it
+again. With `--merge --drop` it also deletes the branch and this workspace. The steps one by one:
 
 ```sh
 fit pr open login --title "Add login form" --body "What and why"   # pushes too

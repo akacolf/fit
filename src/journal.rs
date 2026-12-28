@@ -194,7 +194,11 @@ impl Running {
             error: outcome.err().map(|e| e.code.into()),
             unknown: self.unknown,
             files: outcome.err().map(files).unwrap_or_default(),
-            landed: self.command == "land" && outcome.is_ok_and(|v| v["landed"] == true),
+            landed: match outcome {
+                Ok(v) => matches!(&*self.command, "land" | "deliver") && v["landed"] == true,
+                // `deliver` can stop after it has landed something.
+                Err(e) => e.details["done"]["landed"] == true,
+            },
             command: self.command,
             test: None,
         }

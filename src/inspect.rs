@@ -388,7 +388,17 @@ pub fn write_file(repo: &Repo, cwd: &Path, what: &str, output: &Path) -> Result<
     )
 }
 
-pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
+/// What of a commit to show.
+pub struct Part {
+    /// Only what changed at these, unless there are none.
+    pub paths: Vec<String>,
+    /// Only count the lines.
+    pub stat: bool,
+    pub all: bool,
+}
+
+pub fn show(repo: &Repo, what: &str, part: Part) -> Result<Report> {
+    let Part { paths, stat, all } = part;
     let here = repo.git_here();
     not_an_option(what)?;
     // A search such as `HEAD^{/fix: x}` or `:/text` has a colon of its own.
@@ -399,20 +409,36 @@ pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
             .map(|(rest, path)| (&what[..braces + rest.len()], path))
             .filter(|(rev, _)| !rev.is_empty())
             .ok_or_else(|| Error::new("unknown_revision", format!("no such commit: {what}")))?;
+        if stat || !paths.is_empty() {
+            return Err(Error::new(
+                "bad_arguments",
+                format!("--stat and --path are about the changes of a commit: fit show {rev}"),
+            ));
+        }
         return show_file(here, rev, path.trim_end_matches('/'));
     }
     let id = here.commit_id(what)?;
     let mut commit = here.with(|r| history::describe(r, &id))?;
     // A merge is shown as what it brought to the branch.
     let before = here.tree_before(&id)?;
-    let (patch, kept, omitted) = patches(here, (&before, &id), all, &[], &[])?;
-    commit["files"] = as_rows(&here.changes(&before, &id)?).into();
-    let shown = if limit::limits_text() {
-        limit::marked(&kept, &omitted)
+    let files = here.compare(&before, &id, &paths, false, letters)?;
+    let nothing = files.is_empty() && !paths.is_empty();
+    commit["files"] = as_rows(&files).into();
+    let mut omitted = Vec::new();
+    let shown;
+    if stat {
+        shown = here.compare(&before, &id, &paths, true, crate::git::stat)?;
+        commit["stat"] = shown.clone().into();
     } else {
-        patch
-    };
-    commit["patch"] = kept.into();
+        let (patch, kept, left_out) = patches(here, (&before, &id), all, &paths, &paths)?;
+        omitted = left_out;
+        shown = if limit::limits_text() {
+            limit::marked(&kept, &omitted)
+        } else {
+            patch
+        };
+        commit["patch"] = kept.into();
+    }
     let landing = repo.checkpoint(&Repo::landed_ref(&id)).ok();
     commit["landing"] = json!(landing);
 
@@ -435,6 +461,12 @@ pub fn show(repo: &Repo, what: &str, all: bool) -> Result<Report> {
         "\n{}\n\n{shown}",
         commit["message"].as_str().unwrap_or_default()
     );
+    if nothing {
+        text += &format!(
+            "(it changed nothing at {}; for a file as it was then: fit show {what}:<path>)\n",
+            paths.join(", ")
+        );
+    }
     let mut facts = json!({ "commit": commit });
     limit::note(
         &mut facts,

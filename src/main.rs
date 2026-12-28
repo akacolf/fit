@@ -197,12 +197,43 @@ struct SpawnArgs {
 
 #[derive(Args)]
 struct LandArgs {
-    #[command(flatten)]
-    target: Target,
     #[arg(short, long, allow_hyphen_values = true)]
     message: String,
     #[command(flatten)]
+    how: HowToLand,
+}
+
+#[derive(Args)]
+struct DeliverArgs {
+    /// Message of the commit
+    #[arg(
+        short,
+        long,
+        allow_hyphen_values = true,
+        required_unless_present = "landed"
+    )]
+    message: Option<String>,
+    /// Land nothing, and deliver what has landed before, as after `land` or a failure
+    #[arg(long, conflicts_with_all = ["message", "signoff", "paths", "verified", "verify",
+          "no_verify", "no_hooks", "verify_timeout", "reruns", "jobs"])]
+    landed: bool,
+    #[command(flatten)]
+    how: HowToLand,
+    #[command(flatten)]
+    order: github::deliver::Order,
+}
+
+#[derive(Args)]
+struct HowToLand {
+    #[command(flatten)]
+    target: Target,
+    #[command(flatten)]
     signoff: SignOff,
+    /// Land only what changed in this file or directory, given from the top of the workspace
+    /// (repeatable). The rest stays, to land later
+    #[arg(long = "path", value_name = "PATH", value_parser = names::Name,
+          conflicts_with = "verified")]
+    paths: Vec<String>,
     /// Refuse unless exactly these files passed checkpoint --verify
     #[arg(long)]
     verified: bool,
@@ -406,11 +437,17 @@ enum Cmd {
     Show {
         #[arg(value_name = "COMMIT[:PATH]", value_parser = names::Name)]
         what: String,
+        /// Only what the commit changed in this file or directory (repeatable)
+        #[arg(long = "path", value_name = "PATH", value_parser = names::Name)]
+        paths: Vec<String>,
+        /// Only count the lines
+        #[arg(long)]
+        stat: bool,
         /// Unless in a terminal, long files are left out: show them too
         #[arg(long)]
         all: bool,
         /// Write the file here, of any size and kind, instead of showing it
-        #[arg(long, value_name = "FILE", conflicts_with = "all")]
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "paths", "stat"])]
         output: Option<PathBuf>,
     },
     /// Make the changes of a commit again, in a workspace
@@ -530,6 +567,8 @@ enum Cmd {
     },
     /// Turn the workspace's changes into one commit on its target branch
     Land(LandArgs),
+    /// Land, push, open a pull request and wait for its checks; with --merge also merge it
+    Deliver(DeliverArgs),
     /// Test a branch as it is, and find the commit that broke it
     Check(CheckArgs),
     /// Create a branch, or list all branches
@@ -667,6 +706,7 @@ Settings of fit, which options override:
     },
     /// List the files that are not ignored, or those of a commit
     Files {
+        /// If there is nothing at the first one, it can also be a commit
         #[arg(value_name = "PATH", value_parser = names::Name)]
         paths: Vec<String>,
         #[arg(long, value_name = "COMMIT")]
@@ -759,6 +799,9 @@ Settings of fit, which options override:
     },
     /// Remove a workspace, keeping its checkpoints
     Drop {
+        /// Remove this workspace [default: the one you are in]
+        #[arg(conflicts_with_all = ["workspace", "landed"])]
+        name: Option<String>,
         #[command(flatten)]
         target: Target,
         /// Remove all others whose work has landed and that nobody uses any more
@@ -828,6 +871,63 @@ enum AgentsCmd {
         /// [default: all agents]
         agents: Vec<String>,
     },
+}
+
+/// What to land, from which workspace, with the settings that count.
+fn landing(repo: &Repo, message: String, how: HowToLand) -> Result<(Workspace, Land)> {
+    let HowToLand {
+        target,
+        signoff,
+        paths,
+        verified,
+        verify,
+        no_verify,
+        no_hooks,
+        verify_timeout,
+        reruns,
+        jobs,
+    } = how;
+    let commit = Outside::Other("to commit what changed here: fit commit -m <message>");
+    let workspace = repo.select(target.workspace.as_deref(), commit)?;
+    let verify = match verify {
+        None if !verified && !no_verify => repo.git.config(settings::VERIFY)?,
+        given => given,
+    };
+    let about_tests = verify_timeout.is_some() || reruns.is_some() || jobs.is_some();
+    if verify.is_none() && about_tests {
+        return Err(Error::new(
+            "bad_arguments",
+            "--verify-timeout, --reruns and --jobs are about a test: add --verify, or set \
+             fit.verify",
+        ));
+    }
+    let tuned = match &verify {
+        Some(command) => {
+            let jobs = match jobs {
+                None => settings::jobs(&repo.git)?,
+                given => given.map(NonZeroUsize::get),
+            };
+            tune::landing(repo, command, reruns, jobs)?
+        }
+        None => tune::Tuned {
+            reruns: 0,
+            jobs: 1,
+            why: Vec::new(),
+        },
+    };
+    let args = Land {
+        message,
+        paths,
+        signoff,
+        hooks: !no_hooks,
+        verified,
+        verify,
+        timeout_secs: verify_timeout.unwrap_or(1800),
+        reruns: tuned.reruns,
+        jobs: tuned.jobs,
+        tuned: tuned.why,
+    };
+    Ok((workspace, args))
 }
 
 fn run(command: Cmd, as_json: bool) -> Result<Report> {
@@ -1073,9 +1173,15 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             },
         ),
         Cmd::Base { one, other, all } => inspect::base(&repo, &cwd, &one, other, all),
-        Cmd::Show { what, all, output } => match output {
+        Cmd::Show {
+            what,
+            paths,
+            stat,
+            all,
+            output,
+        } => match output {
             Some(file) => inspect::write_file(&repo, &cwd, &what, &file),
-            None => inspect::show(&repo, &what, all),
+            None => inspect::show(&repo, &what, inspect::Part { paths, stat, all }),
         },
         Cmd::Commit {
             message,
@@ -1091,7 +1197,16 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             all,
             target,
         } => tree::only(&repo, &pick(target)?, tree::Only { add, remove, all }),
-        Cmd::Files { paths, at } => search::files(&repo, at.as_deref(), &paths),
+        Cmd::Files { paths, at } => match search::files(&repo, at.as_deref(), &paths) {
+            // As in `git ls-tree <commit> <path>`. A path of that name goes first.
+            Err(e) if e.code == "unknown_file" && at.is_none() => match paths.split_first() {
+                Some((rev, rest)) if repo.git_here().commit_id(rev).is_ok() => {
+                    search::files(&repo, Some(rev), rest)
+                }
+                _ => Err(e),
+            },
+            found => found,
+        },
         Cmd::Grep {
             pattern,
             paths,
@@ -1186,58 +1301,24 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             let pull = Outside::Other("to get what is new on the remote: fit pull");
             commands::sync(&repo, &select(target, pull)?)
         }
-        Cmd::Land(LandArgs {
-            target,
-            message,
-            signoff,
-            verified,
-            verify,
-            no_verify,
-            no_hooks,
-            verify_timeout,
-            reruns,
-            jobs,
-        }) => {
-            let commit = Outside::Other("to commit what changed here: fit commit -m <message>");
-            let workspace = select(target, commit)?;
-            let verify = match verify {
-                None if !verified && !no_verify => repo.git.config(settings::VERIFY)?,
-                given => given,
-            };
-            let about_tests = verify_timeout.is_some() || reruns.is_some() || jobs.is_some();
-            if verify.is_none() && about_tests {
-                return Err(Error::new(
-                    "bad_arguments",
-                    "--verify-timeout, --reruns and --jobs are about a test: add --verify, or set \
-                     fit.verify",
-                ));
-            }
-            let tuned = match &verify {
-                Some(command) => {
-                    let jobs = match jobs {
-                        None => settings::jobs(&repo.git)?,
-                        given => given.map(NonZeroUsize::get),
-                    };
-                    tune::landing(&repo, command, reruns, jobs)?
-                }
-                None => tune::Tuned {
-                    reruns: 0,
-                    jobs: 1,
-                    why: Vec::new(),
-                },
-            };
-            let args = Land {
-                message,
-                signoff,
-                hooks: !no_hooks,
-                verified,
-                verify,
-                timeout_secs: verify_timeout.unwrap_or(1800),
-                reruns: tuned.reruns,
-                jobs: tuned.jobs,
-                tuned: tuned.why,
-            };
+        Cmd::Land(LandArgs { message, how }) => {
+            let (workspace, args) = landing(&repo, message, how)?;
             commands::land(&repo, &workspace, args)
+        }
+        Cmd::Deliver(DeliverArgs {
+            message,
+            how,
+            order,
+            ..
+        }) => {
+            let (workspace, land) = match message {
+                Some(message) => {
+                    let (workspace, args) = landing(&repo, message, how)?;
+                    (workspace, Some(args))
+                }
+                None => (pick(how.target)?, None),
+            };
+            github::deliver::deliver(&repo, &cwd, &workspace, land, order, as_json)
         }
         Cmd::Check(CheckArgs {
             branch,
@@ -1366,7 +1447,8 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             replacing,
         } => remote::push(&repo, &cwd, branch, to, remote, replacing),
         Cmd::Drop {
-            target,
+            name,
+            mut target,
             landed,
             idle,
             no_teardown,
@@ -1375,7 +1457,10 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 let secs = u64::from(idle.unwrap_or(60)) * 60;
                 commands::drop_landed(&repo, secs, !no_teardown)
             }
-            false => commands::drop_workspace(&repo, &pick(target)?, !no_teardown),
+            false => {
+                target.workspace = name.or(target.workspace);
+                commands::drop_workspace(&repo, &pick(target)?, !no_teardown)
+            }
         },
         Cmd::Update { .. }
         | Cmd::Guide { .. }

@@ -39,6 +39,9 @@ enum Cmd {
         /// Show whole logs, of all jobs
         #[arg(long)]
         log: bool,
+        /// The same as without it, for who knows it from GitHub's `gh`
+        #[arg(long, hide = true, conflicts_with = "log")]
+        log_failed: bool,
     },
     /// Wait until a run is over, then show it; exits with 4 unless it succeeded
     Watch {
@@ -91,6 +94,37 @@ fn line(run: &Value) -> String {
     )
 }
 
+/// All that a job printed.
+pub fn log_of(hub: &Hub, job: &Value) -> Result<String> {
+    let path = hub.path(&format!("/actions/jobs/{job}/logs"));
+    hub.text(&path, "application/vnd.github+json")
+}
+
+/// The last lines up to the error that ended a job, without the time before each. What comes
+/// after that error is only GitHub cleaning up.
+pub fn end_of(log: &str, most: usize) -> String {
+    let lines: Vec<&str> = log.lines().map(without_time).collect();
+    let error = lines.iter().rposition(|line| line.starts_with("##[error]"));
+    let end = error.map_or(lines.len(), |at| at + 1);
+    lines[end.saturating_sub(most)..end].join("\n")
+}
+
+/// GitHub begins each line like this: `2026-12-28T19:07:01.1234567Z `.
+fn without_time(line: &str) -> &str {
+    let line = line.trim_start_matches('\u{feff}');
+    match line.split_once(' ') {
+        Some((time, rest))
+            if time.len() >= 20
+                && time.ends_with('Z')
+                && time.as_bytes()[10] == b'T'
+                && time.starts_with(|c: char| c.is_ascii_digit()) =>
+        {
+            rest
+        }
+        _ => line,
+    }
+}
+
 /// A run and its jobs, with the logs of those that failed, or of all.
 fn details(hub: &Hub, found: &Value, log: bool) -> Result<(Value, String)> {
     let path = hub.path(&format!("/actions/runs/{}/jobs", found["id"]));
@@ -112,17 +146,13 @@ fn details(hub: &Hub, found: &Value, log: bool) -> Result<(Value, String)> {
         text.push('\n');
         let mut output = Value::Null;
         if job["status"] == "completed" && (log || job["conclusion"] == "failure") {
-            let path = hub.path(&format!("/actions/jobs/{}/logs", job["id"]));
             // Logs are deleted after a while; the rest is still useful.
-            match hub.text(&path, "application/vnd.github+json") {
+            match log_of(hub, &job["id"]) {
                 Ok(all) => {
-                    let lines: Vec<&str> = all.lines().collect();
-                    let from = if log {
-                        0
-                    } else {
-                        lines.len().saturating_sub(TAIL)
+                    let shown = match log {
+                        true => all.lines().collect::<Vec<_>>().join("\n"),
+                        false => end_of(&all, TAIL),
                     };
-                    let shown = lines[from..].join("\n");
                     text += &indented(&shown);
                     output = shown.into();
                 }
@@ -201,7 +231,7 @@ pub fn run(repo: Option<&Repo>, args: Run) -> Result<Report> {
             let rows: Vec<Value> = found.iter().map(facts).collect();
             done(json!({ "runs": rows }), text)
         }
-        Cmd::Show { run, log } => {
+        Cmd::Show { run, log, .. } => {
             let (all, text) = details(&hub, &hub.get(&at(run, ""))?, log)?;
             done(json!({ "run": all }), text)
         }

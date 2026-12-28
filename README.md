@@ -502,7 +502,35 @@ After `pull_conflict`, do the same with the `remote_commit` that it gives.
 Everything else you changed in the workspace stays there, to land later. The merged
 result is not tested.
 
+### Landing only a part
+
+```sh
+fit land -m "Rename the parser" --path src/parser --path tests/parser.rs
+fit land -m "Add login form"                            # the rest
+```
+
+`--path` takes a file or directory, from the top of the workspace. The commit has only what changed
+there, and `--verify` and hooks see only that part. The rest stays in the workspace, to land later.
+
 ## GitHub
+
+To take a change all the way with one command:
+
+```sh
+fit deliver -m "Add search"                             # land, push, open, wait for the checks
+fit deliver -m "Add search" --merge                     # and if they pass: merge, and update main here
+fit deliver -m "Add search" --merge --drop              # and remove the branch and the workspace
+```
+
+- It takes the options of `land`, and `--title`, `--body`, `--base` and `--draft` for the pull request.
+  `--no-wait` stops once that is open.
+- It merges only the commit that it pushed, and only if checks ran on it and passed.
+- If a step fails, those before it stay done. The error says which, with the details in
+  `error.details.done`. Then go on with `fit deliver --landed`, or repair the change and run
+  `fit deliver -m "<message>"` again, which updates the pull request.
+- `--drop` keeps the workspace if it has changes that have not landed.
+
+Each step on its own:
 
 ```sh
 fit pr open --title "Add search" --body-file notes.md   # push, and open or update it
@@ -535,7 +563,8 @@ fit pull                                                # get the merged result
 - Name a pull request by its number, its URL or its branch.
 - `pr merge` only merges the commit that it looked at, so not one that was pushed in
   the same moment. To fix the commit yourself, use `--at`.
-- `pr checks` exits with 4 if a check failed, and with 1 and `no_checks` if there are
+- `pr checks` exits with 4 if a check failed, and shows the end of the log of up to three failed jobs
+  of GitHub Actions. It exits with 1 and `no_checks` if there are
   none: that nothing failed does not mean that something was tested. While some are
   still running, `--watch` waits, and without it the `state` is `pending`.
 - `run watch <run>` waits for one run, such as that of a release, and then shows it. It exits

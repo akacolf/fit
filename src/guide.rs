@@ -161,7 +161,7 @@ Allow them only if your agent may run any command anyway.
 - `show` can write a new file, with `--output`.
 - `commit`, `reset`, `merge`, `pull`, `branch`, `tag`, `drop` and `config` change your branches, \
 settings or files.
-- `push`, `api`, and what changes something in `pr`, `issue`, `run`, `release` and `repo`: others \
+- `deliver`, `push`, `api`, and what changes something in `pr`, `issue`, `run`, `release` and `repo`: others \
 see it, and it often cannot be taken back.
 
 ## Claude Code
@@ -278,7 +278,8 @@ mod tests {
                             || title.starts_with(&format!("{name} ["))
                     })
                     .unwrap_or_else(|| panic!("{name} is missing"));
-                for long in inner.get_arguments().filter_map(Arg::get_long) {
+                let shown = inner.get_arguments().filter(|a| !a.is_hide_set());
+                for long in shown.filter_map(Arg::get_long) {
                     if !matches!(long, "json" | "help" | "version") {
                         assert!(section.contains(&format!("--{long}")), "{name} --{long}");
                     }

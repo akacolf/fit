@@ -1,15 +1,17 @@
+use crate::change::from_top;
 use crate::claims;
 use crate::crash::step;
 use crate::env::{self, Env};
 use crate::error::{Error, Result};
 use crate::evolve;
-use crate::git::{By, Expect, Git};
+use crate::git::{By, Expect, Git, letters, tree_at};
 use crate::hooks;
 use crate::known::Known;
 use crate::queue::{self, Answer, Request};
 use crate::remote;
 use crate::repo::{Checkpoint, Kind, Lock, Meta, Repo, Verify, Workspace, validate_name};
 use crate::signoff::SignOff;
+use crate::store::Index;
 use crate::verify::{run_logged, run_shown};
 use crate::worktree;
 use serde_json::{Value, json};
@@ -853,6 +855,8 @@ pub fn move_to(
 
 pub struct Land {
     pub message: String,
+    /// Only what changed at these paths, unless there are none.
+    pub paths: Vec<String>,
     pub signoff: SignOff,
     /// Run the hooks that git runs before a commit.
     pub hooks: bool,
@@ -882,7 +886,7 @@ pub fn land(repo: &Repo, ws: &Workspace, args: Land) -> Result<Report> {
     let mut message = format!("{}\n", message.trim_end());
     let mut checked = None;
     if args.hooks
-        && let Some((said, tree)) = ask_hooks(repo, ws, &message)?
+        && let Some((said, tree)) = ask_hooks(repo, ws, &message, &args.paths)?
     {
         message = format!("{}\n", said.trim_end());
         checked = Some(tree);
@@ -894,10 +898,13 @@ pub fn land(repo: &Repo, ws: &Workspace, args: Land) -> Result<Report> {
     let mut landed = match args.verify {
         Some(command) => {
             let limits = (args.timeout_secs, args.reruns, args.jobs);
-            land_tested(repo, ws, message, command, limits, checked)
+            land_tested(repo, ws, message, command, limits, (&args.paths, checked))
         }
-        None => land_now(repo, ws, &message, args.verified, checked),
+        None => land_now(repo, ws, &message, args.verified, (&args.paths, checked)),
     }?;
+    if !args.paths.is_empty() {
+        tell_rest(repo, ws, &mut landed);
+    }
     crate::gc::if_needed(repo);
     crate::retro::tell(repo, &mut landed);
     for why in &args.tuned {
@@ -907,12 +914,68 @@ pub fn land(repo: &Repo, ws: &Workspace, args: Land) -> Result<Report> {
     Ok(landed)
 }
 
+/// The files of a workspace as if only what is at `paths` had changed since its base. All of
+/// them without any paths.
+fn part_of(repo: &Repo, ws: &Workspace, head: &Checkpoint, paths: &[String]) -> Result<String> {
+    if paths.is_empty() {
+        return Ok(head.tree.clone());
+    }
+    let base = &head.meta.base;
+    let (mut gone, mut there) = (Vec::new(), Vec::new());
+    for given in paths {
+        let path = from_top(ws, given)?;
+        let only: Vec<String> = Some(path).filter(|p| !p.is_empty()).into_iter().collect();
+        let changed = repo.git.compare(base, &head.tree, &only, false, letters)?;
+        if changed.is_empty() {
+            return Err(Error::new(
+                "unknown_file",
+                format!(
+                    "nothing was landed: nothing changed at {given} (give paths from the top of \
+                     the workspace)"
+                ),
+            ));
+        }
+        for (_, file) in changed {
+            match repo.git.entry(&head.tree, &file)? {
+                Some((mode, id)) => there.extend(format!("{mode} {id}\t{file}\0").bytes()),
+                None => {
+                    let none = "0".repeat(base.len());
+                    gone.extend(format!("0 {none}\t{file}\0").bytes());
+                }
+            }
+        }
+    }
+    // First what is gone: a directory can have taken the place of a file, or a file its.
+    gone.append(&mut there);
+    repo.git.edit_tree(base, &gone)
+}
+
+/// Say what `land --path` left in the workspace.
+fn tell_rest(repo: &Repo, ws: &Workspace, landed: &mut Report) {
+    let rest = || -> Result<Vec<String>> {
+        let _lock = repo.lock(&ws.name)?;
+        let base = repo.head(ws)?.meta.base;
+        repo.git.changed_files(&base, &repo.snapshot(ws)?)
+    };
+    // It has landed, whatever comes of this.
+    let rest = rest().unwrap_or_default();
+    if !rest.is_empty() {
+        landed.text += &format!("\nstill to land: {}", rest.join(", "));
+    }
+    landed.json["unlanded_files"] = rest.into();
+}
+
 /// Have the hooks for a new commit look at the workspace's changes. Returns the message and
 /// the files they agreed to, or nothing if there are no hooks or no changes.
 ///
 /// They run in the workspace, where the tools they need are, and not on the merged result:
 /// what others landed is not for them to judge.
-fn ask_hooks(repo: &Repo, ws: &Workspace, message: &str) -> Result<Option<(String, String)>> {
+fn ask_hooks(
+    repo: &Repo,
+    ws: &Workspace,
+    message: &str,
+    paths: &[String],
+) -> Result<Option<(String, String)>> {
     let here = Git::at(&ws.path).open()?;
     let any = hooks::Proposal {
         verb: "landed",
@@ -929,10 +992,18 @@ fn ask_hooks(repo: &Repo, ws: &Workspace, message: &str) -> Result<Option<(Strin
             // Released while they run, as they may use fit themselves.
             let _lock = repo.lock(&ws.name)?;
             let head = repo.autosave(ws)?.0;
-            if head.tree == repo.git.tree_of(&head.meta.base)? {
+            let part = part_of(repo, ws, &head, paths)?;
+            if part == repo.git.tree_of(&head.meta.base)? {
                 return Ok(None);
             }
-            (head.tree, repo.index_for_hooks(ws)?)
+            let index = repo.index_for_hooks(ws)?;
+            if part != head.tree {
+                // As after `git add` of only these paths.
+                let mut staged = Index::open_ext(&index, here.object_format())?;
+                staged.read_tree(&tree_at(&here, &part)?)?;
+                staged.write()?;
+            }
+            (head.tree, index)
         };
         let proposal = hooks::Proposal {
             index: Some(&index),
@@ -983,7 +1054,7 @@ fn land_tested(
     message: String,
     command: String,
     (timeout_secs, reruns, jobs): (u64, u32, usize),
-    checked: Option<&str>,
+    (paths, checked): (&[String], Option<&str>),
 ) -> Result<Report> {
     let head = {
         // Released before the tests, so the agent can go on working.
@@ -993,6 +1064,7 @@ fn land_tested(
     if head.tree == repo.git.tree_of(&head.meta.base)? {
         return nothing_to_land(ws);
     }
+    let sent = part_of(repo, ws, &head, paths)?;
     still_checked(repo, &head, checked)?;
     evolve::may_land(repo, ws, &head)?;
     let answer = queue::submit(
@@ -1000,7 +1072,7 @@ fn land_tested(
         &Request {
             ws: ws.clone(),
             head: head.id.clone(),
-            tree: head.tree.clone(),
+            tree: sent.clone(),
             base: head.meta.base.clone(),
             message,
             command: command.clone(),
@@ -1049,7 +1121,7 @@ fn land_tested(
                     "it was synced, undone or replaced during the tests",
                 ));
             }
-            follow(repo, &ws, &now, &head.tree, &commit, &tree)
+            follow(repo, &ws, &now, &sent, &commit, &tree)
         }),
         None => Ok(()), // dropped meanwhile
     };
@@ -1130,7 +1202,7 @@ fn land_now(
     ws: &Workspace,
     message: &str,
     verified: bool,
-    checked: Option<&str>,
+    (paths, checked): (&[String], Option<&str>),
 ) -> Result<Report> {
     let _ws_lock = repo.lock(&ws.name)?;
     // This looks at every file, so others should not have to wait for it.
@@ -1142,6 +1214,7 @@ fn land_now(
     if head.tree == repo.git.tree_of(base)? {
         return nothing_to_land(ws);
     }
+    let sent = part_of(repo, ws, &head, paths)?;
     still_checked(repo, &head, checked)?;
     evolve::may_land(repo, ws, &head)?;
 
@@ -1177,7 +1250,7 @@ fn land_now(
         }
     }
 
-    let merge = repo.merge_change(&tip, &head.tree, base)?;
+    let merge = repo.merge_change(&tip, &sent, base)?;
     if !merge.conflicts.is_empty() {
         let what = format!("nothing was landed: merging into {}", ws.target);
         let found = conflict(&what, merge.conflicts, &tip);
@@ -1196,7 +1269,7 @@ fn land_now(
         return Err(e);
     }
     drop(lock);
-    let advanced = follow(repo, ws, &head, &head.tree, &commit, &merge.tree);
+    let advanced = follow(repo, ws, &head, &sent, &commit, &merge.tree);
     landed(repo, ws, &head, &commit, advanced, None)
 }
 
@@ -1266,6 +1339,11 @@ pub fn drop_workspace(repo: &Repo, ws: &Workspace, teardown: bool) -> Result<Rep
     drop_if(repo, ws, teardown, false)
 }
 
+/// Remove a workspace whose work was merged, unless something in it has not landed.
+pub fn drop_delivered(repo: &Repo, ws: &Workspace) -> Result<Report> {
+    drop_if(repo, ws, true, true)
+}
+
 /// With `only_landed`, look again whether there is something to land, now that no one else can
 /// change the workspace.
 fn drop_if(repo: &Repo, ws: &Workspace, teardown: bool, only_landed: bool) -> Result<Report> {
@@ -1276,7 +1354,10 @@ fn drop_if(repo: &Repo, ws: &Workspace, teardown: bool, only_landed: bool) -> Re
     };
     let _ws_lock = repo.lock(&ws.name)?;
     if only_landed && (!repo.has_workspace(&ws.name) || has_unlanded(repo, ws)?) {
-        return Err(Error::new("workspace_changed", "it changed just now"));
+        return Err(Error::new(
+            "workspace_changed",
+            "it has changes that have not landed",
+        ));
     }
     let exists = ws.path.exists();
     let head = if exists {

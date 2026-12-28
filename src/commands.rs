@@ -1,3 +1,4 @@
+use crate::claims;
 use crate::crash::step;
 use crate::error::{Error, Result};
 use crate::git::{By, Expect, Git};
@@ -312,6 +313,7 @@ pub fn clone_path(from: &Path, to: &Path) -> Result<()> {
 }
 
 pub fn list(repo: &Repo) -> Result<Report> {
+    let claims = claims::all(repo)?;
     let found = in_parallel(&repo.workspaces()?, |ws| {
         let _lock = repo.lock(&ws.name)?;
         if repo.find(&ws.name)?.is_none() {
@@ -330,7 +332,12 @@ pub fn list(repo: &Repo) -> Result<Report> {
             .branch_tip(&ws.target)
             .and_then(|tip| repo.git.count_ahead(base, &tip))
             .ok();
-        let text = format!(
+        let claimed: Vec<&str> = claims
+            .iter()
+            .filter(|c| c.workspace == ws.name)
+            .map(|c| c.task.as_str())
+            .collect();
+        let mut text = format!(
             "{}  {} changed, {} behind {}{}\n  {}\n",
             ws.name,
             changed.len(),
@@ -339,11 +346,15 @@ pub fn list(repo: &Repo) -> Result<Report> {
             if missing { "  (directory missing)" } else { "" },
             ws.path.display()
         );
+        if !claimed.is_empty() {
+            text += &format!("  claimed: {}\n", claimed.join(", "));
+        }
         let row = json!({
             "name": ws.name,
             "path": ws.path,
             "target": ws.target,
             "agent": ws.agent,
+            "claims": claimed,
             "base": base,
             "head": head.id,
             "changed_files": changed,
@@ -1105,6 +1116,8 @@ pub fn drop_workspace(repo: &Repo, ws: &Workspace) -> Result<Report> {
     }
     repo.git
         .delete_ref(&Repo::ws_ref(&ws.name), Some(&head.id))?;
+    // A later workspace of the same name is about something else.
+    claims::release(repo, ws, &[])?;
     repo.forget(&ws.name)?;
     if repo.workspaces()?.is_empty() {
         queue::tidy(repo);

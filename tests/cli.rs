@@ -423,6 +423,57 @@ fn names_are_checked() {
 }
 
 #[test]
+fn a_task_is_claimed_by_one_workspace() {
+    let s = Sandbox::new();
+    let spaces: Vec<PathBuf> = (0..6).map(|i| s.spawn(&format!("w{i}"))).collect();
+    // Everyone wants the same one.
+    let args = ["claim", "Fix issue 12"];
+    let tries: Vec<_> = spaces.iter().map(|ws| start(ws, &args)).collect();
+    let mut won = Vec::new();
+    for (i, child) in tries.into_iter().enumerate() {
+        match finish(child) {
+            (0, _) => won.push(i),
+            (_, json) => assert_eq!(json["error"]["code"], "claimed", "{json}"),
+        }
+    }
+    assert_eq!(won.len(), 1, "{won:?}");
+    let (winner, other) = (&spaces[won[0]], &spaces[(won[0] + 1) % 6]);
+    let name = format!("w{}", won[0]);
+
+    // The same words are the same task, and asking again is fine.
+    fit(winner, &["claim", " fix  ISSUE 12"]);
+    let e = fit_err(other, &["claim", "docs", "fix issue 12"], "claimed");
+    let holder = &e["error"]["details"]["claims"][0];
+    assert_eq!(holder["workspace"], *name, "{e}");
+    assert!(holder["last_active_unix"].as_u64().unwrap() > 0);
+    // All or nothing.
+    let claims = fit(&s.repo, &["claim"]);
+    assert_eq!(claims["claims"].as_array().unwrap().len(), 1, "{claims}");
+    let list = fit(&s.repo, &["list"]);
+    assert_eq!(list["workspaces"][won[0]]["claims"][0], "Fix issue 12");
+
+    // Only the holder can give it up, but others can take it.
+    let none = fit(other, &["claim", "--release"]);
+    assert_eq!(none["released"], serde_json::json!([]));
+    let out = fit(other, &["claim", "fix issue 12", "docs", "--take"]);
+    assert_eq!(out["taken_from"][0]["workspace"], *name);
+    fit_err(winner, &["claim", "fix issue 12"], "claimed");
+    fit(other, &["claim", "--release", "Docs"]);
+    fit(winner, &["claim", "docs"]);
+
+    // It goes away with the workspace, also for a new one of the same name.
+    let gone = format!("w{}", (won[0] + 1) % 6);
+    fit(&s.repo, &["drop", "-w", &gone]);
+    s.spawn(&gone);
+    let claims = fit(&s.repo, &["claim"]);
+    assert_eq!(claims["claims"].as_array().unwrap().len(), 1, "{claims}");
+    fit(winner, &["claim", "fix issue 12"]);
+
+    fit_err(&s.repo, &["claim", "x"], "no_workspace");
+    fit_err(winner, &["claim", " "], "bad_arguments");
+}
+
+#[test]
 fn many_agents_can_land_at_once() {
     let s = Sandbox::new();
     let start = |i: usize, dir: &Path, args: &[&str]| {

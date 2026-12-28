@@ -4257,3 +4257,48 @@ fn log_outside_a_workspace_shows_some_of_each() {
     assert!(out.contains("step 5") && !out.contains("step 0"), "{out}");
     assert!(out.contains("use fit log one"), "{out}");
 }
+
+#[test]
+fn a_damaged_workspace_leaves_the_others_usable() {
+    let s = Sandbox::new();
+    let (one, two) = (s.spawn("one"), s.spawn("two"));
+    write(&one, "n.txt", "precious");
+    fit(&one, &["checkpoint"]);
+    fit(&one, &["claim", "task"]);
+    write(&s.repo, ".git/fit/workspaces/one.json", "");
+
+    write(&two, "m.txt", "m");
+    fit(&two, &["land", "-m", "Two"]);
+    fit(&s.repo, &["status"]);
+    let list = fit(&s.repo, &["list"]);
+    assert_eq!(list["workspaces"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["damaged"].as_array().unwrap().len(), 1, "{list}");
+    fit_err(&two, &["claim", "task"], "claimed");
+
+    // Whoever is in it learns what to do, and that works.
+    let out = fit_err(&one, &["checkpoint"], "corrupt_state");
+    let why = out["error"]["message"].as_str().unwrap();
+    assert!(why.contains("one.json"), "{why}");
+    let command = "--from refs/fit/ws/one";
+    assert!(why.contains(command), "{why}");
+    fit(&s.repo, &["spawn", "three", "--from", "refs/fit/ws/one"]);
+    let three = s.repo.with_file_name("proj.fit").join("three");
+    assert_eq!(read(&three, "n.txt"), "precious");
+}
+
+#[test]
+fn damaged_lists_are_named_or_made_anew() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    fit(&ws, &["claim", "task"]);
+    write(&s.repo, ".git/fit/ports.json", "");
+    fit(&s.repo, &["list"]);
+    s.spawn("two");
+
+    write(&s.repo, ".git/fit/claims.json", "[{");
+    let out = fit_err(&ws, &["claim"], "corrupt_state");
+    let file = out["error"]["details"]["file"].as_str().unwrap();
+    assert!(file.ends_with("claims.json"), "{out}");
+    fs::remove_file(file).unwrap();
+    fit(&ws, &["claim", "task"]);
+}

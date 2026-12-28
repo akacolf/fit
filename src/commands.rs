@@ -408,7 +408,12 @@ pub fn list(repo: &Repo) -> Result<Report> {
     if rows.is_empty() {
         text = "no workspaces; create one with: fit spawn <name>".into();
     }
-    report(json!({ "workspaces": rows }), text)
+    let damaged = repo.damaged_workspaces()?;
+    let damaged: Vec<String> = damaged.into_iter().map(|e| e.message).collect();
+    for why in &damaged {
+        text = format!("{}\nwarning: {why}", text.trim_end());
+    }
+    report(json!({ "workspaces": rows, "damaged": damaged }), text)
 }
 
 pub struct CheckpointArgs {

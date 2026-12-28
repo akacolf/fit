@@ -8,7 +8,7 @@
 use crate::commands::{Report, report};
 use crate::env::{self, now};
 use crate::error::{Error, Result};
-use crate::repo::{Repo, Workspace};
+use crate::repo::{Repo, Workspace, read_state, write_state};
 use crate::tune;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,21 +28,22 @@ pub struct Claim {
 
 /// The claims of all workspaces that are still there.
 pub fn all(repo: &Repo) -> Result<Vec<Claim>> {
-    let mut all: Vec<Claim> = match fs::read(repo.state.join("claims.json")) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
+    let file = repo.state.join("claims.json");
+    let mut all: Vec<Claim> = match fs::read(&file) {
+        Ok(bytes) => {
+            let advice = "to begin with no claims, remove it, and have everyone claim again";
+            read_state(&file, &bytes, advice)?
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.into()),
     };
-    let there: Vec<String> = repo.workspaces()?.into_iter().map(|w| w.name).collect();
-    all.retain(|c| there.contains(&c.workspace));
+    all.retain(|c| repo.has_workspace(&c.workspace));
     Ok(all)
 }
 
 /// The caller holds the lock.
 fn save(repo: &Repo, claims: &[Claim]) -> Result<()> {
-    let tmp = repo.state.join("claims.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(claims)?)?;
-    Ok(fs::rename(tmp, repo.state.join("claims.json"))?)
+    write_state(&repo.state.join("claims.json"), &claims)
 }
 
 /// Agents write the same thing with other spaces and capitals.

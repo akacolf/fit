@@ -144,6 +144,9 @@ struct Move {
     meta: Meta,
 }
 
+/// The names of workspaces whose file cannot be read, and what is wrong with it.
+type Damaged = Vec<(String, Error)>;
+
 pub struct Repo {
     /// The main working tree.
     pub root: PathBuf,
@@ -226,6 +229,15 @@ impl Drop for SharedIndex {
         let _ = fs::remove_file(&self.copy);
         let _ = fs::remove_file(&self.lock);
     }
+}
+
+fn read_workspace(file: &Path, bytes: &[u8]) -> Result<Workspace> {
+    let name = file.file_stem().unwrap_or_default().to_string_lossy();
+    let advice = format!(
+        "the checkpoints of '{name}' are safe: to go on with them in a new workspace, run fit \
+         spawn <new name> --from refs/fit/ws/{name}"
+    );
+    read_state(file, bytes, &advice)
 }
 
 /// Whether a lock was left by a fit that was killed.
@@ -363,13 +375,25 @@ impl Repo {
         self.state.join("index").join(name)
     }
 
+    /// All workspaces, except those whose file is damaged: the others can be used all the same.
     pub fn workspaces(&self) -> Result<Vec<Workspace>> {
-        let mut all = Vec::new();
+        Ok(self.load_workspaces()?.0)
+    }
+
+    /// Also says what is wrong with those whose file is damaged.
+    fn load_workspaces(&self) -> Result<(Vec<Workspace>, Damaged)> {
+        let (mut all, mut damaged) = (Vec::new(), Vec::new());
         for entry in fs::read_dir(self.state.join("workspaces"))? {
             let path = entry?.path();
             if path.extension().is_some_and(|e| e == "json") {
                 match fs::read(&path) {
-                    Ok(bytes) => all.push(serde_json::from_slice::<Workspace>(&bytes)?),
+                    Ok(bytes) => match read_workspace(&path, &bytes) {
+                        Ok(ws) => all.push(ws),
+                        Err(e) => {
+                            let name = path.file_stem().unwrap_or_default();
+                            damaged.push((name.to_string_lossy().into_owned(), e));
+                        }
+                    },
                     // Dropped by another process since we listed the directory.
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
@@ -377,7 +401,13 @@ impl Repo {
             }
         }
         all.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(all)
+        Ok((all, damaged))
+    }
+
+    /// What is wrong with the files of workspaces that cannot be read.
+    pub fn damaged_workspaces(&self) -> Result<Vec<Error>> {
+        let damaged = self.load_workspaces()?.1;
+        Ok(damaged.into_iter().map(|(_, e)| e).collect())
     }
 
     /// Without reading it, and for any name.
@@ -387,8 +417,9 @@ impl Repo {
 
     pub fn find(&self, name: &str) -> Result<Option<Workspace>> {
         validate_name(name)?;
-        match fs::read(self.state_file(name)) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        let file = self.state_file(name);
+        match fs::read(&file) {
+            Ok(bytes) => Ok(Some(read_workspace(&file, &bytes)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -409,10 +440,19 @@ impl Repo {
 
     /// The workspace the command was run from, if any.
     pub fn current(&self) -> Result<Option<Workspace>> {
-        Ok(self
-            .workspaces()?
+        let (all, damaged) = self.load_workspaces()?;
+        let here = all
             .into_iter()
-            .find(|w| crate::sys::canonicalize(&w.path).is_ok_and(|p| p == self.cwd_top)))
+            .find(|w| crate::sys::canonicalize(&w.path).is_ok_and(|p| p == self.cwd_top));
+        if here.is_some() || self.cwd_top == self.root {
+            return Ok(here);
+        }
+        // One that is damaged must not pass for a working tree made by git.
+        let dir = self.cwd_top.file_name().unwrap_or_default();
+        match damaged.into_iter().find(|(name, _)| dir == name.as_str()) {
+            Some((_, e)) => Err(e),
+            None => Ok(None),
+        }
     }
 
     pub fn is_bare(&self) -> bool {
@@ -566,11 +606,7 @@ impl Repo {
     }
 
     pub fn save(&self, ws: &Workspace) -> Result<()> {
-        let file = self.state_file(&ws.name);
-        let tmp = file.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(ws)?)?;
-        fs::rename(tmp, file)?;
-        Ok(())
+        write_state(&self.state_file(&ws.name), ws)
     }
 
     pub fn forget(&self, name: &str) -> Result<()> {
@@ -885,9 +921,7 @@ impl Repo {
             tree: tree.to_string(),
             meta: meta.clone(),
         };
-        let tmp = file.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_vec(&plan)?)?;
-        fs::rename(tmp, &file)?;
+        write_state(&file, &plan)?;
         if let Err(e) = self.switch_files(ws, &head.tree, tree) {
             fs::remove_file(file)?; // nothing was changed
             return Err(e);
@@ -909,7 +943,11 @@ impl Repo {
         }
         let file = self.move_file(&ws.name);
         let plan: Move = match fs::read(&file) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Ok(bytes) => {
+                let advice = "it says how a sync that was cut off goes on; to stay with the files \
+                              as they are, remove it, then look at fit diff before you land";
+                read_state(&file, &bytes, advice)?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
         };
@@ -1102,6 +1140,29 @@ fn describe(meta: &Meta) -> Result<String> {
         meta.workspace,
         serde_json::to_string(meta)?
     ))
+}
+
+/// Replace a file of fit's own as a whole. It reaches the disk before it takes the place of the
+/// old one, or a power cut could leave an empty file there. The caller holds the lock.
+pub fn write_state(file: &Path, what: &impl Serialize) -> Result<()> {
+    let tmp = file.with_extension("tmp");
+    let mut new = File::create(&tmp)?;
+    new.write_all(&serde_json::to_vec_pretty(what)?)?;
+    new.sync_all()?;
+    drop(new); // Windows does not rename what is open
+    Ok(fs::rename(tmp, file)?)
+}
+
+/// What such a file holds. If it is damaged, the error says which one, and `advice`.
+pub fn read_state<T: serde::de::DeserializeOwned>(
+    file: &Path,
+    bytes: &[u8],
+    advice: &str,
+) -> Result<T> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        let why = format!("{} is damaged ({e}); {advice}", file.display());
+        Error::new("corrupt_state", why).with(json!({ "file": file }))
+    })
 }
 
 pub fn validate_name(name: &str) -> Result<()> {

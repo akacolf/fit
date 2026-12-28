@@ -5,7 +5,7 @@ use super::{
     Body, Hub, Which, done, encoded, harmless_text, indented, names, pause, remote_for, site_of,
     str_of,
 };
-use crate::commands::{Report, short};
+use crate::commands::{Report, in_parallel, short};
 use crate::error::{Error, Result};
 use crate::git::Git;
 use crate::remote::{self, branch_or_default};
@@ -139,8 +139,10 @@ enum Cmd {
     },
     /// Show the checks; exits with 4 if one failed, and with 1 if there are none
     Checks {
+        /// One or more, which are looked at together
         /// [default: that of the branch you are on or land on]
-        pr: Option<String>,
+        #[arg(value_name = "PR")]
+        prs: Vec<String>,
         /// Wait until all of them are done
         #[arg(long)]
         watch: bool,
@@ -502,9 +504,16 @@ pub fn run(repo: Option<&Repo>, cwd: &Path, args: Pr) -> Result<Report> {
                 text,
             )
         }
-        Cmd::Checks { pr, watch, timeout } => {
-            let pull = context.find(pr)?;
+        Cmd::Checks {
+            mut prs,
+            watch,
+            timeout,
+        } => {
             let limit = watch.then(|| Duration::from_secs(timeout));
+            if prs.len() > 1 {
+                return checks_of_several(&context, &prs, limit);
+            }
+            let pull = context.find(prs.pop())?;
             wait_for_checks(hub, &pull, limit)
         }
         Cmd::Edit {
@@ -902,13 +911,13 @@ const LOGS: usize = 3;
 const LINES: usize = 40;
 
 /// Add to failed checks where their log says what failed, and return that as text too.
-fn failed_logs(hub: &Hub, mut checks: Vec<Value>) -> (Vec<Value>, String) {
+fn failed_logs(hub: &Hub, mut checks: Vec<Value>, most: usize) -> (Vec<Value>, String) {
     let mut text = String::new();
     let failed = checks
         .iter_mut()
         .filter(|check| check["state"] == "failed" && check["job"].is_u64());
     for (i, check) in failed.enumerate() {
-        if i == LOGS {
+        if i == most {
             text += "\nmore failed; see the log of one with: fit run show <run>\n";
             break;
         }
@@ -939,6 +948,56 @@ fn failed_logs(hub: &Hub, mut checks: Vec<Value>) -> (Vec<Value>, String) {
 const PATIENCE: u32 = 6;
 
 pub fn wait_for_checks(hub: &Hub, pull: &Value, limit: Option<Duration>) -> Result<Report> {
+    wait_and_show(hub, pull, limit, LOGS)
+}
+
+/// The checks of several pull requests, all waited for at the same time. One that failed does
+/// not hide what came of the others.
+fn checks_of_several(
+    context: &Context,
+    given: &[String],
+    limit: Option<Duration>,
+) -> Result<Report> {
+    let hub = &context.hub;
+    let mut numbers = Vec::new();
+    for name in given {
+        let number = context.number(name)?;
+        if !numbers.contains(&number) {
+            numbers.push(number);
+        }
+    }
+    let found = in_parallel(&numbers, |number| {
+        let pull = hub.get(&context.at(*number))?;
+        // They often fail for the same reason, so one log of each has to do.
+        match wait_and_show(hub, &pull, limit, 1) {
+            Ok(one) => Ok((one.json, format!("#{number} {}", one.text), None)),
+            Err(e) if matches!(e.code, "checks_failed" | "checks_pending" | "no_checks") => Ok((
+                e.details,
+                format!("{}\n", e.message.trim_end()),
+                Some(e.code),
+            )),
+            Err(e) => Err(e),
+        }
+    })?;
+    // The worst of them is what counts.
+    let code = ["checks_failed", "checks_pending", "no_checks"]
+        .into_iter()
+        .find(|code| found.iter().any(|(_, _, of_one)| *of_one == Some(*code)));
+    let any_pending = found.iter().any(|(json, _, _)| json["state"] == "pending");
+    let text: Vec<&str> = found.iter().map(|(_, text, _)| text.as_str()).collect();
+    let text = text.join("\n");
+    let rows: Vec<&Value> = found.iter().map(|(json, _, _)| json).collect();
+    match code {
+        Some(code) => Err(Error::new(code, text).with(json!({ "pull_requests": rows }))),
+        None => {
+            let state = if any_pending { "pending" } else { "passed" };
+            done(json!({ "state": state, "pull_requests": rows }), text)
+        }
+    }
+}
+
+/// Shows the logs of up to `logs` failed checks.
+fn wait_and_show(hub: &Hub, pull: &Value, limit: Option<Duration>, logs: usize) -> Result<Report> {
     let commit = str_of(&pull["head"]["sha"]);
     let start = Instant::now();
     let pause = pause();
@@ -960,7 +1019,11 @@ pub fn wait_for_checks(hub: &Hub, pull: &Value, limit: Option<Duration>) -> Resu
             if start.elapsed() + pause > limit {
                 return Err(Error::new(
                     "checks_pending",
-                    format!("not all checks were done after {} seconds", limit.as_secs()),
+                    format!(
+                        "not all checks of #{} were done after {} seconds",
+                        pull["number"],
+                        limit.as_secs()
+                    ),
                 )
                 .with(facts));
             }
@@ -971,7 +1034,7 @@ pub fn wait_for_checks(hub: &Hub, pull: &Value, limit: Option<Duration>) -> Resu
         }
         let lines = check_lines(&all);
         if overall == "failed" {
-            let (all, logs) = failed_logs(hub, all);
+            let (all, logs) = failed_logs(hub, all, logs);
             let mut facts = facts;
             facts["checks"] = all.into();
             return Err(Error::new(

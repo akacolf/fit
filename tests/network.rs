@@ -1,5 +1,7 @@
 //! Talking to servers over HTTP and ssh, against those that come with git.
 
+#![cfg(unix)] // the stand-ins for curl and ssh are scripts
+
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};

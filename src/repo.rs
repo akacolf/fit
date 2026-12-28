@@ -10,14 +10,14 @@ use crate::error::{Error, Result};
 use crate::git::{By, CHECKPOINT_PREFIX, Expect, Git, Merge, SKIP_WORKTREE, oid, tree_at};
 use crate::names;
 use crate::store;
+use crate::sys::OsStrExt;
+use crate::sys::{self, MetadataExt};
 use crate::{files, hooks, journal, worktree};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -211,7 +211,7 @@ impl SharedIndex {
         }
         let format = shared.repo.object_format();
         let mut copy = store::Index::open_ext(&shared.copy, format)?;
-        shared.repo.set_index(&mut copy)?;
+        store::use_index(&shared.repo, &mut copy)?;
         Ok(shared)
     }
 
@@ -233,9 +233,8 @@ fn abandoned(lock: &Path) -> bool {
     let owner = fs::read_to_string(lock).unwrap_or_default();
     owner
         .strip_prefix("fit ")
-        .and_then(|pid| pid.parse::<i32>().ok())
-        // SAFETY: signal 0 only asks whether the process is there.
-        .is_some_and(|pid| unsafe { libc::kill(pid, 0) } != 0)
+        .and_then(|pid| pid.parse().ok())
+        .is_some_and(|pid| !sys::is_running(pid))
 }
 
 /// Held for as long as the value lives; the OS releases it if fit dies.
@@ -256,13 +255,13 @@ impl Repo {
     pub fn discover(cwd: &Path) -> Result<Self> {
         let r = Git::at(cwd).open()?;
         let not_a_repo = || Error::new("not_a_repo", "not inside a git working tree");
-        let top = fs::canonicalize(r.workdir().ok_or_else(not_a_repo)?)?;
+        let top = crate::sys::canonicalize(r.workdir().ok_or_else(not_a_repo)?)?;
         // Inside .git there is no working tree.
-        if fs::canonicalize(cwd)?.starts_with(fs::canonicalize(r.path())?) {
+        if crate::sys::canonicalize(cwd)?.starts_with(crate::sys::canonicalize(r.path())?) {
             return Err(not_a_repo());
         }
-        let common = fs::canonicalize(r.commondir())?;
-        let root = fs::canonicalize(worktree::main_of(&r)?)?;
+        let common = crate::sys::canonicalize(r.commondir())?;
+        let root = crate::sys::canonicalize(worktree::main_of(&r)?)?;
         let state = access::state(common.join("fit"))?;
         // The repository that was opened to find all this serves for what follows.
         let (git, elsewhere) = if access::scratch().is_some() {
@@ -296,27 +295,27 @@ impl Repo {
         self.lock("_repo")
     }
 
+    fn lock_file(&self, name: &str) -> std::io::Result<File> {
+        File::create(self.state.join("locks").join(name))
+    }
+
     pub fn lock(&self, name: &str) -> Result<Lock> {
-        let file = File::create(self.state.join("locks").join(name))?;
-        file.lock()?;
+        let file = self.lock_file(name)?;
+        sys::lock(&file)?;
         Ok(Lock(file))
     }
 
     /// Several can hold it like this, but not while someone has it for themselves.
     pub fn share_lock(&self, name: &str) -> Result<Lock> {
-        let file = File::create(self.state.join("locks").join(name))?;
-        file.lock_shared()?;
+        let file = self.lock_file(name)?;
+        sys::lock_shared(&file)?;
         Ok(Lock(file))
     }
 
     /// `None` if someone else holds it.
     pub fn try_lock(&self, name: &str) -> Result<Option<Lock>> {
-        let file = File::create(self.state.join("locks").join(name))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Lock(file))),
-            Err(fs::TryLockError::WouldBlock) => Ok(None),
-            Err(fs::TryLockError::Error(e)) => Err(e.into()),
-        }
+        let file = self.lock_file(name)?;
+        Ok(sys::try_lock(&file)?.then(|| Lock(file)))
     }
 
     // --- workspaces
@@ -395,12 +394,25 @@ impl Repo {
         }
     }
 
+    /// The workspace that is meant where a commit can be given too. A commit goes first: a
+    /// workspace is often called like its branch.
+    pub fn instead_of_commit(&self, rev: &str) -> Result<Option<Workspace>> {
+        // A range such as a..b is not even a valid name.
+        if validate_name(rev).is_err()
+            || !self.has_workspace(rev)
+            || self.git_here().commit_id(rev).is_ok()
+        {
+            return Ok(None);
+        }
+        self.find(rev)
+    }
+
     /// The workspace the command was run from, if any.
     pub fn current(&self) -> Result<Option<Workspace>> {
         Ok(self
             .workspaces()?
             .into_iter()
-            .find(|w| fs::canonicalize(&w.path).is_ok_and(|p| p == self.cwd_top)))
+            .find(|w| crate::sys::canonicalize(&w.path).is_ok_and(|p| p == self.cwd_top)))
     }
 
     pub fn is_bare(&self) -> bool {
@@ -428,7 +440,7 @@ impl Repo {
     pub fn flag(&self, ws: &Workspace) -> String {
         if ws.is_main() {
             " --main".into()
-        } else if fs::canonicalize(&ws.path).is_ok_and(|p| p == self.cwd_top) {
+        } else if crate::sys::canonicalize(&ws.path).is_ok_and(|p| p == self.cwd_top) {
             String::new()
         } else {
             format!(" --workspace {}", ws.name)
@@ -638,7 +650,7 @@ impl Repo {
     /// Check out a branch at `dir`, keeping edits to files that are the same on both.
     pub fn check_out(&self, dir: &Path, branch: &str, commit: &str) -> Result<()> {
         if let Some(other) = self.checkout_of(branch)?
-            && fs::canonicalize(&other)? != fs::canonicalize(dir)?
+            && crate::sys::canonicalize(&other)? != crate::sys::canonicalize(dir)?
         {
             return Err(Error::new(
                 "target_busy",

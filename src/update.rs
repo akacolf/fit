@@ -11,7 +11,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(unix)]
 const INSTALL: &str = include_str!("../install.sh");
+#[cfg(windows)]
+const INSTALL: &str = include_str!("../install.ps1");
 const REPO: &str = env!("CARGO_PKG_REPOSITORY");
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
@@ -34,7 +37,7 @@ pub fn update(check_only: bool) -> Result<Report> {
     }
 
     // Behind a symbolic link, replace the real file.
-    let exe = fs::canonicalize(std::env::current_exe()?)?;
+    let exe = crate::sys::canonicalize(std::env::current_exe()?)?;
     let dir = exe.parent().ok_or_else(|| failed("fit has no directory"))?;
     if let Some((manager, command)) = managed(&exe, &latest) {
         let code = match manager {
@@ -47,14 +50,13 @@ pub fn update(check_only: bool) -> Result<Report> {
         )
         .with(json!({ "command": command, "latest": latest })));
     }
-    if exe.file_name() != Some(OsStr::new("fit")) {
+    if exe.file_name() != Some(OsStr::new(NAME)) {
         return Err(failed(format!(
-            "{} is not named fit, so the update would not replace it",
+            "{} is not named {NAME}, so the update would not replace it",
             exe.display()
         )));
     }
-    let out = Command::new("sh")
-        .args(["-c", INSTALL])
+    let out = installer()?
         .env("FIT_VERSION", &latest)
         .env("FIT_INSTALL_DIR", dir)
         // Whoever did not want agents to be taught does not want it now either.
@@ -114,9 +116,50 @@ fn managed(exe: &Path, latest: &str) -> Option<(&'static str, String)> {
     None
 }
 
+#[cfg(unix)]
+const NAME: &str = "fit";
+#[cfg(windows)]
+const NAME: &str = "fit.exe";
+
+#[cfg(unix)]
+fn installer() -> Result<Command> {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", INSTALL]);
+    Ok(cmd)
+}
+
+#[cfg(windows)]
+fn installer() -> Result<Command> {
+    use std::io::{Seek, Write};
+    // As text for -Command it would have to be quoted. PowerShell reads it from here instead.
+    let path = std::env::temp_dir().join(format!("fit-update-{}.ps1", std::process::id()));
+    let mut script = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)?;
+    // It goes away as soon as nobody reads it any more.
+    std::fs::remove_file(&path)?;
+    script.write_all(INSTALL.as_bytes())?;
+    script.rewind()?;
+    let mut cmd = Command::new("powershell.exe");
+    let run = "$ErrorActionPreference = 'Stop'; [Console]::In.ReadToEnd() | Invoke-Expression";
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+    ])
+    .args(["-Command", run])
+    .stdin(script);
+    Ok(cmd)
+}
+}
+
 /// What to run to get this version.
 pub fn command(latest: &str) -> String {
-    let exe = std::env::current_exe().and_then(fs::canonicalize);
+    let exe = std::env::current_exe().and_then(crate::sys::canonicalize);
     let managed = exe.ok().and_then(|exe| managed(&exe, latest));
     managed.map_or("fit update".into(), |(_, command)| command)
 }
@@ -124,6 +167,8 @@ pub fn command(latest: &str) -> String {
 fn failed(message: impl Into<String>) -> Error {
     Error::new("update_failed", message)
 }
+
+const NOWHERE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
 /// The version that `releases/latest` redirects to.
 pub fn latest() -> Result<String> {
@@ -137,7 +182,7 @@ pub fn latest() -> Result<String> {
             "60",
             "-I",
             "-o",
-            "/dev/null",
+            NOWHERE,
         ])
         .args(["-w", "%{url_effective}", &page])
         .output()

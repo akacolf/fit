@@ -134,12 +134,10 @@ fn get_in_each_others_way(seen: &[Seen], command: &str) -> bool {
 /// How many cores have nothing to do.
 fn free_cores() -> usize {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let mut load = [0_f64];
-    // SAFETY: there is room for the one number that is asked for.
-    if unsafe { libc::getloadavg(load.as_mut_ptr(), 1) } != 1 {
-        return cores;
+    match crate::sys::load() {
+        Some(load) => cores.saturating_sub(load.round() as usize),
+        None => cores,
     }
-    cores.saturating_sub(load[0].round() as usize)
 }
 
 /// A file that is often in conflict and that others are changing.

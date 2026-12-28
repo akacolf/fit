@@ -20,6 +20,9 @@ fn unreachable_remote(e: impl std::fmt::Display) -> Error {
 /// The directory of a remote that is on this computer.
 fn local(url: &str) -> Option<PathBuf> {
     let path = url.strip_prefix("file://").unwrap_or(url);
+    // As in file:///C:/dir.
+    let drive = path.strip_prefix('/').filter(|p| p.get(1..2) == Some(":"));
+    let path = drive.filter(|_| cfg!(windows)).unwrap_or(path);
     let is_dir = !path.contains("://") && Path::new(path).is_dir();
     is_dir.then(|| PathBuf::from(path))
 }
@@ -375,7 +378,7 @@ pub fn clone(
     // Relative to here, and not to the clone.
     let here = cwd.join(url);
     let url = match local(&here.to_string_lossy()) {
-        Some(dir) if !url.contains("://") => std::fs::canonicalize(dir)?.display().to_string(),
+        Some(dir) if !url.contains("://") => git_url(dir)?,
         _ => url.to_string(),
     };
     let depth = depth.map_or(0, |d| i32::try_from(d).unwrap_or(ALL));
@@ -389,6 +392,12 @@ pub fn clone(
         };
     }
     result
+}
+
+/// A repository on this computer, as git writes it down.
+fn git_url(dir: PathBuf) -> std::io::Result<String> {
+    let real = crate::sys::git_path(&crate::sys::canonicalize(dir)?);
+    Ok(String::from_utf8_lossy(&real).into_owned())
 }
 
 /// Remove everything in a directory that was empty before.

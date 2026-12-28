@@ -4,9 +4,9 @@ use crate::error::{Error, Result};
 use crate::git::{oid, pathspecs};
 use crate::names;
 use crate::store::{self, Commit, DiffOptions, Oid, Repository, Tree};
+use crate::sys;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
-use std::ffi::CString;
 
 pub struct Wanted {
     pub limit: usize,
@@ -186,65 +186,43 @@ pub fn describe(repo: &Repository, id: &str) -> Result<serde_json::Value> {
     }))
 }
 
-/// A regular expression as `grep` and git take them, from the system's own library.
-pub struct Pattern(Box<libc::regex_t>);
+/// A regular expression as `grep` and git take them.
+pub struct Pattern(sys::Regex);
 
 impl Pattern {
     pub fn new(text: &str) -> Result<Self> {
-        Self::compile(text, 0)
+        Self::compile(text, false, false)
     }
 
     /// As `grep -E` takes them, where `|`, `+` and `()` need no backslash.
     pub fn extended(text: &str, ignore_case: bool) -> Result<Self> {
-        let case = if ignore_case { libc::REG_ICASE } else { 0 };
-        Self::compile(text, libc::REG_EXTENDED | case)
+        Self::compile(text, true, ignore_case)
     }
 
-    fn compile(text: &str, flags: libc::c_int) -> Result<Self> {
+    fn compile(text: &str, extended: bool, ignore_case: bool) -> Result<Self> {
         let bad = |why: &str| Error::new("bad_arguments", format!("'{text}' {why}"));
-        let pattern = CString::new(text).map_err(|_| bad("contains a zero byte"))?;
-        // SAFETY: `regcomp` fills it in, and it is only used if that worked.
-        unsafe {
-            let mut regex: Box<libc::regex_t> = Box::new(std::mem::zeroed());
-            if libc::regcomp(&mut *regex, pattern.as_ptr(), flags | libc::REG_NOSUB) != 0 {
-                return Err(bad("is not a regular expression"));
-            }
-            Ok(Self(regex))
+        if text.contains('\0') {
+            return Err(bad("contains a zero byte"));
         }
+        let regex = sys::Regex::new(text, extended, ignore_case);
+        regex
+            .map(Self)
+            .ok_or_else(|| bad("is not a regular expression"))
     }
 
     /// Whether `text`, taken as `extended` takes it, finds nothing but itself. No line of a
     /// file that lacks those bytes can then match, which is much faster to see at once.
     pub fn may_match(text: &str, ignore_case: bool, file: &[u8]) -> bool {
         let special = |c: char| r".[]\()*+?{}|^$".contains(c);
-        if ignore_case || text.is_empty() || text.contains(special) {
-            return true;
-        }
-        // SAFETY: both are read for the lengths that are given.
-        !unsafe {
-            libc::memmem(
-                file.as_ptr().cast(),
-                file.len(),
-                text.as_ptr().cast(),
-                text.len(),
-            )
-        }
-        .is_null()
+        ignore_case
+            || text.is_empty()
+            || text.contains(special)
+            || sys::contains(file, text.as_bytes())
     }
 
     pub fn matches(&self, line: &[u8]) -> bool {
-        let Ok(line) = CString::new(line) else {
-            return false; // binary
-        };
-        // SAFETY: both are valid, and no positions are asked for.
-        unsafe { libc::regexec(&*self.0, line.as_ptr(), 0, std::ptr::null_mut(), 0) == 0 }
-    }
-}
-
-impl Drop for Pattern {
-    fn drop(&mut self) {
-        // SAFETY: made by `regcomp`, and freed once.
-        unsafe { libc::regfree(&mut *self.0) }
+        // One with a zero byte is binary.
+        !line.contains(&0) && self.0.matches(line)
     }
 }
 
@@ -346,17 +324,11 @@ fn absolute(text: &str) -> Option<i64> {
             if zone.starts_with('-') { -shift } else { shift }
         }
     };
-    // SAFETY: `timegm` reads and tidies up the value it is given.
-    Some(unsafe { libc::timegm(&mut parts) } - shift)
+    Some(sys::from_utc(&mut parts) - shift)
 }
 
 fn broken_down(time: i64) -> libc::tm {
-    // SAFETY: both point to values of ours.
-    unsafe {
-        let mut parts = std::mem::zeroed();
-        libc::localtime_r(&time, &mut parts);
-        parts
-    }
+    sys::to_local(time)
 }
 
 fn local(mut parts: libc::tm, clock: Option<(i32, i32, i32)>) -> i64 {
@@ -364,8 +336,7 @@ fn local(mut parts: libc::tm, clock: Option<(i32, i32, i32)>) -> i64 {
         (parts.tm_hour, parts.tm_min, parts.tm_sec) = clock;
     }
     parts.tm_isdst = -1; // find out
-    // SAFETY: `mktime` reads and tidies up the value it is given.
-    unsafe { libc::mktime(&mut parts) }
+    sys::from_local(&mut parts)
 }
 
 #[cfg(test)]

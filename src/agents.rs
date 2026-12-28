@@ -197,7 +197,7 @@ fn edit(path: &Path, change: impl Fn(&str) -> String) -> Result<bool> {
         return Ok(false);
     }
     // Often a link into a repository with someone's settings: keep the link.
-    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = crate::sys::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if new.is_empty() {
         fs::remove_file(&path)?;
     } else {
@@ -264,8 +264,7 @@ impl State {
 }
 
 fn home() -> Result<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
+    crate::sys::home()
         .map(PathBuf::from)
         .ok_or_else(|| Error::new("no_home", "HOME is not set, so fit cannot find your agents"))
 }

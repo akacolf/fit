@@ -1,5 +1,7 @@
 //! Looking around where `.git` cannot be written, as in the sandboxes of some agents.
 
+#![cfg(unix)] // what a sandbox forbids is made with the permissions of Unix
+
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;

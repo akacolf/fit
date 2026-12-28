@@ -43,6 +43,7 @@ mod sign;
 mod signoff;
 mod sparse;
 mod store;
+mod sys;
 mod tags;
 mod transport;
 mod tree;
@@ -72,6 +73,7 @@ use std::time::Duration;
 #[derive(Parser)]
 #[command(
     name = "fit",
+    bin_name = "fit",
     version,
     after_help = "\
 Agents: run `fit guide` first. It says how to work with fit, and what to use instead of git.
@@ -353,7 +355,8 @@ enum Cmd {
         /// Compare with this commit instead of the base; or the name of a workspace, to see
         /// what it changed
         from: Option<String>,
-        /// Compare up to this commit instead of the files as they are now
+        /// Compare up to this commit, or the files of this workspace, instead of the files as
+        /// they are now
         to: Option<String>,
         #[command(flatten)]
         place: Place,
@@ -369,7 +372,8 @@ enum Cmd {
     },
     /// List the commits of a branch, or of a range such as v1..main
     History {
-        /// [default: the branch you are on or land on]
+        /// The name of a workspace stands for the branch it lands on [default: the branch you
+        /// are on or land on]
         range: Option<String>,
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
@@ -1029,12 +1033,9 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             stat,
             all,
         } => {
-            // A commit goes first: a workspace is often called like its branch.
             if let (Some(name), None, None, false) =
                 (&from, &to, &place.target.workspace, place.main)
-                && repo.git_here().commit_id(name).is_err()
-                // A range such as a..b is not even a valid name, which `diff` explains.
-                && matches!(repo.find(name), Ok(Some(_)))
+                && repo.instead_of_commit(name)?.is_some()
             {
                 place.target.workspace = from.take();
             }
@@ -1393,6 +1394,20 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
 }
 
 fn main() -> ExitCode {
+    // Windows gives the first thread much less room than other systems do, and less than the
+    // many commands need to be read.
+    #[cfg(windows)]
+    return std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(fit)
+        .map(|thread| thread.join())
+        .unwrap_or_else(|e| panic!("could not start: {e}"))
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    #[cfg(not(windows))]
+    fit()
+}
+
+fn fit() -> ExitCode {
     for var in git::REDIRECTING_VARS {
         // SAFETY: no other thread is running yet.
         unsafe { std::env::remove_var(var) };

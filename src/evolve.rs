@@ -366,7 +366,7 @@ pub fn evolve(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
     let others: Vec<PathBuf> = args
         .others
         .iter()
-        .map(|dir| fs::canonicalize(cwd.join(dir)))
+        .map(|dir| crate::sys::canonicalize(cwd.join(dir)))
         .collect::<std::io::Result<_>>()?;
     let since = now().saturating_sub(DAYS * 86400);
     let mut seen = retro::occasions(retro::records(repo, &others)?);

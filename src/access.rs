@@ -9,7 +9,6 @@ use crate::error::{Error, Result};
 use serde_json::json;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -182,7 +181,7 @@ fn make_private() -> Result<PathBuf> {
     let mut n = 0;
     loop {
         let dir = base.join(format!("fit-look-{pid}-{n}"));
-        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        match crate::sys::private_dir(&dir) {
             Ok(()) => {
                 fs::create_dir(dir.join("objects"))?;
                 return Ok(dir);

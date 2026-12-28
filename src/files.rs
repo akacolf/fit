@@ -14,12 +14,11 @@ use crate::sparse::Sparse;
 use crate::store::{
     self, Delta, DiffOptions, Index, IndexEntry, IndexTime, ObjectType, Oid, Repository, Tree,
 };
+use crate::sys::{self, MetadataExt, OsStrExt};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -115,10 +114,11 @@ fn unchanged(repo: &Repository, top: &Path, entry: &IndexEntry, stamp: (i32, u32
         Err(e) => return Err(e.into()),
     };
     let kind = match entry.mode {
-        LINK => meta.is_symlink(),
+        // Without links, a file says where it would lead.
+        LINK => meta.is_symlink() || (meta.is_file() && !sys::has_links(repo)),
         // What is inside is the business of that repository.
         MODULE => return Ok(meta.is_dir()),
-        mode => meta.is_file() && (mode == 0o100755) == (meta.mode() & 0o100 != 0),
+        mode => meta.is_file() && sys::runs_as(mode == 0o100755, &meta),
     };
     if !kind {
         return Ok(false);
@@ -144,7 +144,7 @@ fn id_on_disk(repo: &Repository, full: &Path, path: &[u8]) -> Result<Oid> {
         let format = repo.object_format();
         return Ok(Oid::hash_object_ext(
             ObjectType::Blob,
-            target.as_os_str().as_bytes(),
+            &sys::git_path(&target),
             format,
         )?);
     }
@@ -158,7 +158,7 @@ fn id_on_disk(repo: &Repository, full: &Path, path: &[u8]) -> Result<Oid> {
         ) -> std::ffi::c_int;
     }
     let bad = |_| Error::new("io", "a path contains a zero byte");
-    let full = CString::new(full.as_os_str().as_bytes()).map_err(bad)?;
+    let full = CString::new(sys::git_path(full)).map_err(bad)?;
     let path = CString::new(path).map_err(bad)?;
     // SAFETY: an id of all zeros is valid, and the strings outlive the call.
     unsafe {
@@ -488,8 +488,8 @@ fn check_free(
                     continue;
                 }
                 let inner = inner.strip_prefix(top).unwrap_or(&inner);
-                if !goes(inner.as_os_str().as_bytes()) {
-                    return Err(in_the_way(inner.as_os_str().as_bytes()));
+                if !goes(&sys::git_path(inner)) {
+                    return Err(in_the_way(&sys::git_path(inner)));
                 }
             }
         }
@@ -506,6 +506,15 @@ fn check_free(
 fn check_names<'a>(repo: &Repository, all: impl Iterator<Item = &'a IndexEntry>) -> Result<()> {
     let mut scratch = Index::new_ext(repo.object_format())?;
     for entry in all {
+        if !sys::can_name(&entry.path) {
+            return Err(Error::new(
+                "impossible_name",
+                format!(
+                    "nothing was changed: this system cannot have a file called {}",
+                    names::shown(&entry.path)
+                ),
+            ));
+        }
         scratch.add(&new_entry(entry.path.clone(), entry.id, entry.mode))?;
     }
     Ok(())
@@ -517,7 +526,7 @@ pub fn remove_file(top: &Path, path: &Path) -> Result<()> {
     match fs::symlink_metadata(&full) {
         // A submodule. Git leaves its files, too.
         Ok(meta) if meta.is_dir() => drop(fs::remove_dir(&full)),
-        Ok(_) => fs::remove_file(&full)?,
+        Ok(meta) => sys::remove(&full, &meta)?,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
         Err(e) => return Err(e.into()),
     }
@@ -620,19 +629,17 @@ fn write_one(repo: &Repository, top: &Path, entry: &IndexEntry) -> Result<IndexE
     match fs::symlink_metadata(&full) {
         // Only empty directories can be left by now.
         Ok(meta) if meta.is_dir() => remove_empty(&full)?,
-        Ok(_) => fs::remove_file(&full)?,
+        Ok(meta) => sys::remove(&full, &meta)?,
         Err(_) => {}
     }
-    if entry.mode == LINK {
-        std::os::unix::fs::symlink(OsStr::from_bytes(blob.content()), &full)?;
+    if entry.mode == LINK && sys::has_links(repo) {
+        sys::symlink(blob.content(), &full)?;
         return Ok(index_entry(entry, &fs::symlink_metadata(&full)?));
     }
     // `create_new` also refuses to follow a link that someone puts there now.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(if entry.mode == 0o100755 { 0o777 } else { 0o666 })
-        .open(&full)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = sys::runnable(&mut options, entry.mode == 0o100755).open(&full)?;
     file.write_all(made.as_deref().unwrap_or(blob.content()))?;
     Ok(index_entry(entry, &file.metadata()?))
 }
@@ -647,7 +654,7 @@ fn make_parents(top: &Path, path: &Path) -> Result<()> {
         at.push(part);
         match fs::symlink_metadata(&at) {
             Ok(meta) if meta.is_dir() => continue,
-            Ok(_) => fs::remove_file(&at)?,
+            Ok(meta) => sys::remove(&at, &meta)?,
             Err(_) => {}
         }
         match fs::create_dir(&at) {

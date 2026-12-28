@@ -12,12 +12,12 @@ use crate::crash::may_fail;
 use crate::error::Result;
 use crate::git::{Git, index_entry};
 use crate::store::{self, IndexEntry, Repository};
+use crate::sys::MetadataExt;
+use crate::sys::OsStrExt;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Below this many files, looking for directories to clone costs more than it saves.
@@ -203,7 +203,7 @@ fn same(entry: &IndexEntry, found: &Metadata, original: bool) -> bool {
     let now = index_entry(entry, found);
     let kind = match entry.mode {
         0o120000 => found.file_type().is_symlink(),
-        mode => found.is_file() && (mode == 0o100755) == (found.mode() & 0o100 != 0),
+        mode => found.is_file() && crate::sys::runs_as(mode == 0o100755, found),
     };
     kind && now.mtime == entry.mtime
         && now.file_size == entry.file_size

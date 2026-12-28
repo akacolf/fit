@@ -1,5 +1,7 @@
 //! End-to-end tests: real git repositories, driven through the fit binary.
 
+mod os;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -294,6 +296,7 @@ fn land_refuses_to_overwrite_local_edits() {
     assert_eq!(git(&s.repo, &["rev-list", "--count", "main"]), "1");
 }
 
+#[cfg(unix)]
 #[test]
 fn landing_never_reaches_through_a_link() {
     let s = Sandbox::new();
@@ -308,7 +311,7 @@ fn landing_never_reaches_through_a_link() {
     // Someone moves the directory away and puts a link in its place.
     let away = s.repo.with_file_name("away");
     fs::rename(s.repo.join("lib"), &away).unwrap();
-    std::os::unix::fs::symlink(&away, s.repo.join("lib")).unwrap();
+    os::symlink(&away, s.repo.join("lib")).unwrap();
     for change in ["delete", "write"] {
         match change {
             "delete" => fs::remove_file(ws.join("lib/gone.txt")).unwrap(),
@@ -425,7 +428,6 @@ fn names_are_checked() {
 /// Have new workspaces called `slow` wait, after their files are written, for the file that
 /// is returned.
 fn slow_spawns(s: &Sandbox) -> (PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let (begun, go) = (s.repo.with_file_name("begun"), s.repo.with_file_name("go"));
     let hook = s.repo.join(".git/hooks/post-checkout");
     let text = format!(
@@ -435,7 +437,7 @@ fn slow_spawns(s: &Sandbox) -> (PathBuf, PathBuf) {
     );
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(&hook, text).unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    os::make_runnable(&hook);
     (begun, go)
 }
 
@@ -567,9 +569,9 @@ fn many_agents_can_land_at_once() {
     }
 }
 
+#[cfg(unix)]
 /// The PATH with a `git` in front that leaves a trace and fails.
 fn without_git(s: &Sandbox) -> (std::ffi::OsString, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let (dir, called) = (
         s.repo.with_file_name("bin"),
         s.repo.with_file_name("called"),
@@ -581,12 +583,13 @@ fn without_git(s: &Sandbox) -> (std::ffi::OsString, PathBuf) {
         called.display()
     );
     fs::write(&git, script).unwrap();
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    os::make_runnable(&git);
     let old = std::env::var_os("PATH").unwrap();
     let all = std::iter::once(dir).chain(std::env::split_paths(&old));
     (std::env::join_paths(all).unwrap(), called)
 }
 
+#[cfg(unix)]
 #[test]
 fn no_git_is_needed() {
     let s = Sandbox::new();
@@ -869,6 +872,7 @@ fn edits_right_after_spawn_are_noticed() {
     assert_eq!(overlaps["overlaps"].as_array().unwrap().len(), 10);
 }
 
+#[cfg(unix)]
 #[test]
 fn git_and_fit_agree_on_checkpoints() {
     let s = Sandbox::new();
@@ -876,10 +880,10 @@ fn git_and_fit_agree_on_checkpoints() {
     fs::create_dir_all(ws.join("deep/er")).unwrap();
     write(&ws, "deep/er/ü.txt", "x");
     fs::remove_file(ws.join("a.txt")).unwrap();
-    std::os::unix::fs::symlink("deep", ws.join("link")).unwrap();
+    os::symlink("deep", ws.join("link")).unwrap();
     // A file that becomes a link is one changed file, not two.
     fs::remove_file(ws.join("b.txt")).unwrap();
-    std::os::unix::fs::symlink("deep", ws.join("b.txt")).unwrap();
+    os::symlink("deep", ws.join("b.txt")).unwrap();
     let made = fit(&ws, &["checkpoint"]);
     let tree = made["checkpoint"]["tree"].as_str().unwrap();
     git(&ws, &["add", "-A"]);
@@ -894,14 +898,13 @@ fn git_and_fit_agree_on_checkpoints() {
 
 #[test]
 fn ref_hooks_still_run() {
-    use std::os::unix::fs::PermissionsExt;
     let s = Sandbox::new();
     let ws = s.spawn("one");
     let log = s.repo.with_file_name("hook.log");
     let hook = s.repo.join(".git/hooks/reference-transaction");
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(&hook, format!("#!/bin/sh\ncat >> '{}'\n", log.display())).unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    os::make_runnable(&hook);
     write(&ws, "x.txt", "x");
     fit(&ws, &["checkpoint"]);
     assert!(fs::read_to_string(log).unwrap().contains("refs/fit/ws/one"));
@@ -1113,11 +1116,16 @@ fn what_outlives_the_time_limit_is_reported() {
     ];
     let e = fit_err(&ws, &args, "verify_failed");
     assert_eq!(e["error"]["details"]["timed_out"], true);
-    assert_eq!(e["error"]["details"]["left_running"], true);
+    // Windows knows it all the same, and has stopped it.
+    assert_eq!(e["error"]["details"]["left_running"], !cfg!(windows));
+    if cfg!(windows) {
+        return;
+    }
     let message = e["error"]["message"].as_str().unwrap();
     assert!(message.ends_with("is still running"), "{message}");
 }
 
+#[cfg(unix)]
 #[test]
 fn land_verify_stops_commands_that_hang() {
     let s = Sandbox::new();
@@ -1343,7 +1351,13 @@ fn a_killed_landing_does_not_block_the_queue() {
     assert_eq!(git(&s.repo, &["rev-list", "--count", "main"]), "2");
     assert_eq!(queued(&s), 0);
     let left = fs::read_dir(s.repo.with_file_name("proj.fit")).unwrap();
-    assert_eq!(left.count(), 3, "two workspaces and one checkout for tests");
+    // On Windows, the test that still runs keeps the empty directory it is in.
+    let kept = usize::from(cfg!(windows));
+    let left = left.count();
+    assert!(
+        (3..=3 + kept).contains(&left),
+        "two workspaces and one checkout for tests: {left}"
+    );
     fit(&one, &["land", "-m", "1", "--verify", "true"]);
 }
 
@@ -2040,7 +2054,9 @@ fn many_failures_in_a_row_do_not_use_up_the_good_change() {
 fn why_handles_unusual_file_names() {
     let s = Sandbox::new();
     let ws = s.spawn("one");
-    let names = ["café.txt", "tab\there.txt", "quo\"te\\.txt", "a b.txt"];
+    let names = ["café.txt", "a b.txt", "tab\there.txt", "quo\"te\\.txt"];
+    // Windows cannot have the others.
+    let names = &names[..if cfg!(windows) { 2 } else { 4 }];
     for name in names {
         write(&ws, name, "line\n");
     }
@@ -2857,12 +2873,11 @@ fn settings_are_read_the_way_git_does() {
 
 #[test]
 fn a_push_refused_by_a_hook_says_so() {
-    use std::os::unix::fs::PermissionsExt;
     let (s, hub, _) = Sandbox::shared();
     let hook = hub.join("hooks/pre-receive");
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(&hook, "#!/bin/sh\necho no pushing on fridays >&2\nexit 1\n").unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    os::make_runnable(&hook);
     commit(&s.repo, "n.txt", "n");
     let json = fit_err(&s.repo, &["push"], "push_rejected");
     let message = json["error"]["message"].as_str().unwrap();
@@ -3201,6 +3216,7 @@ fn files_with_a_new_time_are_not_read_again() {
     fit_err(&ws, &sneaky, "changed_during_verify");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_hook_that_edits_the_test_checkout_is_noticed() {
     let s = Sandbox::new();
@@ -3211,7 +3227,7 @@ fn a_hook_that_edits_the_test_checkout_is_noticed() {
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
     // Of the same size, so that only the time tells.
     fs::write(&hook, "#!/bin/sh\necho X > b.txt\n").unwrap();
-    fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    os::make_runnable(&hook);
     // Several times, as it depends on when exactly the hook runs.
     for _ in 0..5 {
         let args = ["land", "-m", "n", "--verify", "grep -q X b.txt"];
@@ -3232,8 +3248,8 @@ impl Sandbox {
                 write(&dir, &format!("{i}"), &format!("{d} {i}\n"));
             }
         }
-        let link = |dir: &Path| std::os::unix::fs::symlink("../../a.txt", dir.join("link"));
-        link(&s.repo.join("d0/e0")).unwrap();
+        #[cfg(unix)]
+        os::symlink("../../a.txt", s.repo.join("d0/e0/link")).unwrap();
         git(&s.repo, &["add", "."]);
         git(&s.repo, &["update-index", "--chmod=+x", "d0/e0/1"]);
         git(&s.repo, &["commit", "-q", "-m", "many"]);
@@ -3364,7 +3380,7 @@ fn cloned_workspaces_hold_exactly_the_commit() {
         format!("#!/bin/sh\necho \"$2 $3\" >> '{}'\n", ran.display()),
     )
     .unwrap();
-    fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    os::make_runnable(&hook);
 
     let exact = |ws: &Path| {
         assert_eq!(forgotten(ws), "");
@@ -3383,7 +3399,10 @@ fn cloned_workspaces_hold_exactly_the_commit() {
             .arg("write-tree")
             .output();
         let tree = String::from_utf8(tree.unwrap().stdout).unwrap();
-        assert_eq!(tree.trim(), git(&s.repo, &["rev-parse", "main^{tree}"]));
+        // On Windows, files do not say which of them can be run.
+        if cfg!(unix) {
+            assert_eq!(tree.trim(), git(&s.repo, &["rev-parse", "main^{tree}"]));
+        }
         assert_eq!(fit(ws, &["checkpoint"])["created"], false);
     };
     let can_clone = cfg!(target_os = "macos");
@@ -4113,6 +4132,50 @@ fn status_diff_and_log_take_the_name_of_a_workspace() {
         assert!(err.starts_with("error[unknown_option]: "), "{err}");
         assert!(err.contains("for commits: fit history"), "{err}");
     }
+}
+
+#[test]
+fn history_and_both_sides_of_diff_take_the_name_of_a_workspace() {
+    let s = Sandbox::new();
+    fit(&s.repo, &["branch", "topic"]);
+    let out = fit(&s.repo, &["spawn", "one", "--onto", "topic"]);
+    let one = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    write(&one, "one.txt", "1\n");
+    fit(&one, &["land", "-m", "Add one"]);
+    let two = s.spawn("two");
+    write(&two, "two.txt", "2\n");
+
+    // The same as inside of it.
+    let of = |range: &str| fit(&s.repo, &["history", range])["commits"].clone();
+    assert_eq!(of("one"), fit(&one, &["history"])["commits"]);
+    assert_eq!(of("one")[0]["message"], "Add one");
+    for range in ["main..one", "two..one", "main...one"] {
+        assert_eq!(of(range).as_array().unwrap().len(), 1, "{range}");
+    }
+    assert_eq!(of("one..main"), json!([]));
+    let (_, out, _) = plain(&s.repo, &["history", "one"]);
+    assert!(out.contains("one lands on topic"), "{out}");
+    assert!(out.contains("fit log one"), "{out}");
+    fit_err(&s.repo, &["history", "nope"], "unknown_revision");
+    fit_err(&s.repo, &["history", "main..nope"], "unknown_revision");
+
+    // Files that were never saved count too.
+    write(&one, "new.txt", "new\n");
+    let whole = fit(&s.repo, &["diff", "main", "-w", "one"]);
+    assert_eq!(whole["files"], json!(["new.txt", "one.txt"]));
+    assert_eq!(fit(&s.repo, &["diff", "main", "one"]), whole);
+    let files = |from, to| fit(&s.repo, &["diff", from, to])["files"].clone();
+    assert_eq!(files("one", "main"), json!(["new.txt", "one.txt"]));
+    assert_eq!(
+        files("one", "two"),
+        json!(["new.txt", "one.txt", "two.txt"])
+    );
+    fit_err(&s.repo, &["diff", "main", "nope"], "unknown_revision");
+
+    // A branch of that name goes first.
+    fit(&s.repo, &["branch", "two"]);
+    assert_eq!(files("main", "two"), json!([]));
+    assert!(fit(&s.repo, &["history", "two"])["workspaces"].is_null());
 }
 
 #[test]

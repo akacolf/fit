@@ -2,6 +2,8 @@
 //!
 //! Whatever is in them, fit has to work, or say what is wrong and change nothing.
 
+#![cfg(unix)] // names that are not text, and links
+
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};

@@ -9,6 +9,7 @@ on:
       - .github/workflows/release.yml
       - .github/scripts/**
       - install.sh
+      - install.ps1
       - Cargo.toml
 
 permissions:
@@ -28,10 +29,21 @@ jobs:
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-musl }
           - { os: macos-latest, target: aarch64-apple-darwin }
           - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     env:
       TARGET: ${{ matrix.target }}
     steps:
+      # The tests compare files byte by byte.
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      # Without this, fit.exe needs a library that not every Windows has.
+      - if: runner.os == 'Windows'
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - run: rustup update stable && rustup default stable && rustup target add "$TARGET"
       - name: Read the version, and check that a tag matches it
@@ -50,13 +62,20 @@ jobs:
       - run: |
           name="fit-$TAG-$TARGET"
           mkdir "$name"
-          cp "target/$TARGET/release/fit" README.md LICENSE "$name"
-          tar -czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          case "$TARGET" in
+              *windows*) cp "target/$TARGET/release/fit.exe" README.md LICENSE "$name"
+                  file="$name.zip"; 7z a "$file" "$name" ;;
+              *) cp "target/$TARGET/release/fit" README.md LICENSE "$name"
+                  file="$name.tar.gz"; tar -czf "$file" "$name" ;;
+          esac
+          # Windows has only the second, and marks the name with a star without --text.
+          if command -v shasum > /dev/null; then shasum -a 256 "$file"; else sha256sum --text "$file"; fi > "$file.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: fit-*.tar.gz*
+          path: |
+            fit-*.tar.gz*
+            fit-*.zip*
           if-no-files-found: error
 
   check:
@@ -177,9 +196,31 @@ jobs:
           winget validate --manifest all/manifests/winget --disable-interactivity
           if ($LASTEXITCODE -ne 0) { throw 'winget does not take the manifest' }
 
+  check-windows:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+        # What comes with Windows, and the newer one.
+        shell: [powershell, pwsh]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - if: matrix.shell == 'powershell'
+        shell: powershell
+        run: .github/scripts/check-install.ps1 dist
+      - if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: .github/scripts/check-install.ps1 dist
+
   publish:
     if: github.ref_type == 'tag'
-    needs: [check, check-packages]
+    needs: [check, check-windows, check-packages]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -190,7 +231,7 @@ jobs:
           path: dist
           merge-multiple: true
       - run: rm -r dist/winget # also there as winget.tar.gz
-      - run: gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "docs/releases/$TAG.md" dist/* install.sh
+      - run: gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "docs/releases/$TAG.md" dist/* install.sh install.ps1
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}

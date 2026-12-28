@@ -3,6 +3,7 @@
 use crate::error::{Error, Result};
 use crate::git::text;
 use crate::store::Repository;
+use crate::{names, sys};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -15,7 +16,6 @@ pub fn find(repo: &Repository, name: &str) -> Option<PathBuf> {
 
 /// The same, where a relative `core.hooksPath` begins at `start`.
 fn find_from(repo: &Repository, name: &str, start: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     let configured = repo
         .config()
         .and_then(|c| c.get_path("core.hookspath"))
@@ -26,7 +26,7 @@ fn find_from(repo: &Repository, name: &str, start: &Path) -> Option<PathBuf> {
     };
     let hook = dir.join(name);
     let meta = std::fs::metadata(&hook).ok()?;
-    (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(hook)
+    sys::is_hook(&meta).then_some(hook)
 }
 
 /// Where hooks run: the top of the working tree, or the repository if it has none.
@@ -89,7 +89,7 @@ impl Proposal<'_> {
     pub fn check(&self, repo: &Repository, message: &str) -> Result<String> {
         let file = repo.path().join("COMMIT_EDITMSG");
         fs::write(&file, format!("{}\n", message.trim_end()))?;
-        let path = file.to_string_lossy().into_owned();
+        let path = names::shown(&sys::git_path(&file));
         let args: [&[&str]; 3] = [&[], &[&path, "message"], &[&path]];
         for (name, args) in BEFORE_COMMIT.into_iter().zip(args) {
             let Some(hook) = self.find(repo, name) else {
@@ -133,16 +133,7 @@ fn call(
             })
             .spawn()
     };
-    let mut child = match start(Command::new(hook)) {
-        // A script without a first line that says what runs it.
-        Err(e) if e.raw_os_error() == Some(libc::ENOEXEC) => {
-            let mut shell = Command::new("sh");
-            shell.arg(hook);
-            start(shell)
-        }
-        other => other,
-    }
-    .map_err(|e| {
+    let mut child = sys::start_hook(hook, start).map_err(|e| {
         let why = format!("could not run the hook {}: {e}", hook.display());
         Error::new("hook_failed", why)
     })?;

@@ -11,7 +11,6 @@ use crate::store::{
 };
 use std::fs::{File, OpenOptions};
 use std::io::{Error as IoError, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -148,7 +147,8 @@ impl Site {
             ("sslKey", "key"),
         ] {
             if let Some(value) = setting(ours).pop().filter(|v| !v.is_empty()) {
-                let home = std::env::var("HOME").unwrap_or_default();
+                let home = crate::sys::home().unwrap_or_default();
+                let home = home.display();
                 let value = match value.strip_prefix("~/") {
                     Some(rest) => format!("{home}/{rest}"),
                     None => value,
@@ -279,11 +279,8 @@ impl Spool {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let n = COUNT.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("fit-send-{}-{n}", std::process::id()));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
+        let file =
+            crate::sys::private(OpenOptions::new().write(true).create_new(true)).open(&path)?;
         Ok(Self { file, path })
     }
 }
@@ -436,23 +433,23 @@ impl Ssh {
         Self { git: Git::at(dir) }
     }
 
-    fn command(&self) -> Command {
+    fn command(&self) -> std::io::Result<Command> {
         let own = std::env::var("GIT_SSH_COMMAND")
             .ok()
             .or_else(|| self.git.config("core.sshCommand").ok().flatten());
         if let Some(own) = own {
             // It can have arguments, quoted for a shell.
-            let mut cmd = Command::new("sh");
+            let mut cmd = crate::sys::sh()?;
             cmd.args(["-c", &format!("{own} \"$@\""), "ssh"]);
-            return cmd;
+            return Ok(cmd);
         }
         if let Some(program) = std::env::var_os("GIT_SSH") {
-            return Command::new(program);
+            return Ok(Command::new(program));
         }
         let mut cmd = Command::new("ssh");
         // Nobody is there to give a passphrase, or to say whether a new host is right.
         cmd.arg("-oBatchMode=yes");
-        cmd
+        Ok(cmd)
     }
 }
 
@@ -466,6 +463,7 @@ impl SmartSubtransport for Ssh {
             ssh_target(url).ok_or_else(|| failed(format!("'{url}' is not a usable address")))?;
         let mut child = self
             .command()
+            .map_err(|e| failed(e.to_string()))?
             .args(args)
             .arg(format!("{name} '{}'", path.replace('\'', "'\\''")))
             .stdin(Stdio::piped())

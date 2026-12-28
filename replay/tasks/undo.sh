@@ -13,4 +13,7 @@ solve() {
 print(next(c["id"] for c in json.load(sys.stdin)["checkpoints"] if c.get("message") == "works"))')
   fit undo --to "$id"
 }
+solve_git() {
+  cd "$(ws app)" && git reset -q --hard "$(git log --format=%h --grep='^works$')" && git clean -fdq
+}
 check() { cd "$(ws app)" && test "$(cat app.txt)" = one && test "$(cat b.txt)" = b && test -f a.txt && test "$(commits main)" = 1; }

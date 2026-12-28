@@ -5,4 +5,7 @@ setup() {
   for w in done1 done2; do fit land -w $w -m "Add $w"; done
 }
 solve() { fit drop -w done1 && fit drop -w done2; }
+solve_git() {
+  for w in done1 done2; do git worktree remove "$(ws $w)" && git branch -qd $w; done
+}
 check() { test ! -e "$(ws done1)" && test ! -e "$(ws done2)" && test "$(cat "$(ws open)/open.txt")" = open; }

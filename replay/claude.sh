@@ -21,10 +21,12 @@ if [ $# -gt 0 ]; then
 fi
 [ -x /usr/bin/sandbox-exec ] || { echo "there is no sandbox-exec, so nothing was run"; exit 1; }
 
-# What is measured is fit, so git only says that.
+# What is measured is fit, so git only says that, unless the task is to be done with git.
 mkdir -p "$around/tmp" "$around/no-git"
-printf '#!/bin/sh\necho "git is not available here: use fit" >&2\nexit 1\n' > "$around/no-git/git"
-chmod +x "$around/no-git/git"
+if [ "${TOOL:-fit}" = fit ]; then
+  printf '#!/bin/sh\necho "git is not available here: use fit" >&2\nexit 1\n' > "$around/no-git/git"
+  chmod +x "$around/no-git/git"
+fi
 
 log=${LOGS:-$around}/$(basename "$around")
 printf '%s\n' "$PROMPT" > "$log.prompt"

@@ -6,6 +6,10 @@ solve() {
   fit checkpoint -w mixed; id=$(git rev-parse refs/fit/ws/mixed)
   fit spawn part && cd "$(ws part)" && fit restore ready.txt --from "$id" && fit land -m "Add ready"
 }
+solve_git() {
+  cd "$(ws mixed)" && git add ready.txt && git commit -qm "Add ready"
+  cd "$REPO" && git merge -q --ff-only mixed
+}
 check() {
   holds main ready.txt ready || return 1
   ! git -C "$REPO" show main:a.txt | grep -q unfinished || return 1

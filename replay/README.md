@@ -25,11 +25,29 @@ not fit's. Results are only comparable if the agent, its model and its permissio
 
 On a busy computer, use `--jobs 1`, and `--only <task>` for a few of the tasks.
 
+## With git instead
+
+```sh
+replay/replay.py run --with git --json git.json --agent replay/claude.sh
+replay/replay.py run --json fit.json --agent replay/claude.sh
+replay/replay.py compare git.json fit.json
+```
+
+This has the same agent do the same tasks with git, and `compare` then shows both next to each other:
+what was done, commands, errors, time, and turns and dollars if the agent reports them.
+
+- A workspace is a git worktree with a branch of its own, and a checkpoint is a commit there. The
+  agent is told so, and has no fit. With fit, it has no git.
+- What is asked and what counts as done are the same. `claim` and `land-two` are left out: git has
+  nothing like the first, and the second counts commits in a way that an ordinary merge does not meet.
+- Failed commands are those that end with an error, as with `git diff --quiet` if there are changes.
+- Models know git from countless examples, and fit only from its help. That is part of what is measured.
+
 ## How it judges
 
 - A task is done if the repository is in the right state afterwards. How it got there does not
   matter. The state is looked at with git, not with fit, wherever git can see it.
-- `check` runs in CI. It does every task with the solution that comes with it, and makes sure that
+- `check` runs in CI, with fit and with git. It does every task with the solution that comes with it, and makes sure that
   the task does not count as done before that.
 - Commands and errors are counted from [what fit remembers](../README.md#what-fit-remembers), so
   a fit that keeps no such record shows none.

@@ -6,4 +6,8 @@ setup() {
   fit spawn fix; put "$(ws fix)/state.txt" raedy; put "$(ws fix)/fix.txt" fix
 }
 solve() { cd "$(ws fix)" && put state.txt ready && fit land -m "Fix" --verify "sh test.sh"; }
+solve_git() {
+  cd "$(ws fix)" && put state.txt ready && sh test.sh && git add -A && git commit -qm "Fix"
+  cd "$REPO" && git merge -q --ff-only fix
+}
 check() { holds main fix.txt fix && holds main state.txt ready && holds main test.sh 'grep -qx ready state.txt'; }

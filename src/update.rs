@@ -155,7 +155,6 @@ fn installer() -> Result<Command> {
     .stdin(script);
     Ok(cmd)
 }
-}
 
 /// What to run to get this version.
 pub fn command(latest: &str) -> String {

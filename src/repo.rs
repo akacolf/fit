@@ -271,13 +271,20 @@ impl Repo {
     pub fn discover(cwd: &Path) -> Result<Self> {
         let r = Git::at(cwd).open()?;
         let not_a_repo = || Error::new("not_a_repo", "not inside a git working tree");
-        let top = crate::sys::canonicalize(r.workdir().ok_or_else(not_a_repo)?)?;
+        // To follow all links in a path takes a while, and what is above a path without any has
+        // none either.
+        let cwd = crate::sys::canonicalize(cwd)?;
+        let real = |path: &Path, below: &Path| match cfg!(unix) && below.starts_with(path) {
+            true => Ok(path.components().collect()),
+            false => crate::sys::canonicalize(path),
+        };
+        let top = real(r.workdir().ok_or_else(not_a_repo)?, &cwd)?;
         // Inside .git there is no working tree.
-        if crate::sys::canonicalize(cwd)?.starts_with(crate::sys::canonicalize(r.path())?) {
+        if cwd.starts_with(crate::sys::canonicalize(r.path())?) {
             return Err(not_a_repo());
         }
         let common = crate::sys::canonicalize(r.commondir())?;
-        let root = crate::sys::canonicalize(worktree::main_of(&r)?)?;
+        let root = real(&worktree::main_of(&r)?, &common)?;
         let state = access::state(common.join("fit"))?;
         // The repository that was opened to find all this serves for what follows.
         let (git, elsewhere) = if access::scratch().is_some() {
@@ -895,7 +902,8 @@ impl Repo {
         if !ws.only.is_empty() || saved != self.index_stamp(&ws.name) {
             return None;
         }
-        let format = self.git.with(|r| Ok(r.object_format())).ok()?;
+        // All working trees have the same, and the one we are in is open already.
+        let format = self.git_here().with(|r| Ok(r.object_format())).ok()?;
         IndexFile::read(&self.index_file(&ws.name), format)
     }
 

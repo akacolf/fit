@@ -707,7 +707,8 @@ struct Known<'a, T> {
 impl<T> Known<'_, T> {
     fn new() -> Self {
         Self {
-            files: Vec::new(),
+            // Mostly enough, so that it need not grow again and again.
+            files: Vec::with_capacity(32),
             dirs: HashSet::new(),
         }
     }

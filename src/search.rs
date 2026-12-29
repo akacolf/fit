@@ -48,7 +48,7 @@ fn names_in(repo: &Repo, ws: &Workspace) -> Result<(Option<IndexFile>, String)> 
 fn as_text(index: &IndexFile) -> Option<String> {
     // Once, as it can be long, and to make it longer again and again takes more than the rest.
     let length = index.entries().map(|entry| entry.path.len() + 1).sum();
-    let mut text = String::with_capacity(length);
+    let mut text = Vec::with_capacity(length);
     let mut last: &[u8] = b"";
     for entry in index.entries() {
         if entry.path <= last || entry.path[0] == b'"' {
@@ -56,11 +56,13 @@ fn as_text(index: &IndexFile) -> Option<String> {
         }
         last = entry.path;
         if entry.mode != 0o160000 {
-            text.push_str(std::str::from_utf8(entry.path).ok()?);
-            text.push('\n');
+            text.extend_from_slice(entry.path);
+            text.push(b'\n');
         }
     }
-    Some(text)
+    // All at once, which is much faster. No name can end in the middle of a letter and be
+    // text together with the line break after it.
+    String::from_utf8(text).ok()
 }
 
 /// The files at `paths`: those here that are not ignored, or those of a commit.

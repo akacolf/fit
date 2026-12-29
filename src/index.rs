@@ -10,9 +10,9 @@
 
 use crate::error::Result;
 use crate::files::{self, Look, Noted, Suspects};
-use crate::git::SKIP_WORKTREE;
+use crate::git::{Git, SKIP_WORKTREE};
 use crate::listings::Listings;
-use crate::store::{ObjectFormat, Oid, Repository, Tree};
+use crate::store::{Index, ObjectFormat, Oid, Repository, Tree};
 use crate::sys::{self, Mapped, OsStrExt};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -50,6 +50,13 @@ impl std::ops::Deref for Bytes {
 
 /// Bytes to put in the place of those that are there, and where.
 pub type Edits = Vec<(usize, Vec<u8>)>;
+
+/// Where an entry is, what to note about its file, and what is in that.
+type Edit = (usize, [u32; 10], Oid);
+
+/// From so many files on, storing them is shared out. A command that only looks has less, and
+/// keeps them in the memory of one repository.
+const SEVERAL: usize = 20;
 
 pub struct IndexFile {
     data: Bytes,
@@ -261,51 +268,29 @@ impl IndexFile {
         }
     }
 
-    /// Store what is now in some files that the index has already, and return the tree with
-    /// them, and how the index has to change for it. `None` if libgit2 has to do it.
-    pub fn take_in(
-        &self,
-        repo: &Repository,
-        top: &Path,
-        paths: &[Vec<u8>],
-    ) -> Result<Option<(Oid, Edits)>> {
-        let Some(old) = self.tree().and_then(|id| repo.find_tree(id).ok()) else {
-            return Ok(None);
-        };
-        let mut edits: Vec<(usize, [u32; 10], Oid)> = Vec::new();
-        let mut changed: Vec<(&[u8], Oid)> = Vec::new();
-        for path in paths {
+    /// Store what is now in some files, and say what the index has to note about each. `None` if
+    /// libgit2 has to do it.
+    fn store(&self, repo: &Repository, top: &Path, paths: &[Vec<u8>]) -> Option<Vec<Edit>> {
+        let one = |path: &Vec<u8>| {
             let found = |at: &u32| self.path(*at as usize).cmp(path);
-            let Ok(i) = self.entries.binary_search_by(found) else {
-                return Ok(None);
-            };
+            let i = self.entries.binary_search_by(found).ok()?;
             let at = self.entries[i] as usize;
             let mode = self.number(at + 24);
             let full = top.join(Path::new(OsStr::from_bytes(path)));
             // First what the file is, then what is in it: if it changes in between, the times
             // that are noted are too old, and the next one looks again.
-            let Ok(meta) = fs::symlink_metadata(&full) else {
-                return Ok(None);
-            };
+            let meta = fs::symlink_metadata(&full).ok()?;
             if !matches!(mode, FILE | PROGRAM)
                 || !meta.is_file()
                 || !sys::runs_as(mode == PROGRAM, &meta)
             {
-                return Ok(None);
+                return None;
             }
             // How line endings are converted can depend on the index.
-            let Ok(content) = fs::read(&full) else {
-                return Ok(None);
-            };
-            if content.contains(&b'\r') {
-                return Ok(None);
+            if fs::read(&full).ok()?.contains(&b'\r') {
+                return None;
             }
-            let Ok(id) = repo.blob_path(&full) else {
-                return Ok(None);
-            };
-            if id.as_bytes() != &self.data[at + 40..at + 40 + ID] {
-                changed.push((path, id));
-            }
+            let id = repo.blob_path(&full).ok()?;
             let now = Noted::of(mode, &meta);
             let numbers = [
                 now.ctime.0 as u32,
@@ -319,7 +304,56 @@ impl IndexFile {
                 now.gid,
                 now.size,
             ];
-            edits.push((at, numbers, id));
+            Some((at, numbers, id))
+        };
+        paths.iter().map(one).collect()
+    }
+
+    /// Store what is now in some files that the index has already, and return the tree with
+    /// them, and how the index has to change for it. `None` if libgit2 has to do it.
+    pub fn take_in(
+        &self,
+        repo: &Repository,
+        top: &Path,
+        paths: &[Vec<u8>],
+    ) -> Result<Option<(Oid, Edits)>> {
+        let Some(old) = self.tree().and_then(|id| repo.find_tree(id).ok()) else {
+            return Ok(None);
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let edits = if paths.len() < SEVERAL || threads == 1 {
+            self.store(repo, top, paths)
+        } else {
+            // Files on their own take long to make, above all on macOS.
+            let parts = paths.chunks(paths.len().div_ceil(threads));
+            std::thread::scope(|scope| {
+                let running: Vec<_> = parts
+                    .map(|part| {
+                        scope.spawn(|| {
+                            let repo = Git::at(top).open().ok()?;
+                            // As with the one that we were given: nothing is missing.
+                            repo.set_index(&mut Index::new().ok()?).ok()?;
+                            self.store(&repo, top, part)
+                        })
+                    })
+                    .collect();
+                let done = running.into_iter().map(|t| match t.join() {
+                    Ok(done) => done,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                });
+                let done: Vec<Option<Vec<Edit>>> = done.collect();
+                let done: Option<Vec<Vec<Edit>>> = done.into_iter().collect();
+                done.map(|parts| parts.concat())
+            })
+        };
+        let Some(edits) = edits else {
+            return Ok(None);
+        };
+        let mut changed: Vec<(&[u8], Oid)> = Vec::new();
+        for (path, (at, _, id)) in paths.iter().zip(&edits) {
+            if id.as_bytes() != &self.data[at + 40..at + 40 + ID] {
+                changed.push((path, *id));
+            }
         }
 
         let mut dirs = Vec::new();
@@ -492,6 +526,38 @@ mod tests {
             assert_eq!(git(dir, &["write-tree"]), tree.to_string(), "{round}");
         }
         git(dir, &["fsck", "--strict"]);
+    }
+
+    #[test]
+    fn many_edits_are_stored_by_several_threads() {
+        let tmp = sample();
+        let dir = tmp.path();
+        let names: Vec<String> = (10..75).map(|i| format!("d/{}/{i}", i % 7)).collect();
+        let write_all = |what: &str| {
+            for name in &names {
+                fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
+                fs::write(dir.join(name), format!("{name} {what}\n")).unwrap();
+            }
+        };
+        write_all("old");
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-qm", "two"]);
+        git(dir, &["write-tree"]);
+        write_all("new");
+        let file = dir.join(".git/index");
+        let read = || IndexFile::read(&file, ObjectFormat::Sha1).unwrap();
+        let repo = Repository::open(dir).unwrap();
+        let mut paths: Vec<Vec<u8>> = names.iter().map(|n| n.as_bytes().to_vec()).collect();
+        let (tree, edits) = read().take_in(&repo, dir, &paths).unwrap().unwrap();
+        read().write(&edits, &file).unwrap();
+        assert_eq!(git(dir, &["diff-files"]), "");
+        fs::remove_file(&file).unwrap();
+        git(dir, &["add", "."]);
+        assert_eq!(git(dir, &["write-tree"]), tree.to_string());
+        git(dir, &["fsck", "--strict"]);
+        // One that is not usual is enough to leave them all.
+        paths.push(b"new".to_vec());
+        assert!(read().take_in(&repo, dir, &paths).unwrap().is_none());
     }
 
     #[test]

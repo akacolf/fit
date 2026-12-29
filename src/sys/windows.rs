@@ -237,7 +237,15 @@ pub fn junction(target: &Path, link: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
     use std::os::windows::fs::OpenOptionsExt as _;
     const MOUNT_POINT: u32 = 0xA000_0003;
-    let plain: Vec<u16> = target.as_os_str().encode_wide().collect();
+    // Only here does Windows not take `/` for a separator.
+    let separator = |c| {
+        if c == u16::from(b'/') {
+            u16::from(b'\\')
+        } else {
+            c
+        }
+    };
+    let plain: Vec<u16> = target.as_os_str().encode_wide().map(separator).collect();
     let real: Vec<u16> = r"\??\"
         .encode_utf16()
         .chain(plain.iter().copied())

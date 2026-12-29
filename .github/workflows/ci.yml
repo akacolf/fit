@@ -79,7 +79,7 @@ jobs:
       - run: cargo test --locked --test cli -- share cloned warm if_cloning
         env:
           FIT_TEST_SHARES: "1"
-      - run: cargo test --locked --bin fit copy::
+      - run: cargo test --locked --bin fit copy
       - if: runner.os == 'Linux'
         run: |
           cargo build --release --locked

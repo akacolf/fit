@@ -19,6 +19,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -315,6 +316,18 @@ impl Repo {
         let file = self.lock_file(name)?;
         sys::lock(&file)?;
         Ok(Lock(file))
+    }
+
+    /// Wait for a lock on a thread, to do something else meanwhile. If nobody wants it any
+    /// more once it is there, it is released at once.
+    pub fn lock_later(&self, name: &str) -> Result<Receiver<Result<Lock>>> {
+        let file = self.lock_file(name)?;
+        let (give, coming) = std::sync::mpsc::channel();
+        std::thread::Builder::new().spawn(move || {
+            let lock = sys::lock(&file).map(|()| Lock(file));
+            let _ = give.send(lock.map_err(Error::from));
+        })?;
+        Ok(coming)
     }
 
     /// Several can hold it like this, but not while someone has it for themselves.

@@ -1192,6 +1192,57 @@ fn a_batch_shares_runs_and_singles_out_the_bad_change() {
 }
 
 #[test]
+fn who_has_landed_does_not_wait_for_the_tests_of_others() {
+    let s = Sandbox::new();
+    let file = |name: &str| s.repo.with_file_name(name);
+    let (runs, go) = (file("runs"), file("go"));
+    let (failed, again, end) = (file("failed"), file("again"), file("end"));
+    // The bad change fails along with the others, and then, on its own, takes long.
+    let command = format!(
+        "echo run >> '{}'; while [ ! -e '{}' ]; do sleep 0.05; done
+         [ -e bad.txt ] || exit 0
+         [ -e '{2}' ] || {{ touch '{2}'; exit 1; }}
+         touch '{3}'; while [ ! -e '{4}' ]; do sleep 0.05; done; exit 1",
+        runs.display(),
+        go.display(),
+        failed.display(),
+        again.display(),
+        end.display()
+    );
+    let names = ["first", "serves", "good", "bad"];
+    let spaces: Vec<PathBuf> = names.iter().map(|n| s.spawn(n)).collect();
+    let mut lands = Vec::new();
+    for (i, (name, ws)) in names.iter().zip(&spaces).enumerate() {
+        write(ws, &format!("{name}.txt"), "x");
+        let args = ["land", "-m", name, "--verify", &command, "--reruns", "1"];
+        lands.push(start(ws, &args));
+        // One after the other, as the oldest is served first.
+        wait_until("it is queued", || queued(&s) == i + 1);
+        if i == 0 {
+            wait_until("the first is being tested", || runs.exists());
+        }
+    }
+    fs::write(&go, "").unwrap();
+    wait_until("the bad one is tested again", || again.exists());
+    // Whoever tests it has the turn. The others that landed are done all the same.
+    let mut done = 0;
+    wait_until("two of the three that landed are done", || {
+        done = lands[..3]
+            .iter_mut()
+            .filter_map(|run| run.try_wait().unwrap())
+            .count();
+        done >= 2
+    });
+    assert!(lands[3].try_wait().unwrap().is_none());
+    fs::write(&end, "").unwrap();
+    for (name, child) in names.iter().zip(lands) {
+        let (code, json) = finish(child);
+        assert_eq!(code, if *name == "bad" { 4 } else { 0 }, "{name}: {json}");
+    }
+    assert_eq!(queued(&s), 0);
+}
+
+#[test]
 fn the_bad_change_can_be_looked_for_in_several_places_at_once() {
     let s = Sandbox::new();
     let (runs, go) = (s.repo.with_file_name("runs"), s.repo.with_file_name("go"));

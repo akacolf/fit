@@ -2,9 +2,9 @@
 //!
 //! There is no server. Every `land --verify` files a request and then waits for
 //! the lock of its target branch. Whoever gets it serves the oldest request for
-//! that branch together with all others that can share a test run, so by the time
-//! the rest get the lock, most find their answer waiting. Other branches have
-//! their own lock and never wait for this one.
+//! that branch together with all others that can share a test run. The rest leave
+//! as soon as they find their answer, also while tests for others still run. Other
+//! branches have their own lock and never wait for this one.
 //!
 //! A batch is merged into one candidate and tested once, in a checkout of its
 //! own. If that fails, the first half is tried, and so on, which singles out the
@@ -28,10 +28,14 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How often to test again because someone else moved the target meanwhile.
 const ATTEMPTS: usize = 10;
+
+/// How long an answer may lie there before the one who waits for it looks.
+const LOOK_AGAIN: Duration = Duration::from_millis(200);
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Request {
@@ -153,7 +157,24 @@ impl Drop for Ticket {
 pub fn submit(repo: &Repo, request: &Request) -> Result<Answer> {
     let ticket = Ticket::file(repo, request)?;
     step("filed");
-    let _turn = repo.lock(&turn(&request.ws.target)?)?;
+    let turn = turn(&request.ws.target)?;
+    let mut held = repo.try_lock(&turn)?;
+    if held.is_none() {
+        // Whoever has the turn may answer us and then go on testing for others.
+        let coming = repo.lock_later(&turn)?;
+        let mut pause = Duration::from_millis(10);
+        while held.is_none() {
+            if let Some(answer) = ticket.answer()? {
+                return Ok(answer);
+            }
+            held = match coming.recv_timeout(pause) {
+                Ok(lock) => Some(lock?),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => Some(repo.lock(&turn)?),
+            };
+            pause = (pause * 2).min(LOOK_AGAIN);
+        }
+    }
     loop {
         if let Some(answer) = ticket.answer()? {
             return Ok(answer);

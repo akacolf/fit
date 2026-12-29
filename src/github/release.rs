@@ -17,6 +17,7 @@ pub struct Release {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum Cmd {
     /// List releases, newest first
     List {

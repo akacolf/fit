@@ -103,29 +103,32 @@ costs extra runs, so the more changes fail, the smaller the gain.
 ## Everyday steps
 
 One agent does the same steps with git, Jujutsu and fit, in turns, in a repository with 10,000 files.
-fit as of [#122](https://github.com/akacolf/fit/pull/122), after 0.16.1, git 2.56.1 and jj 0.48.0, on
+fit as of [#126](https://github.com/akacolf/fit/pull/126), after 0.16.1, git 2.56.1 and jj 0.48.0, on
 2026-12-29. Medians of three fresh machines each, on which every step ran 9 times with each tool, and the last one
 5 times.
 
 | Step | Linux, git | Linux, jj | Linux, fit | macOS, git | macOS, jj | macOS, fit |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| status, nothing changed | 14 ms | 32 ms | 10 ms | 44 ms | 62 ms | 42 ms |
-| history, 20 commits | 2 ms | 35 ms | 3 ms | 14 ms | 54 ms | 11 ms |
-| list the files | 3 ms | 65 ms | 7 ms | 16 ms | 84 ms | 23 ms |
-| search in all files | 43 ms | - | 26 ms | 238 ms | - | 121 ms |
-| status, 1 file changed | 13 ms | 51 ms | 12 ms | 31 ms | 80 ms | 39 ms |
-| diff, 1 file changed | 8 ms | 50 ms | 12 ms | 24 ms | 69 ms | 40 ms |
-| save 1 changed file | 28 ms | 71 ms | 13 ms | 74 ms | 91 ms | 49 ms |
-| save 50 changed files | 41 ms | 85 ms | 31 ms | 123 ms | 136 ms | 103 ms |
-| status of the main tree | 12 ms | - | 9 ms | 38 ms | - | 37 ms |
-| branch and working tree | 262 ms | - | 298 ms | 1146 ms | - | 331 ms |
+| status, nothing changed | 14 ms | 30 ms | 11 ms | 43 ms | 50 ms | 38 ms |
+| history, 20 commits | 2.2 ms | 34 ms | 2.4 ms | 14 ms | 58 ms | 11 ms |
+| list the files | 2.8 ms | 68 ms | 3.8 ms | 13 ms | 68 ms | 10 ms |
+| search in all files | 52 ms | - | 26 ms | 238 ms | - | 115 ms |
+| status, 1 file changed | 14 ms | 52 ms | 8 ms | 40 ms | 81 ms | 33 ms |
+| diff, 1 file changed | 8.8 ms | 49 ms | 8.4 ms | 27 ms | 78 ms | 32 ms |
+| save 1 changed file | 30 ms | 65 ms | 11 ms | 97 ms | 139 ms | 52 ms |
+| save 50 changed files | 45 ms | 77 ms | 38 ms | 144 ms | 177 ms | 149 ms |
+| status of the main tree | 13 ms | - | 7 ms | 46 ms | - | 32 ms |
+| branch and working tree | 269 ms | - | 385 ms | 1295 ms | - | 344 ms |
 
-**On Linux, fit is faster than git at `status`, at searching and at saving, and slower at the others.**
-Compare the macOS columns with care: those runners had a load of about 20, the Linux ones of less than 2.
+**On Linux, git is still faster at making a working tree, and by about a millisecond or less at `history` and at
+listing the files. On macOS, it is at `diff`.** Compare the macOS columns with care: those runners had
+a load of 15 to 20, the Linux ones of 2.
 
 - fit reads what it noted about the files by itself, and leaves out libgit2 if nothing is new or gone.
-- `fit diff` also finds new files, and `fit files` lists them, so both look at every directory.
-  `git diff` and `git ls-files` do not, which is why they take less.
+- `fit diff` also finds new files, and `fit files` lists them; `git diff` and `git ls-files` do not. For that,
+  fit remembers which names a directory had, and reads it again only if its times have changed. This
+  starts two seconds after the last change there, and not on Windows or on file systems of a network.
+- `status` and `diff` in a workspace write nothing if little was edited: at most 16 files and 1 MB.
 - Searching gains the most if the pattern has some text that every match must contain, as
   `value 77$` has here. One like `[a-z]+` is as slow as before.
 - Edits to known files are quick. New and deleted files, sparse checkouts, unfinished merges and
@@ -133,7 +136,7 @@ Compare the macOS columns with care: those runners had a load of about 20, the L
 - To make a workspace, fit is slower on Linux. On macOS files can be cloned.
 
 The numbers come from
-[this public run](https://github.com/akacolf/fit/actions/runs/52580119692), and every measurement is in
+[this public run](https://github.com/akacolf/fit/actions/runs/52599186856), and every measurement is in
 [`results/everyday`](results/everyday). To measure again, start the workflow `bench.yml` with `what`
 set to `everyday`. With `profile`, it shows in which functions the time goes.
 

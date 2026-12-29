@@ -150,11 +150,12 @@ pub struct Running {
 }
 
 impl Running {
-    pub fn new(args: &[String]) -> Self {
-        let (command, unknown) = name(args);
+    /// `fit` describes all commands. It may have read the arguments already, since `since`.
+    pub fn new(args: &[String], fit: &mut clap::Command, since: Instant) -> Self {
+        let (command, unknown) = name(args, fit);
         crate::access::begin(&command, args);
         Self {
-            since: Instant::now(),
+            since,
             at_unix: now(),
             command,
             unknown,
@@ -235,13 +236,20 @@ pub fn digest(text: &str) -> String {
 }
 
 /// The command that was typed, and the word in its place if fit has no such command.
-fn name(args: &[String]) -> (String, Option<String>) {
-    let mut fit = crate::Cli::command();
-    fit.build();
+fn name(args: &[String], fit: &mut clap::Command) -> (String, Option<String>) {
     let mut words = args.iter().filter(|a| !a.starts_with('-'));
     let Some(first) = words.next() else {
         return (String::new(), None);
     };
+    // This runs before every command, so build only the one that it is about.
+    match fit.find_subcommand_mut(first) {
+        Some(command) if first != "help" => command.build(),
+        // Only a new one gets a `help` that knows all commands.
+        _ => {
+            *fit = crate::Cli::command();
+            fit.build();
+        }
+    }
     let Some(command) = fit.find_subcommand(first) else {
         return (String::new(), Some(word(first)));
     };
@@ -282,7 +290,14 @@ mod tests {
     use super::*;
 
     fn named(line: &str) -> (String, Option<String>) {
-        name(&line.split(' ').map(String::from).collect::<Vec<_>>())
+        let args: Vec<_> = line.split(' ').map(String::from).collect();
+        let name_with = |fit: &mut clap::Command| name(&args, fit);
+        let found = name_with(&mut crate::Cli::command());
+        // It is the same after the arguments were read.
+        let mut used = crate::Cli::command();
+        let _ = used.try_get_matches_from_mut(std::iter::once("fit").chain(line.split(' ')));
+        assert_eq!(name_with(&mut used), found);
+        found
     }
 
     #[test]
@@ -291,6 +306,8 @@ mod tests {
         assert_eq!(named("pr open x --title secret"), ("pr open".into(), None));
         assert_eq!(named("pr secret"), ("pr".into(), None));
         assert_eq!(named("merge-base a b"), ("base".into(), None));
+        assert_eq!(named("help land"), ("help land".into(), None));
+        assert_eq!(named("pr view 1"), ("pr show".into(), None));
         assert_eq!(named("ls"), (String::new(), Some("ls".into())));
         assert_eq!(named("s3cret"), (String::new(), Some("<other>".into())));
         assert_eq!(option("--token=secret"), "--token");

@@ -2316,3 +2316,129 @@ fn fit_alone_shows_what_there_is() {
     // A program that wants JSON forgot something.
     assert_eq!(run(&["--json"]).status.code(), Some(2));
 }
+
+/// Directories whose times are as before are not read again, and nothing is missed by that.
+#[test]
+fn files_come_and_go_in_directories_that_are_remembered() {
+    let s = Sandbox::new();
+    for dir in ["d", "d/e", "f"] {
+        fs::create_dir_all(s.repo.join(dir)).unwrap();
+        write(&s.repo, &format!("{dir}/one"), "1\n");
+        write(&s.repo, &format!("{dir}/two"), "2\n");
+    }
+    write(&s.repo, ".gitignore", "cache/\n*.log\n");
+    commit(&s.repo, "c.txt", "c\n");
+    let ws = s.spawn("w");
+    write(&ws, "f/x.log", "x");
+    write(&s.repo, "f/x.log", "x");
+    // What changed just now is not remembered.
+    std::thread::sleep(std::time::Duration::from_millis(3100));
+
+    let trace = s.repo.with_file_name("trace");
+    // How many directories were read to be remembered, if this file system can do that.
+    let look = |dir: &Path, args: &[&str]| -> Option<usize> {
+        let _ = fs::remove_file(&trace);
+        let mut cmd = command(dir, args);
+        let out = cmd.env("FIT_TRACE", &trace).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let trace = fs::read_to_string(&trace).unwrap_or_default();
+        let line = trace.lines().rev();
+        let mut counts = line.filter_map(|l| l.strip_prefix("directories to remember "));
+        counts.next().map(|n| n.parse().unwrap())
+    };
+    let check = |dir: &Path| {
+        let expected = git(dir, &["ls-files", "-co", "--exclude-standard"]);
+        let mut expected: Vec<&str> = expected.lines().collect();
+        expected.retain(|file| fs::symlink_metadata(dir.join(file)).is_ok());
+        expected.sort();
+        assert_eq!(fit(dir, &["files"])["files"], json!(expected));
+        let text = command(dir, &["files"]).output().unwrap().stdout;
+        assert_eq!(
+            String::from_utf8(text).unwrap().trim_end(),
+            expected.join("\n")
+        );
+    };
+    for dir in [&ws, &s.repo] {
+        check(dir);
+        look(dir, &["status"]);
+        assert_eq!(look(dir, &["files"]).unwrap_or(0), 0);
+        assert_eq!(look(dir, &["status"]).unwrap_or(0), 0);
+
+        write(dir, "d/e/new", "n");
+        check(dir);
+        fs::remove_file(dir.join("d/two")).unwrap();
+        check(dir);
+        fs::rename(dir.join("f/one"), dir.join("f/three")).unwrap();
+        check(dir);
+        // Its directory has not changed, but the rules have.
+        write(dir, ".gitignore", "cache/\n");
+        check(dir);
+        assert!(fit(dir, &["files"])["files"].to_string().contains("x.log"));
+        fs::remove_dir_all(dir.join("d/e")).unwrap();
+        write(dir, "d/e", "a file now");
+        check(dir);
+        // An edit changes no name, and is still seen.
+        write(dir, "c.txt", "edited\n");
+        let status = fit(dir, &["status"]);
+        let changes = status["changes"].as_array().unwrap();
+        let edited = json!({ "path": "c.txt", "status": "modified" });
+        assert!(changes.contains(&edited), "{status}");
+    }
+}
+
+/// How many objects are stored one by one.
+fn loose(repo: &Path) -> usize {
+    let count = git(repo, &["count-objects"]);
+    count.split(' ').next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn a_look_at_an_edit_stores_nothing_and_a_save_everything() {
+    let s = Sandbox::new();
+    let ws = s.spawn("w");
+    fit(&ws, &["status"]);
+    let before = loose(&s.repo);
+    for i in 0..3 {
+        write(&ws, "a.txt", &format!("edit {i}\n"));
+        let status = fit(&ws, &["status"]);
+        let edited = json!([{ "path": "a.txt", "status": "modified" }]);
+        assert_eq!(
+            (&status["changes"], &status["unsaved"]),
+            (&edited, &json!(true))
+        );
+        let diff = fit(&ws, &["diff"]);
+        assert_eq!(diff["files"], json!(["a.txt"]));
+        assert!(
+            diff["patch"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("+edit {i}"))
+        );
+        let stat = fit(&ws, &["diff", "--stat"]);
+        assert!(stat["stat"].as_str().unwrap().contains("a.txt"));
+        // From somewhere else, it has to say the same.
+        assert_eq!(fit(&s.repo, &["diff", "-w", "w"])["patch"], diff["patch"]);
+    }
+    let seen_from_elsewhere = loose(&s.repo);
+    write(&ws, "a.txt", "last edit\n");
+    fit(&ws, &["status"]);
+    fit(&ws, &["diff"]);
+    assert_eq!(loose(&s.repo), seen_from_elsewhere);
+    assert!(seen_from_elsewhere > before);
+    assert_eq!(fit(&ws, &["checkpoint"])["created"], true);
+    assert_eq!(git(&s.repo, &["show", "refs/fit/ws/w:a.txt"]), "last edit");
+    git(&s.repo, &["fsck", "--strict"]);
+
+    // Much is stored at once, so that the next look need not read it again.
+    let much = "0123456789\n".repeat(200_000);
+    write(&ws, "a.txt", &much);
+    let before = loose(&s.repo);
+    fit(&ws, &["status"]);
+    let stored = loose(&s.repo);
+    assert!(stored > before);
+    assert_eq!(
+        fit(&ws, &["diff", "--name-only"])["files"],
+        json!(["a.txt"])
+    );
+    assert_eq!(loose(&s.repo), stored);
+}

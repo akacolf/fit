@@ -248,7 +248,7 @@ fn take(repo: &Repo, merged: &str, mine: &str, file: &str) -> Result<Vec<u8>> {
     Ok(update)
 }
 
-/// How conflicts were settled by hand.
+// How conflicts were settled by hand.
 #[derive(clap::Args)]
 pub struct Choice {
     /// Take the workspace's version of this file, which you have merged by hand

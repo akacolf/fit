@@ -16,6 +16,7 @@ pub struct Issue {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum Cmd {
     /// List issues, newest first
     List {

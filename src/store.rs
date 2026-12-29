@@ -54,6 +54,12 @@ pub fn write_objects_to(repo: &Repository, dir: &std::path::Path) -> Result<(), 
     }
 }
 
+/// Let `repo` keep new objects in memory only, as long as it is open.
+pub fn keep_objects_in_memory(repo: &Repository) -> Result<(), Error> {
+    // It belongs to the database, which the repository keeps.
+    repo.odb()?.add_new_mempack_backend(1000).map(drop)
+}
+
 /// Have `repo` use this index. It then heeds the settings about modes and links, which say that
 /// what the disk cannot hold, as on Windows, is to stay as it was. It does not heed the one
 /// about case: a file whose name changes only in that would keep the old name.

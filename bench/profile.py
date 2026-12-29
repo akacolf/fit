@@ -9,6 +9,7 @@ Build fit with CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=1 fi
 import argparse
 import os
 import shutil
+import statistics
 import subprocess
 import tempfile
 import time
@@ -52,6 +53,19 @@ def main():
                 print("\n".join(lines[:45]), flush=True)
             subprocess.run(["perf", "stat", "-r", str(opts.runs), "-e", "task-clock,page-faults",
                             fit, *command], cwd=ws, stdout=subprocess.DEVNULL)
+            tools = {"fit": [fit, *command]}
+            if command[0] in ("status", "diff", "files"):
+                tools["git"] = ["git", {"files": "ls-files"}.get(command[0], command[0])]
+            took = {tool: [] for tool in tools}
+            for i in range(opts.runs):
+                for tool, line in tools.items():
+                    (ws / "p0/m0/0.txt").write_text(f"edit {i} {tool}\n")
+                    start = time.monotonic()
+                    subprocess.run(line, cwd=ws, stdout=subprocess.DEVNULL)
+                    took[tool].append(time.monotonic() - start)
+            for tool, all_of in took.items():
+                print(f"after an edit, {tool}: {statistics.median(all_of) * 1000:.2f} ms")
+            (ws / "p0/m0/0.txt").write_text("edit for strace\n")
             calls = subprocess.run(["strace", "-f", "-c", "-U", "calls,name", fit, *command], cwd=ws,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
             print("\n".join(calls.stderr.splitlines()[:16]), flush=True)

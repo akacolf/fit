@@ -11,8 +11,9 @@
 use crate::error::Result;
 use crate::files::{self, Look, Noted, Suspects};
 use crate::git::SKIP_WORKTREE;
+use crate::listings::Listings;
 use crate::store::{ObjectFormat, Oid, Repository, Tree};
-use crate::sys::{self, OsStrExt};
+use crate::sys::{self, Mapped, OsStrExt};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -28,8 +29,30 @@ const FIXED: usize = 40 + ID + 2;
 const FILE: u32 = 0o100644;
 const PROGRAM: u32 = 0o100755;
 
+/// What the file holds. Git never changes one that is there: it puts another in its place.
+enum Bytes {
+    Mapped(Mapped),
+    #[cfg(test)]
+    Given(Vec<u8>),
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Mapped(bytes) => bytes,
+            #[cfg(test)]
+            Self::Given(bytes) => bytes,
+        }
+    }
+}
+
+/// Bytes to put in the place of those that are there, and where.
+pub type Edits = Vec<(usize, Vec<u8>)>;
+
 pub struct IndexFile {
-    data: Vec<u8>,
+    data: Bytes,
     /// Where each entry begins.
     entries: Vec<u32>,
     /// Where the trees of the directories are, if they are there.
@@ -84,10 +107,10 @@ impl IndexFile {
         }
         // The time first: if it is replaced meanwhile, more files seem to be too new.
         let stamp = files::stamp_at(path)?;
-        Self::parse(fs::read(path).ok()?, stamp)
+        Self::parse(Bytes::Mapped(Mapped::open_replaceable(path)?), stamp)
     }
 
-    fn parse(data: Vec<u8>, stamp: (i32, u32)) -> Option<Self> {
+    fn parse(data: Bytes, stamp: (i32, u32)) -> Option<Self> {
         // Version 4 shortens the names, and is rare.
         if data.get(..4)? != b"DIRC" || !matches!(number(&data, 4)?, 2 | 3) {
             return None;
@@ -150,6 +173,7 @@ impl IndexFile {
     }
 
     /// What was noted about a file.
+    #[inline]
     fn noted(&self, entry: usize) -> Noted {
         let n = |i: usize| self.number(entry + 4 * i);
         Noted {
@@ -169,12 +193,15 @@ impl IndexFile {
         &self,
         top: &Path,
         how: Look,
+        listings: Option<Listings>,
         ignored: impl Fn(&Path) -> Result<bool>,
     ) -> Result<Option<Suspects>> {
-        files::scan(top, self.paths(), |entry| self.noted(*entry), how, ignored)
+        let noted = |entry: &usize| self.noted(*entry);
+        files::scan(top, self.paths(), noted, how, listings, ignored)
     }
 
     /// `parse` has checked that all entries are there.
+    #[inline]
     fn number(&self, at: usize) -> u32 {
         number(&self.data, at).unwrap_or_default()
     }
@@ -234,14 +261,14 @@ impl IndexFile {
         }
     }
 
-    /// Take in what is now in some files that the index has already, and return the tree with
-    /// them. If this gives `None`, nothing was changed and libgit2 has to do it.
+    /// Store what is now in some files that the index has already, and return the tree with
+    /// them, and how the index has to change for it. `None` if libgit2 has to do it.
     pub fn take_in(
-        &mut self,
+        &self,
         repo: &Repository,
         top: &Path,
         paths: &[Vec<u8>],
-    ) -> Result<Option<Oid>> {
+    ) -> Result<Option<(Oid, Edits)>> {
         let Some(old) = self.tree().and_then(|id| repo.find_tree(id).ok()) else {
             return Ok(None);
         };
@@ -297,6 +324,7 @@ impl IndexFile {
 
         let mut dirs = Vec::new();
         let mut tree = old.id();
+        let mut all = Edits::new();
         if !changed.is_empty() {
             let Some(places) = self.places() else {
                 return Ok(None);
@@ -306,35 +334,34 @@ impl IndexFile {
                 return Ok(None);
             };
             tree = new;
-            let mut at = Vec::new();
             for (dir, id) in &dirs {
                 let Some(place) = places.get(dir) else {
                     return Ok(None);
                 };
-                at.push((*place, *id));
-            }
-            for (place, id) in at {
-                self.data[place..place + ID].copy_from_slice(id.as_bytes());
+                all.push((*place, id.as_bytes().to_vec()));
             }
         }
         for (at, numbers, id) in edits {
-            for (i, n) in numbers.into_iter().enumerate() {
-                self.data[at + 4 * i..at + 4 * i + 4].copy_from_slice(&n.to_be_bytes());
-            }
-            self.data[at + 40..at + 40 + ID].copy_from_slice(id.as_bytes());
+            let mut entry: Vec<u8> = numbers.iter().flat_map(|n| n.to_be_bytes()).collect();
+            entry.extend(id.as_bytes());
+            all.push((at, entry));
         }
-        // Zeros say that there is no checksum, as with git's own `index.skipHash`.
-        let end = self.data.len() - ID;
-        self.data[end..].fill(0);
-        Ok(Some(tree))
+        Ok(Some((tree, all)))
     }
 
-    /// Put it in the place of `path`. The caller holds the lock on it.
-    pub fn write(&self, path: &Path) -> Result<()> {
+    /// Put it in the place of `path`, with some edits. The caller holds the lock on it.
+    pub fn write(&self, edits: &Edits, path: &Path) -> Result<()> {
+        let mut data = self.data.to_vec();
+        for (at, bytes) in edits {
+            data[*at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        // Zeros say that there is no checksum, as with git's own `index.skipHash`.
+        let end = data.len() - ID;
+        data[end..].fill(0);
         let mut new = path.as_os_str().to_owned();
         new.push(".lock");
         let mut file = fs::File::create(&new)?;
-        file.write_all(&self.data)?;
+        file.write_all(&data)?;
         drop(file);
         Ok(fs::rename(&new, path)?)
     }
@@ -451,10 +478,10 @@ mod tests {
                 fs::write(dir.join(name), format!("{name} {round}\n")).unwrap();
             }
             let repo = Repository::open(dir).unwrap();
-            let mut index = read();
+            let index = read();
             let paths: Vec<Vec<u8>> = names.iter().map(|n| n.as_bytes().to_vec()).collect();
-            let tree = index.take_in(&repo, dir, &paths).unwrap().unwrap();
-            index.write(&file).unwrap();
+            let (tree, edits) = index.take_in(&repo, dir, &paths).unwrap().unwrap();
+            index.write(&edits, &file).unwrap();
             assert_eq!(read().tree(), Some(tree));
             // Git trusts the times and the trees that are noted.
             assert_eq!(git(dir, &["diff-files"]), "", "{round}");
@@ -475,11 +502,8 @@ mod tests {
         let read = || IndexFile::read(&file, ObjectFormat::Sha1);
         let repo = Repository::open(dir).unwrap();
         let take = |name: &str| {
-            let mut index = read().unwrap();
-            let before = index.data.clone();
-            let taken = index.take_in(&repo, dir, &[name.into()]).unwrap();
-            assert!(taken.is_some() || index.data == before, "{name}");
-            taken.is_some()
+            let taken = read().unwrap().take_in(&repo, dir, &[name.into()]);
+            taken.unwrap().is_some()
         };
         assert!(take("a"));
         fs::write(dir.join("a"), "one\r\n").unwrap();
@@ -502,14 +526,14 @@ mod tests {
         // One that is cut off never says which tree it holds, and nothing crashes.
         let whole = fs::read(&file).unwrap();
         for length in 0..whole.len() {
-            let cut = IndexFile::parse(whole[..length].to_vec(), (0, 0));
+            let cut = IndexFile::parse(Bytes::Given(whole[..length].to_vec()), (0, 0));
             assert!(cut.is_none_or(|index| index.tree().is_none()), "{length}");
         }
         // Nor does one that is damaged.
         for at in 0..whole.len() {
             let mut bad = whole.clone();
             bad[at] ^= 0x55;
-            if let Some(index) = IndexFile::parse(bad, (0, 0)) {
+            if let Some(index) = IndexFile::parse(Bytes::Given(bad), (0, 0)) {
                 index.tree();
                 index.places();
                 index.entries().count();

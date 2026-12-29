@@ -16,6 +16,7 @@ pub struct Repos {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum Cmd {
     /// Show a repository
     #[command(visible_alias = "view")]

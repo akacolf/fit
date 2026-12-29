@@ -4,7 +4,7 @@ use crate::error::Result;
 use crate::git::Git;
 use crate::settings;
 
-/// What the options `--signoff` and `--no-signoff` say.
+// What the options `--signoff` and `--no-signoff` say.
 #[derive(clap::Args, Clone, Copy)]
 pub struct SignOff {
     /// Add a line Signed-off-by with your name and address
@@ -16,7 +16,7 @@ pub struct SignOff {
     no_signoff: bool,
 }
 
-/// The same for `merge`, where `-s` is something else in git.
+// The same for `merge`, where `-s` is something else in git.
 #[derive(clap::Args, Clone, Copy)]
 pub struct SignOffMerge {
     /// Add a line Signed-off-by to the message, if a merge commit is made

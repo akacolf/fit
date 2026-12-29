@@ -20,6 +20,7 @@ pub struct Run {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum Cmd {
     /// List runs, newest first
     List {

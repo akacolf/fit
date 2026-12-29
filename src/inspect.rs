@@ -9,9 +9,10 @@ use crate::habits::not_a_commit;
 use crate::history;
 use crate::index::IndexFile;
 use crate::limit;
+use crate::listings::Listings;
 use crate::names;
 use crate::remote::{branch_or_default, distance};
-use crate::repo::{Repo, Workspace};
+use crate::repo::{MAIN, Repo, Workspace};
 use crate::store;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -54,8 +55,8 @@ pub fn status(repo: &Repo, ws: Option<Workspace>) -> Result<Report> {
     if let Some(ws) = ws {
         let _lock = repo.lock(&ws.name)?;
         let head = repo.head(&ws)?;
-        let tree = repo.snapshot(&ws)?;
-        let rows = as_rows(&repo.git.changes(&head.meta.base, &tree)?);
+        let tree = repo.look(&ws)?;
+        let rows = as_rows(&repo.git_for(&ws).changes(&head.meta.base, &tree)?);
         let tip = repo.branch_tip(&ws.target).ok();
         let behind = match &tip {
             Some(tip) => Some(repo.git.count_ahead(&head.meta.base, tip)?),
@@ -88,7 +89,10 @@ pub fn status(repo: &Repo, ws: Option<Workspace>) -> Result<Report> {
     let here = repo.git_here();
     let branch = here.current_branch();
     let head = here.commit_id("HEAD").ok();
-    let changes = here.with(uncommitted)?;
+    // Of a working tree that git made, fit keeps nothing.
+    let is_root = repo.cwd_top == repo.root;
+    let listings = is_root.then(|| repo.listings(MAIN, &repo.root)).flatten();
+    let changes = here.with(|r| uncommitted(r, listings))?;
     let rows = as_rows(&changes);
     let busy = in_progress(here)?;
     let mut text = match &branch {
@@ -182,7 +186,7 @@ fn who_is_here(repo: &Repo) -> Result<(Vec<Value>, String)> {
 }
 
 /// The files that differ from the newest commit, each with a letter for how.
-fn uncommitted(r: &store::Repository) -> Result<Vec<(String, String)>> {
+fn uncommitted(r: &store::Repository, listings: Option<Listings>) -> Result<Vec<(String, String)>> {
     let file = r.path().join("index");
     // To compare the index with the newest commit, libgit2 reads every directory of it. If
     // the index itself says that it holds the very tree of that commit, leave that out.
@@ -195,7 +199,8 @@ fn uncommitted(r: &store::Repository) -> Result<Vec<(String, String)>> {
         // Then only the files can differ, and libgit2 has to look at just those that may.
         let how = files::Look::Closely(index.stamp);
         let ignored = |path: &Path| Ok(r.is_path_ignored(path)?);
-        let places = index.scan(top, how, ignored)?.map(files::Suspects::all);
+        let places = index.scan(top, how, listings, ignored)?;
+        let places = places.map(files::Suspects::all);
         let found = match &places {
             Some(places) if places.is_empty() => Vec::new(),
             _ => {
@@ -707,6 +712,7 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
         None => None,
     };
     let mut place_name = None;
+    let mut git = &repo.git;
     let (base, new) = match (from, &args.to) {
         (Some(from), Some(to)) => (from, state(to)?),
         (from, _) => {
@@ -718,7 +724,8 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
                 None if ws.is_main() => repo.git.commit_id("HEAD")?,
                 None => head.meta.base,
             };
-            let new = repo.snapshot(&ws)?;
+            let new = repo.look(&ws)?;
+            git = repo.git_for(&ws);
             place_name = Some(ws.name);
             (base, new)
         }
@@ -738,10 +745,8 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
         _ => {}
     }
     let ends = (base.as_str(), new.as_str());
-    repo.git.with(files::spare_index)?;
-    let files = repo
-        .git
-        .compare(ends.0, ends.1, &args.paths, false, letters)?;
+    git.with(files::spare_index)?;
+    let files = git.compare(ends.0, ends.1, &args.paths, false, letters)?;
     let files = names_of(files);
     let mut facts = json!({ "base": base, "files": &files });
     if !notes.is_empty() {
@@ -751,9 +756,7 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
     if args.name_only {
         shown = files.join("\n");
     } else if args.stat {
-        shown = repo
-            .git
-            .compare(ends.0, ends.1, &args.paths, true, crate::git::stat)?;
+        shown = git.compare(ends.0, ends.1, &args.paths, true, crate::git::stat)?;
         facts["stat"] = shown.clone().into();
     } else {
         // A directory does not name the files in it.
@@ -762,7 +765,7 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
             .iter()
             .map(|p| p.trim_start_matches("./").to_string());
         let named: Vec<String> = named.collect();
-        let (whole, kept, omitted) = patches(&repo.git, ends, args.all, &args.paths, &named)?;
+        let (whole, kept, omitted) = patches(git, ends, args.all, &args.paths, &named)?;
         shown = if limit::limits_text() {
             limit::marked(&kept, &omitted)
         } else {
@@ -783,12 +786,15 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
 pub mod tests {
     use super::*;
 
-    /// What `status` finds, after a look at the likely places only and after one everywhere.
-    pub fn both_ways(r: &store::Repository) -> [Vec<(String, String)>; 2] {
+    /// What `status` finds, after a look at the likely places only, after one that leaves out
+    /// directories that are remembered, and after one everywhere.
+    pub fn all_ways(r: &store::Repository) -> [Vec<(String, String)>; 3] {
         let index = files::index_of(r).unwrap();
         // Without this, both would look everywhere.
         assert!(files::staged_tree(&r.path().join("index")).is_some());
         let everywhere = states(r, &index, store::StatusShow::IndexAndWorkdir, None);
-        [uncommitted(r).unwrap(), everywhere.unwrap()]
+        let listings = Listings::eager(r.path().join("listings"), r.workdir().unwrap());
+        let [none, some] = [None, listings].map(|l| uncommitted(r, l).unwrap());
+        [none, some, everywhere.unwrap()]
     }
 }

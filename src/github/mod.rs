@@ -21,7 +21,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// Which repository on GitHub a command is about.
+// Which repository on GitHub a command is about.
 #[derive(Args, Default)]
 pub struct Which {
     /// Repository, as [HOST/]OWNER/NAME [default: that of the remote `upstream`,
@@ -31,7 +31,7 @@ pub struct Which {
     which_repo: Option<String>,
 }
 
-/// A text to post, which can be long.
+// A text to post, which can be long.
 #[derive(Args)]
 pub struct Body {
     /// Text, in Markdown

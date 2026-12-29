@@ -32,7 +32,7 @@ def hottest(data, lines=45):
         print("\n".join(found[:lines]), flush=True)
 
 
-def start(home, repo, fit, data, rounds=9):
+def making(home, repo, fit, data, rounds=9):
     """Making a workspace, which writes every file."""
     print("\n==== fit start", flush=True)
     took = {"git": [], "fit": []}
@@ -84,7 +84,7 @@ def main():
         time.sleep(1.1)  # git does not trust files as new as its index
         run(ws, fit, "status")
         if not opts.only or "start" in opts.only:
-            start(home, repo, fit, data)
+            making(home, repo, fit, data)
         for command in COMMANDS:
             if opts.only and command[0] not in opts.only:
                 continue

@@ -38,9 +38,9 @@ short. The more changes fail their tests, the smaller the gain: with 2 of 20 fai
 and git under a lock 27.6 s.
 [How this was measured, and the raw data](bench/README.md).
 
-**When you do not need fit:** for one agent making one small change, git does the job. Most single
-commands, such as `status` and `diff`, are also
-[some milliseconds slower than git's](bench/README.md#everyday-steps).
+**When you do not need fit:** for one agent making one small change, git does the job. Single
+commands take [about as long as git's](bench/README.md#everyday-steps): on Linux, `status`, `grep` and
+saving are faster, while `diff` and `files` are some milliseconds slower.
 
 ## Install
 

@@ -12,6 +12,7 @@ Needs only Python 3, git and fit. `check` involves no AI and costs nothing.
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -90,6 +91,10 @@ class Task:
         self.for_git = "\nsolve_git()" in path.read_text()
 
 
+class SetupFailed(Exception):
+    """Nobody got to do the task, so this says nothing about who would have."""
+
+
 def tasks():
     return [Task(p) for p in sorted((HERE / "tasks").glob("*.sh"))]
 
@@ -144,12 +149,15 @@ def attempt(task, args, agent, timeout):
             except subprocess.TimeoutExpired:
                 return subprocess.CompletedProcess(script, 124, "took too long")
 
-        def part(name, cwd, begin=""):
-            return sh(f'{PRELUDE}\n. "{task.path}"\n{begin}\n{name}', cwd)
+        def script_of(name, begin=""):
+            return f'{PRELUDE}\n. "{task.path}"\n{begin}\n{name}'
 
-        made = part("setup", tmp, BEGIN)
+        def part(name, cwd):
+            return sh(script_of(name), cwd)
+
+        made = sh(script_of("setup", BEGIN), tmp, max(60, timeout))
         if made.returncode:
-            raise SystemExit(f"{task.name}: the setup failed:\n{made.stdout}")
+            raise SetupFailed(f"{task.name}: the setup failed:\n{made.stdout}")
         # Only what the agent does counts.
         record = repo / ".git" / "fit" / "journal.jsonl"
         counted = tmp / "counted"
@@ -206,7 +214,10 @@ def check(args):
     """Each task has to be possible, and must not count as done if nobody does anything."""
     todo = choose(args)
     with ThreadPoolExecutor(args.jobs) as pool:
-        rows = list(pool.map(lambda t: attempt(t, args, "solve", 60), todo))
+        try:
+            rows = list(pool.map(lambda t: attempt(t, args, "solve", 60), todo))
+        except SetupFailed as e:
+            raise SystemExit(str(e)) from None
     for r in rows:
         if r["early"]:
             print(f"{r['task']}: counts as done before anybody did anything")
@@ -225,15 +236,35 @@ def choose(args):
     return chosen
 
 
+def from_anywhere(agent):
+    """The command, with a script named from here named in full: it runs in the repository."""
+    first, _, rest = agent.partition(" ")
+    if "/" in first and Path(first).is_file():
+        first = shlex.quote(str(Path(first).resolve()))
+    return f"{first} {rest}".strip()
+
+
 def run(args):
     todo = [t for t in choose(args) for _ in range(args.repeat)]
+    agent = from_anywhere(args.agent)
+
+    def one(task):
+        try:
+            return attempt(task, args, agent, args.timeout)
+        except SetupFailed as e:
+            print(e, file=sys.stderr)
+
     with ThreadPoolExecutor(args.jobs) as pool:
-        rows = list(pool.map(lambda t: attempt(t, args, args.agent, args.timeout), todo))
+        tried = list(pool.map(one, todo))
+    # What the others did was paid for, so it is kept.
+    rows = [r for r in tried if r]
     show(rows)
     if args.json:
         Path(args.json).write_text(json.dumps(
             {"agent": args.agent, "tool": args.tool, "rows": rows}, indent=1))
-    return False
+    if len(rows) < len(tried):
+        print(f"{len(tried) - len(rows)} left out, as their setup failed")
+    return len(rows) < len(tried)
 
 
 def side_by_side(args, tools):

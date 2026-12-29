@@ -42,6 +42,23 @@ what was done, commands, errors, time, and turns and dollars if the agent report
   nothing like the first, and the second counts commits in a way that an ordinary merge does not meet.
 - Failed commands are those that end with an error, as with `git diff --quiet` if there are changes.
 - Models know git from countless examples, and fit only from its help. That is part of what is measured.
+  With `GUIDE=1`, `claude.sh` gives the agent what `fit guide` says from the start.
+
+### What came of it
+
+Claude Haiku 5.5 on 2026-12-29, with fit 0.16.1. Each of the 18 tasks was done three times with each:
+
+| | Done | Turns for each | Dollars for all |
+| --- | ---: | ---: | ---: |
+| git | 52 of 54 | 4.6 | 0.10 |
+| fit, known only from its help | 54 of 54 | 7.2 | 0.17 |
+| fit, with its guide from the start | 54 of 54 | 6.1 | 0.12 |
+
+**Agents need more turns with fit.** About half of the difference is gone if they know the guide. Two
+of 54 is too few to say that git gets less done: both times, the agent left work uncommitted that was
+to be on main. The most frequent error with fit was `fit log` with a branch or an option of `git log`.
+Times are left out, as the computer was busy with other things. One small model and small tasks say
+nothing about larger ones, or about several agents at once, which fit is made for.
 
 ## How it judges
 

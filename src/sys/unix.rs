@@ -97,6 +97,128 @@ impl Dir {
         })
     }
 
+    /// About all ordinary files in it, which macOS can tell at once in little more than half the
+    /// time. It may leave some out, or all.
+    #[cfg(target_os = "macos")]
+    pub fn all_facts(&mut self, mut each: impl FnMut(&[u8], Facts)) {
+        const REGULAR: u32 = 1; // VREG
+        const COMMON: u32 = libc::ATTR_CMN_RETURNED_ATTRS
+            | libc::ATTR_CMN_NAME
+            | libc::ATTR_CMN_OBJTYPE
+            | libc::ATTR_CMN_MODTIME
+            | libc::ATTR_CMN_CHGTIME
+            | libc::ATTR_CMN_OWNERID
+            | libc::ATTR_CMN_GRPID
+            | libc::ATTR_CMN_ACCESSMASK
+            | libc::ATTR_CMN_FILEID;
+        let mut wanted = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: COMMON,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: libc::ATTR_FILE_DATALENGTH,
+            forkattr: 0,
+        };
+        let mut all = vec![0u8; 32 << 10];
+        loop {
+            // SAFETY: the directory is open, and both buffers are as large as it says.
+            let count = unsafe {
+                libc::getattrlistbulk(
+                    self.file.as_raw_fd(),
+                    (&raw mut wanted).cast(),
+                    all.as_mut_ptr().cast(),
+                    all.len(),
+                    0,
+                )
+            };
+            if count <= 0 {
+                return;
+            }
+            let mut rest = &all[..];
+            for _ in 0..count {
+                let n = |at: usize| {
+                    let bytes = rest.get(at..at + 4)?;
+                    Some(u32::from_ne_bytes(bytes.try_into().ok()?))
+                };
+                let Some(length) = n(0).map(|length| length as usize) else {
+                    return;
+                };
+                // First the length, then which attributes there are, in five groups, and then
+                // these, in the order of their bits. If one is missing, the others move up.
+                let facts = || {
+                    if (n(4)? | libc::ATTR_CMN_RETURNED_ATTRS) != COMMON
+                        || n(16)? != libc::ATTR_FILE_DATALENGTH
+                        || n(32)? != REGULAR
+                    {
+                        return None;
+                    }
+                    // Where it is, counted from here, and how long, with a zero byte.
+                    let start = 24 + n(24)? as usize;
+                    let name = rest.get(start..start + (n(28)? as usize).checked_sub(1)?)?;
+                    // Seconds have eight bytes, of which an index keeps the lower four.
+                    let time = |at: usize| Some((n(at)? as i32, n(at + 8)?));
+                    let facts = Facts {
+                        file: true,
+                        link: false,
+                        mtime: time(36)?,
+                        ctime: time(52)?,
+                        uid: n(68)?,
+                        gid: n(72)?,
+                        runs: n(76)? & 0o100 != 0,
+                        ino: n(80)?,
+                        size: n(88)?,
+                    };
+                    Some((name, facts))
+                };
+                if let Some((name, facts)) = facts() {
+                    each(name, facts);
+                }
+                match rest.get(length..) {
+                    Some(after) if length > 0 => rest = after,
+                    _ => return,
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn all_facts(&mut self, _: impl FnMut(&[u8], Facts)) {}
+
+    /// Only a directory itself, and not what a link leads to.
+    pub fn open_real(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let how = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        Ok(Self {
+            file: OpenOptions::new().read(true).custom_flags(how).open(path)?,
+            name: Vec::new(),
+        })
+    }
+
+    /// Make a new file in it, to write to.
+    pub fn create(&mut self, name: &[u8], runs: bool) -> io::Result<File> {
+        use std::os::fd::FromRawFd;
+        self.name.clear();
+        self.name.extend(name);
+        self.name.push(0);
+        let name = CStr::from_bytes_with_nul(&self.name).map_err(io::Error::other)?;
+        let how =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mode: libc::c_uint = if runs { 0o777 } else { 0o666 };
+        loop {
+            // SAFETY: the directory is open, and the name ends in a zero byte.
+            let new = unsafe { libc::openat(self.file.as_raw_fd(), name.as_ptr(), how, mode) };
+            if new >= 0 {
+                // SAFETY: it was just opened, and nobody else has it.
+                return Ok(unsafe { File::from_raw_fd(new) });
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    }
+
     /// About the file itself, if it is a link.
     pub fn facts(&mut self, name: &[u8]) -> io::Result<Facts> {
         self.name.clear();
@@ -580,5 +702,39 @@ mod tests {
         }
         let gone = started[0].id();
         assert!(children(gone).is_empty());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod at_once {
+    use super::*;
+
+    #[test]
+    fn all_at_once_says_the_same_as_one_by_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        // More than fits in one answer, with names of all lengths.
+        for i in 0..400 {
+            let name = format!("{i}{}", "n".repeat(i % 200));
+            fs::write(tmp.path().join(name), "x".repeat(i)).unwrap();
+        }
+        fs::write(tmp.path().join("caf\u{e9}"), "").unwrap();
+        fs::create_dir(tmp.path().join("dir")).unwrap();
+        symlink(b"dir", &tmp.path().join("link")).unwrap();
+        let mut program = OpenOptions::new();
+        let program = runnable(program.write(true).create_new(true), true);
+        program.open(tmp.path().join("program")).unwrap();
+
+        let told = |f: &Facts| {
+            let kind = (f.file, f.link, f.runs);
+            (kind, f.ctime, f.mtime, f.ino, f.uid, f.gid, f.size)
+        };
+        let mut dir = Dir::open(tmp.path()).unwrap();
+        let mut all = Vec::new();
+        dir.all_facts(|name, facts| all.push((name.to_vec(), told(&facts))));
+        // All but the directory and the link.
+        assert_eq!(all.len(), 402);
+        for (name, facts) in all {
+            assert_eq!(told(&dir.facts(&name).unwrap()), facts);
+        }
     }
 }

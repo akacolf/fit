@@ -465,6 +465,14 @@ impl Repo {
 
     /// The workspace the command was run from, if any.
     pub fn current(&self) -> Result<Option<Workspace>> {
+        // Its directory mostly has its name. Then the others need not be read, of which there
+        // can be many.
+        if let Some(name) = self.cwd_top.file_name().and_then(|name| name.to_str())
+            && let Ok(Some(ws)) = self.find(name)
+            && ws.path == self.cwd_top
+        {
+            return Ok(Some(ws));
+        }
         let (all, damaged) = self.load_workspaces()?;
         let here = all
             .into_iter()

@@ -46,7 +46,9 @@ fn names_in(repo: &Repo, ws: &Workspace) -> Result<(Option<IndexFile>, String)> 
 /// The names in an index, one on each line. `None` if there are some that have to be written in
 /// another way, or are in another order.
 fn as_text(index: &IndexFile) -> Option<String> {
-    let mut text = String::new();
+    // Once, as it can be long, and to make it longer again and again takes more than the rest.
+    let length = index.entries().map(|entry| entry.path.len() + 1).sum();
+    let mut text = String::with_capacity(length);
     let mut last: &[u8] = b"";
     for entry in index.entries() {
         if entry.path <= last || entry.path[0] == b'"' {

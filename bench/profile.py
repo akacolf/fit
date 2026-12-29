@@ -61,7 +61,12 @@ def making(home, repo, fit, data, rounds=9):
                             "--from", "main"], cwd=repo, stdout=subprocess.DEVNULL,
                            stderr=subprocess.PIPE, text=True)
     print("\n".join(calls.stderr.splitlines()[:24]), flush=True)
-    for name in ("perf", "traced"):
+    # When it waits for the disk, and how long.
+    waits = subprocess.run(["strace", "-f", "-r", "-T", "-e", "trace=fsync,fdatasync,execve,rename,mkdir",
+                            fit, "start", "waits", "--from", "main"], cwd=repo,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    print("\n".join(l[:170] for l in waits.stderr.splitlines() if "/p" not in l), flush=True)
+    for name in ("perf", "traced", "waits"):
         shutil.rmtree(home / "proj.fit" / name)
 
 

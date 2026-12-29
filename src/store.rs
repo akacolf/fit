@@ -86,6 +86,30 @@ pub fn use_index(repo: &Repository, index: &mut Index) -> Result<(), Error> {
     }
 }
 
+/// Where libgit2 looks for the settings and attributes of this kind.
+#[cfg(unix)]
+pub fn places(level: ConfigLevel) -> Result<Vec<std::path::PathBuf>, Error> {
+    // SAFETY: nothing here ever changes these.
+    let all = unsafe { git2::opts::get_search_path(level) }?;
+    let all = std::ffi::OsString::from(all.to_string_lossy().into_owned());
+    Ok(std::env::split_paths(&all).collect())
+}
+
+/// The checksum that ends the files of git, over all before it.
+#[cfg(unix)]
+pub fn sha1(data: &[u8]) -> Option<[u8; 20]> {
+    use std::ffi::{c_int, c_uchar, c_void};
+    unsafe extern "C" {
+        fn git_hash_buf(out: *mut c_uchar, data: *const c_void, len: usize, kind: c_int) -> c_int;
+    }
+    const SHA1: c_int = 1;
+    raw::init();
+    let mut out = [0; 20];
+    // SAFETY: the data has this length, and a SHA-1 fits in `out`.
+    let code = unsafe { git_hash_buf(out.as_mut_ptr(), data.as_ptr().cast(), data.len(), SHA1) };
+    (code == 0).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;

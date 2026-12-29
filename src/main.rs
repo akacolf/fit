@@ -15,6 +15,8 @@ mod error;
 mod evolve;
 mod files;
 mod filter;
+#[cfg(unix)]
+mod fresh;
 mod gc;
 mod git;
 mod github;

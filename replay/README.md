@@ -66,7 +66,7 @@ nothing about larger ones, or about several agents at once, which fit is made fo
   matter. The state is looked at with git, not with fit, wherever git can see it.
 - `check` runs in CI, with fit and with git. It does every task with the solution that comes with it, and makes sure that
   the task does not count as done before that.
-- Commands and errors are counted from [what fit remembers](../README.md#what-fit-remembers), so
+- Commands and errors are counted from [what fit remembers](../docs/guide.md#what-fit-remembers), so
   a fit that keeps no such record shows none.
 - 6 of the 20 tasks are **held back**: of these, `run` and `compare` only show the sum. A change
   that helps the others but not these is tuned to the tasks, and `compare` calls it "not clear".

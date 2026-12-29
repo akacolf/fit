@@ -41,7 +41,7 @@ fit repo fork                          # your copy on GitHub, as the remote `for
 fit start my-change                    # a branch, and a workspace at ../fit.fit/my-change
 ```
 
-Use a [released version](README.md#install) for this, not the one you are building. Plain git and
+Use a [released version](docs/install.md) for this, not the one you are building. Plain git and
 a fork work just as well: nobody will see the difference.
 
 ## Making a change
@@ -49,7 +49,7 @@ a fork work just as well: nobody will see the difference.
 - Add a test for what you change. For a bug, one that fails without the fix. Most tests are in
   `tests/` and run the `fit` binary on real repositories; those for GitHub use stand-ins for `curl`
   and `ssh` in `tests/shim`, so no test needs an account.
-- Update `README.md` if you change what a command does or prints.
+- Update `docs/` if you change what a command does or prints. `README.md` is only for the first steps.
 - Do not start `git` or `gh` from fit's own code. Use libgit2 or what is in `src`.
 - fit must not lose anyone's work, ask questions or open an editor. If it cannot do something, it
   says so and changes nothing.

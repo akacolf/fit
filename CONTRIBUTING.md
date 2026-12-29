@@ -83,7 +83,6 @@ fit pr checks my-change --watch
   does, in the imperative, without a prefix or a full stop.
 - Say in the description what changes for people who use fit, and why.
 - If a check fails, fix it in the same branch and push again.
-- A maintainer merges it. Only the pull requests of the repository's owner are merged automatically.
 - Pull requests are merged with a merge commit, so your commits stay as they are. Leave out those
   that only fix an earlier one of the same pull request.
 

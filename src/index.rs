@@ -513,7 +513,7 @@ mod tests {
                 index.tree();
                 index.places();
                 index.entries().count();
-                index.paths().for_each(|(_, at)| drop(index.noted(at)));
+                index.paths().map(|(_, at)| index.noted(at)).count();
             }
         }
     }

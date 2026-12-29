@@ -1,129 +1,129 @@
 {
   "about": {
     "fit": "fit 0.16.1",
-    "fit_sha256": "2353e2455bb81af4fb592df90c2ba436c522ba5465703456ca86c329421de7a3",
+    "fit_sha256": "91ab49c7a5bad09b53e21e0579ca60594a1a70e33ae9cdfe564cc6be369bdff4",
     "git": "git version 2.56.1",
     "jj": "jj 0.48.0-7c41378fabc3603d72c4b77fc3ab77cc0aab1412",
     "system": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43",
     "machine": "x86_64",
     "cpus": 4,
-    "load": 1.7,
-    "started": "2026-12-29T17:58:24Z",
+    "load": 2.0,
+    "started": "2026-12-29T19:44:52Z",
     "suite": "sleep",
     "bad": 0,
     "test_seconds": 1,
-    "run": "https://github.com/akacolf/fit/actions/runs/52580119692"
+    "run": "https://github.com/akacolf/fit/actions/runs/52599186856"
   },
   "rows": [
     {
       "step": "status, nothing changed",
       "files": 10000,
-      "git_ms": 14.4,
-      "fit_ms": 10.8,
-      "jj_ms": 31.9,
-      "git_cpu_ms": 26.7,
-      "fit_cpu_ms": 28.4,
-      "jj_cpu_ms": 55.2,
-      "times_as_fast": 1.33
+      "git_ms": 13.5,
+      "fit_ms": 11.3,
+      "jj_ms": 30.4,
+      "git_cpu_ms": 26.6,
+      "fit_cpu_ms": 27.5,
+      "jj_cpu_ms": 56.4,
+      "times_as_fast": 1.19
     },
     {
       "step": "history, 20 commits",
       "files": 10000,
-      "git_ms": 2.4,
-      "fit_ms": 3.4,
-      "jj_ms": 35.3,
-      "git_cpu_ms": 2.2,
-      "fit_cpu_ms": 3.2,
-      "jj_cpu_ms": 58.5,
-      "times_as_fast": 0.71
+      "git_ms": 2.2,
+      "fit_ms": 2.3,
+      "jj_ms": 33.6,
+      "git_cpu_ms": 2.0,
+      "fit_cpu_ms": 2.2,
+      "jj_cpu_ms": 58.9,
+      "times_as_fast": 0.96
     },
     {
       "step": "list the files",
       "files": 10000,
       "git_ms": 2.8,
-      "fit_ms": 6.8,
-      "jj_ms": 62.0,
-      "git_cpu_ms": 2.6,
-      "fit_cpu_ms": 11.6,
-      "jj_cpu_ms": 86.9,
-      "times_as_fast": 0.41
+      "fit_ms": 3.8,
+      "jj_ms": 67.7,
+      "git_cpu_ms": 2.7,
+      "fit_cpu_ms": 7.2,
+      "jj_cpu_ms": 92.7,
+      "times_as_fast": 0.74
     },
     {
       "step": "search in all files",
       "files": 10000,
-      "git_ms": 43.3,
-      "fit_ms": 27.3,
+      "git_ms": 51.8,
+      "fit_ms": 26.4,
       "jj_ms": null,
-      "git_cpu_ms": 138.4,
-      "fit_cpu_ms": 90.6,
+      "git_cpu_ms": 169.4,
+      "fit_cpu_ms": 91.1,
       "jj_cpu_ms": null,
-      "times_as_fast": 1.59
+      "times_as_fast": 1.96
     },
     {
       "step": "status, 1 file changed",
       "files": 10000,
-      "git_ms": 14.3,
-      "fit_ms": 12.5,
-      "jj_ms": 51.4,
-      "git_cpu_ms": 26.1,
-      "fit_cpu_ms": 30.1,
-      "jj_cpu_ms": 73.2,
-      "times_as_fast": 1.14
+      "git_ms": 13.7,
+      "fit_ms": 8.3,
+      "jj_ms": 52.4,
+      "git_cpu_ms": 26.4,
+      "fit_cpu_ms": 21.9,
+      "jj_cpu_ms": 71.7,
+      "times_as_fast": 1.65
     },
     {
       "step": "diff, 1 file changed",
       "files": 10000,
-      "git_ms": 9.3,
-      "fit_ms": 13.0,
-      "jj_ms": 50.4,
+      "git_ms": 9.0,
+      "fit_ms": 8.4,
+      "jj_ms": 48.8,
       "git_cpu_ms": 21.6,
-      "fit_cpu_ms": 30.2,
-      "jj_cpu_ms": 72.6,
-      "times_as_fast": 0.72
+      "fit_cpu_ms": 21.9,
+      "jj_cpu_ms": 70.7,
+      "times_as_fast": 1.07
     },
     {
       "step": "save 1 changed file",
       "files": 10000,
-      "git_ms": 29.1,
-      "fit_ms": 14.7,
-      "jj_ms": 71.2,
-      "git_cpu_ms": 55.7,
-      "fit_cpu_ms": 31.4,
-      "jj_cpu_ms": 93.5,
-      "times_as_fast": 1.98
+      "git_ms": 30.7,
+      "fit_ms": 12.1,
+      "jj_ms": 151.1,
+      "git_cpu_ms": 56.0,
+      "fit_cpu_ms": 24.0,
+      "jj_cpu_ms": 82.4,
+      "times_as_fast": 2.54
     },
     {
       "step": "save 50 changed files",
       "files": 10000,
-      "git_ms": 43.7,
-      "fit_ms": 33.8,
-      "jj_ms": 85.4,
-      "git_cpu_ms": 69.0,
-      "fit_cpu_ms": 49.7,
-      "jj_cpu_ms": 106.7,
-      "times_as_fast": 1.29
+      "git_ms": 47.4,
+      "fit_ms": 41.2,
+      "jj_ms": 154.2,
+      "git_cpu_ms": 71.5,
+      "fit_cpu_ms": 50.0,
+      "jj_cpu_ms": 100.2,
+      "times_as_fast": 1.15
     },
     {
       "step": "status of the main tree",
       "files": 10000,
-      "git_ms": 14.1,
-      "fit_ms": 11.0,
+      "git_ms": 13.2,
+      "fit_ms": 7.1,
       "jj_ms": null,
-      "git_cpu_ms": 26.5,
-      "fit_cpu_ms": 29.1,
+      "git_cpu_ms": 24.6,
+      "fit_cpu_ms": 19.5,
       "jj_cpu_ms": null,
-      "times_as_fast": 1.28
+      "times_as_fast": 1.86
     },
     {
       "step": "branch and working tree",
       "files": 10000,
-      "git_ms": 281.4,
-      "fit_ms": 315.2,
+      "git_ms": 271.5,
+      "fit_ms": 384.6,
       "jj_ms": null,
-      "git_cpu_ms": 280.8,
-      "fit_cpu_ms": 1088.8,
+      "git_cpu_ms": 270.6,
+      "fit_cpu_ms": 1217.5,
       "jj_cpu_ms": null,
-      "times_as_fast": 0.89
+      "times_as_fast": 0.71
     }
   ]
 }

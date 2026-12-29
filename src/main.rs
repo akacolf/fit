@@ -7,6 +7,7 @@ mod claims;
 mod clone;
 mod commands;
 mod conflicts;
+mod copy;
 mod crash;
 mod credential;
 mod env;

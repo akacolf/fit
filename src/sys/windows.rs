@@ -17,12 +17,17 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, STILL_ACTIVE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, LOCKFILE_EXCLUSIVE_LOCK,
+    LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
-use windows_sys::Win32::System::IO::OVERLAPPED;
+use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
+use windows_sys::Win32::System::Ioctl::{
+    DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE, FSCTL_GET_INTEGRITY_INFORMATION,
+    FSCTL_GET_INTEGRITY_INFORMATION_BUFFER, FSCTL_SET_REPARSE_POINT,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
     JobObjectBasicAccountingInformation, QueryInformationJobObject, TerminateJobObject,
@@ -164,6 +169,121 @@ pub fn has_links(repo: &Repository) -> bool {
     let set = repo.config().and_then(|c| c.get_bool("core.symlinks"));
     // Git for Windows, too, only makes links if it is told that they work.
     set.unwrap_or(false)
+}
+
+/// Ask the file system for something, with `input` and room for an answer.
+fn control<I: ?Sized, O>(
+    file: &File,
+    code: u32,
+    input: Option<&I>,
+    answer: Option<&mut O>,
+) -> io::Result<()> {
+    let (from, from_len) = input.map_or((std::ptr::null(), 0), |i| {
+        ((&raw const *i).cast(), size_of_val(i) as u32)
+    });
+    let (to, to_len) = answer.map_or((std::ptr::null_mut(), 0), |o| {
+        ((&raw mut *o).cast(), size_of::<O>() as u32)
+    });
+    let mut got = 0;
+    // SAFETY: both are as long as we say, and the file is open.
+    checked(unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            code,
+            from,
+            from_len,
+            to,
+            to_len,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    })
+}
+
+/// Make an empty file a clone of another one, if the file system can do that, as the ReFS of
+/// a Dev Drive can.
+pub fn share_blocks(from: &File, to: &File) -> io::Result<()> {
+    // Only file systems that can clone answer this. Clones are made of whole clusters.
+    let mut facts = FSCTL_GET_INTEGRITY_INFORMATION_BUFFER::default();
+    control::<(), _>(
+        from,
+        FSCTL_GET_INTEGRITY_INFORMATION,
+        None,
+        Some(&mut facts),
+    )?;
+    let cluster = u64::from(facts.ClusterSizeInBytes).max(1);
+    let len = from.metadata()?.len();
+    to.set_len(len)?;
+    let end = len.div_ceil(cluster) * cluster;
+    // One request is for less than 4 GB.
+    const MOST: u64 = 1 << 30;
+    let mut at = 0;
+    while at < end {
+        let count = MOST.min(end - at);
+        let extents = DUPLICATE_EXTENTS_DATA {
+            FileHandle: from.as_raw_handle(),
+            SourceFileOffset: at as i64,
+            TargetFileOffset: at as i64,
+            ByteCount: count as i64,
+        };
+        control::<_, ()>(to, FSCTL_DUPLICATE_EXTENTS_TO_FILE, Some(&extents), None)?;
+        at += count;
+    }
+    Ok(())
+}
+
+/// Make a link to a directory that needs no special rights. It has to have a full path.
+pub fn junction(target: &Path, link: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const MOUNT_POINT: u32 = 0xA000_0003;
+    let plain: Vec<u16> = target.as_os_str().encode_wide().collect();
+    let real: Vec<u16> = r"\??\"
+        .encode_utf16()
+        .chain(plain.iter().copied())
+        .collect();
+    // Where each of the two names is and how long, in bytes, and then the names.
+    let bytes = |units: usize| u16::try_from(units * 2).map_err(|_| io::ErrorKind::InvalidInput);
+    let mut data = vec![
+        0,
+        bytes(real.len())?,
+        bytes(real.len() + 1)?,
+        bytes(plain.len())?,
+    ];
+    data.extend(real.into_iter().chain([0]).chain(plain).chain([0]));
+    let tag = [MOUNT_POINT as u16, (MOUNT_POINT >> 16) as u16];
+    let head = tag.into_iter().chain([bytes(data.len())?, 0]);
+    let all: Vec<u16> = head.chain(data).collect();
+    fs::create_dir(link)?;
+    let made = File::options()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(link)
+        .and_then(|dir| control::<_, ()>(&dir, FSCTL_SET_REPARSE_POINT, Some(&all[..]), None));
+    made.inspect_err(|_| drop(fs::remove_dir(link)))
+}
+
+/// Make a link that says the same as another one. Junctions, which pnpm uses in `node_modules`,
+/// always have full paths: what leads into the original has to lead into the copy instead.
+pub fn copy_link(from: &Path, to: &Path, (old, new): (&Path, &Path)) -> io::Result<()> {
+    use std::os::windows::fs::FileTypeExt as _;
+    let target = fs::read_link(from)?;
+    let is_dir = fs::symlink_metadata(from)?.file_type().is_symlink_dir();
+    if is_dir && target.is_absolute() {
+        return match target.strip_prefix(old) {
+            Ok(inside) => junction(&new.join(inside), to),
+            Err(_) => junction(&target, to),
+        };
+    }
+    match is_dir {
+        true => std::os::windows::fs::symlink_dir(target, to),
+        false => std::os::windows::fs::symlink_file(target, to),
+    }
+}
+
+/// Directories have no rights to copy, and nobody goes by their times.
+pub fn finish_dir(_: &Path, _: &Metadata) -> io::Result<()> {
+    Ok(())
 }
 
 pub fn symlink(target: &[u8], link: &Path) -> io::Result<()> {

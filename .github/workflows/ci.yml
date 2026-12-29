@@ -39,3 +39,50 @@ jobs:
         run: |
           python3 replay/replay.py check --fit target/debug/fit
           python3 replay/replay.py check --with git
+
+  # File systems on which a workspace shares disk space with the main working tree.
+  shares:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, fs: btrfs }
+          - { os: ubuntu-latest, fs: xfs }
+          - { os: windows-latest, fs: refs }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y -qq btrfs-progs xfsprogs
+          truncate -s 4G "$RUNNER_TEMP/disk"
+          mkfs.${{ matrix.fs }} "$RUNNER_TEMP/disk"
+          sudo mkdir /mnt/shares
+          sudo mount -o loop "$RUNNER_TEMP/disk" /mnt/shares
+          sudo chown "$USER" /mnt/shares
+          echo "TMPDIR=/mnt/shares" >> "$GITHUB_ENV"
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $disk = "$env:RUNNER_TEMP\shares.vhdx"
+          "create vdisk file=`"$disk`" maximum=20480 type=expandable`nselect vdisk file=`"$disk`"`nattach vdisk" | Set-Content "$env:RUNNER_TEMP\make.txt"
+          diskpart /s "$env:RUNNER_TEMP\make.txt"
+          $number = (Get-Disk | Where-Object Location -eq $disk).Number
+          Initialize-Disk -Number $number -PartitionStyle GPT
+          New-Partition -DiskNumber $number -UseMaximumSize -DriveLetter S | Out-Null
+          Format-Volume -DriveLetter S -FileSystem ReFS -Confirm:$false
+          New-Item -ItemType Directory S:\tmp | Out-Null
+          "TEMP=S:\tmp", "TMP=S:\tmp" >> $env:GITHUB_ENV
+      - run: cargo test --locked --test cli -- share cloned warm if_cloning
+        env:
+          FIT_TEST_SHARES: "1"
+      - run: cargo test --locked --bin fit copy::
+      - if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked
+          python3 bench/bench.py space --files 5000
+          echo "On the runner's own disk, which cannot share:"
+          TMPDIR="$RUNNER_TEMP" python3 bench/bench.py space --files 5000

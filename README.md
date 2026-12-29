@@ -254,8 +254,9 @@ one. All commands that fit runs, tests too, are told:
 
 ### Many agents on a small computer
 
-A workspace is only files: nothing runs for it while nobody works there. On a Mac, its files share
-their disk space with the main working tree until they change, and so do those of `--warm`. What
+A workspace is only files: nothing runs for it while nobody works there. On a Mac, on
+Btrfs, XFS and a Dev Drive, its files share their disk space with the main working tree until they
+change, and so do those of `--warm`. What
 takes memory and keeps the cores busy is what agents run in it, so fit holds that back:
 
 - Over all your repositories, only so many runs of fit have a setup or tests going at once: half as
@@ -804,8 +805,12 @@ credential helpers keep. fit never starts git.
 - `land` runs the hooks `pre-commit`, `prepare-commit-msg` and `commit-msg` in the workspace,
   on the workspace's own changes. If one changes files, they are looked at again and land that
   way. `--no-hooks` skips them. 0.7.0 and older never ran them. `checkpoint` does not either.
-- `--warm` shares disk blocks on filesystems that can (APFS, Btrfs, XFS) and
-  makes a full copy elsewhere.
+- New workspaces and `--warm` share disk space with the main working tree on file systems that can
+  do that: APFS, Btrfs, XFS, and ReFS, which a Dev Drive on Windows has. On others, such as ext4
+  and NTFS, they are full copies. Of the files that git knows, only those are shared that are
+  unchanged in the main working tree, and only from 2000 files on.
+- `--warm` leaves out pipes and sockets. On Windows, junctions into the copied directory, as pnpm
+  makes them, lead into the copy.
 - Changes inside submodules are not captured, and `land --verify` does not fetch
   submodules for the tests.
 - In a clone without all contents (`git clone --filter`), fit cannot get what is missing:

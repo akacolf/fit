@@ -490,7 +490,7 @@ fn fill(url: &str, path: &Path, branch: Option<&str>, depth: i32) -> Result<()> 
             id
         }
     };
-    files::fill(&r, commit, &[])?;
+    files::fill(&r, commit, &[], None)?;
     let new = commit.to_string();
     let nothing = "0".repeat(new.len());
     hooks::tell(&r, "post-checkout", &[&nothing, &new, "1"], "");

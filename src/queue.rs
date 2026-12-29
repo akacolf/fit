@@ -14,7 +14,8 @@
 //! A request file stays locked while its process lives, so requests of killed
 //! processes are recognised and thrown away.
 
-use crate::commands::{check_warm, clone_path, conflict, short};
+use crate::commands::{check_warm, conflict, short};
+use crate::copy::copy;
 use crate::crash::step;
 use crate::env::Env;
 use crate::error::{Error, Result};
@@ -744,7 +745,7 @@ impl<'a> TestSite<'a> {
         for path in warm {
             // It may be gone from the main tree, or no longer be ignored.
             if check_warm(self.repo, path).is_ok() {
-                clone_path(&self.repo.root.join(path), &self.path.join(path))?;
+                copy(&self.repo.root.join(path), &self.path.join(path))?;
             }
         }
         Ok(())

@@ -1,7 +1,7 @@
 use crate::change::from_top;
 use crate::claims;
-use crate::clone::clone_dir;
-use crate::crash::{note, step};
+use crate::copy::copy;
+use crate::crash::step;
 use crate::env::{self, Env};
 use crate::error::{Error, Result};
 use crate::evolve;
@@ -20,7 +20,6 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -265,7 +264,7 @@ fn populate(
         None => (base_tree, base),
     };
     for dir in &ws.warm {
-        clone_path(&repo.root.join(dir), &ws.path.join(dir))?;
+        copy(&repo.root.join(dir), &ws.path.join(dir))?;
     }
     // Until it is saved, whoever deletes or renames a branch does not know that this
     // workspace lands on it.
@@ -329,40 +328,6 @@ pub fn check_warm(repo: &Repo, path: &Path) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Copy a path, sharing disk blocks where the filesystem supports it.
-pub fn clone_path(from: &Path, to: &Path) -> Result<()> {
-    if let Some(parent) = to.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    // One step for all of it, where `cp` clones file by file. A build has thousands. It does
-    // not work between disks, for example.
-    let whole = fs::symlink_metadata(from)?.is_dir() && fs::symlink_metadata(to).is_err();
-    if whole {
-        if clone_dir(from, to).is_ok() {
-            note("cloned whole");
-            return Ok(());
-        }
-        // `cp` would put its copy inside of what is there.
-        if fs::symlink_metadata(to).is_ok() {
-            fs::remove_dir_all(to)?;
-        }
-    }
-    let flags: &[&str] = if cfg!(target_os = "macos") {
-        &["-c", "-R", "-p"]
-    } else {
-        &["-R", "-p", "--reflink=auto"]
-    };
-    let out = Command::new("cp").args(flags).arg(from).arg(to).output()?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(Error::new(
-            "copy_failed",
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ))
-    }
 }
 
 pub fn list(repo: &Repo) -> Result<Report> {

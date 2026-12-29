@@ -1353,6 +1353,8 @@ pub fn drop_delivered(repo: &Repo, ws: &Workspace) -> Result<Report> {
 /// Larger files that git ignores are not kept, nor more than so many.
 const KEEP_BYTES: u64 = 10 * 1024 * 1024;
 const KEEP_FILES: usize = 100;
+/// How long the copies stay, as they can hold secrets.
+const KEEP_DAYS: u64 = 30;
 
 /// What `drop` did with the files that git ignores, which no checkpoint has.
 #[derive(Default)]
@@ -1395,6 +1397,24 @@ fn keep_ignored(repo: &Repo, ws: &Workspace, head: &str) -> Result<Ignored> {
     done.deleted
         .extend(dirs.iter().map(|dir| format!("{}/", dir.display())));
     Ok(done)
+}
+
+/// Remove copies that `keep_ignored` made long ago. What cannot be removed now is tried again
+/// by the next `drop`.
+fn remove_old_copies(repo: &Repo) {
+    let below = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten();
+    for workspace in below(&repo.state.join("dropped")) {
+        for copies in below(&workspace.path()) {
+            // The directory is as old as the copies. If it is newer than now, the clock was
+            // changed, and nobody knows.
+            let made = copies.metadata().and_then(|m| m.modified());
+            let age = made.ok().and_then(|made| made.elapsed().ok());
+            if age.is_some_and(|age| age.as_secs() >= KEEP_DAYS * 86400) {
+                let _ = fs::remove_dir_all(copies.path());
+            }
+        }
+        let _ = fs::remove_dir(workspace.path()); // only works if it is empty
+    }
 }
 
 /// With `only_landed`, look again whether there is something to land, now that no one else can
@@ -1440,6 +1460,7 @@ fn drop_if(repo: &Repo, ws: &Workspace, teardown: bool, only_landed: bool) -> Re
     if repo.workspaces()?.is_empty() {
         queue::tidy(repo);
     }
+    remove_old_copies(repo);
 
     let mut text = format!(
         "dropped '{}'\n  to bring it back: fit spawn {} --onto {} --from {}",
@@ -1450,7 +1471,10 @@ fn drop_if(repo: &Repo, ws: &Workspace, teardown: bool, only_landed: bool) -> Re
     );
     if let Some(dir) = &ignored.dir {
         let files = ignored.kept.join(", ");
-        text += &format!("\n  kept git-ignored files in {}: {files}", dir.display());
+        text += &format!(
+            "\n  kept git-ignored files for {KEEP_DAYS} days in {}: {files}",
+            dir.display()
+        );
     }
     if !ignored.deleted.is_empty() {
         text += &format!(

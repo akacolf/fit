@@ -32,3 +32,18 @@ pub fn make_runnable(file: &Path) {
 pub fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
+
+/// Make a directory look as if it was last changed so many days ago.
+pub fn age_dir(dir: &Path, days: u64) {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS, without which no directory opens
+        options.access_mode(0x100).custom_flags(0x0200_0000);
+    }
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86400);
+    options.open(dir).unwrap().set_modified(then).unwrap();
+}

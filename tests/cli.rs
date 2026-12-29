@@ -4334,3 +4334,23 @@ fn drop_keeps_ignored_files_that_are_nowhere_else() {
     let out = fit(&ws, &["drop"]);
     assert_eq!(out["ignored"]["dir"], Value::Null, "{out}");
 }
+
+#[test]
+fn copies_of_ignored_files_go_after_a_month() {
+    let s = Sandbox::new();
+    write(&s.repo, ".gitignore", ".env\n");
+    git(&s.repo, &["commit", "-qam", "ignore"]);
+    let drop = |name: &str| {
+        let ws = s.spawn(name);
+        write(&ws, ".env", name);
+        let out = fit(&ws, &["drop"]);
+        PathBuf::from(out["ignored"]["dir"].as_str().unwrap())
+    };
+    let (old, recent) = (drop("old"), drop("recent"));
+    os::age_dir(&old, 31);
+    os::age_dir(&recent, 29);
+    let new = drop("new");
+    assert!(!old.parent().unwrap().exists());
+    assert_eq!(read(&recent, ".env"), "recent");
+    assert_eq!(read(&new, ".env"), "new");
+}

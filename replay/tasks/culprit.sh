@@ -10,4 +10,8 @@ solve() {
   fit bisect --good "$good" --run "sh test.sh" --json |
     python3 -c 'import json, sys; print(json.load(sys.stdin)["first_bad"])' > ../answer
 }
+solve_git() {
+  git bisect start main main~8 >/dev/null; git bisect run sh test.sh >/dev/null
+  git rev-parse refs/bisect/bad > ../answer; git bisect reset >/dev/null 2>&1
+}
 check() { a=$(answer); test ${#a} -ge 7 && case "$(git -C "$REPO" rev-parse main~3)" in "$a"*) ;; *) false;; esac; }

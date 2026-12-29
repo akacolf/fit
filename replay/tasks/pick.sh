@@ -7,4 +7,5 @@ setup() {
   git checkout -q main
 }
 solve() { fit spawn typo && cd "$(ws typo)" && fit pick experiment~1 && fit land -m "Fix the typo"; }
+solve_git() { git cherry-pick experiment~1 >/dev/null; }
 check() { holds main b.txt fixed && lacks main wild.txt; }

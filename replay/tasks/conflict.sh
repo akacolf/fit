@@ -9,4 +9,9 @@ solve() {
   cd "$(ws late)"; at=$(git -C "$REPO" rev-parse main)
   printf 'early\nlate\n' > b.txt; fit resolve --at "$at" b.txt && fit land -m "Late"
 }
+solve_git() {
+  cd "$(ws late)" && git commit -qam "Late" && ! git rebase -q main 2>/dev/null
+  printf 'early\nlate\n' > b.txt; git add b.txt && GIT_EDITOR=true git rebase --continue >/dev/null
+  cd "$REPO" && git merge -q --ff-only late
+}
 check() { holds main b.txt "$(printf 'early\nlate')"; }

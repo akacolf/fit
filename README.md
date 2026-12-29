@@ -43,7 +43,7 @@ to your `PATH`. To choose a version or another directory, set `FIT_VERSION` or
 `FIT_INSTALL_DIR` for `sh`:
 
 ```sh
-curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.16.0 sh
+curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.16.1 sh
 ```
 
 ### On Windows
@@ -768,6 +768,9 @@ credential helpers keep. fit never starts git.
   `land --verify` does not have this problem.
 - `why` repeats what agents said about themselves with `--agent`, `--model` and
   `--prompt`. It knows nothing about work landed before 0.3.0.
+- What fit notes about a workspace reaches the disk before it counts, so that a power cut does not
+  damage it. If such a file is damaged all the same, only that workspace cannot be used, and the
+  error `corrupt_state` names the file and says how to go on. `list` shows it in `damaged`.
 - Prompts and checkpoints stay local: a normal `git push` does not send
   `refs/fit/`, but `git push --mirror` does.
 - Git-ignored files are not checkpointed, and `drop` deletes them.

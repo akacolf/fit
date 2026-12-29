@@ -578,8 +578,8 @@ def bench_everyday(opts):
 
         # Both saved the same edits last, so neither may have missed any.
         for ws, commit in ((by_git, "by-git"), (by_fit, "refs/fit/ws/by-fit")):
-            wanted = (ws / "p0/m7/700.txt").read_text().strip()
-            if git(repo, "show", f"{commit}:p0/m7/700.txt") != wanted:
+            wanted = (ws / "p0/m0/0.txt").read_text().strip()
+            if git(repo, "show", f"{commit}:p0/m0/0.txt") != wanted:
                 raise RuntimeError(f"{commit} does not have the last edit")
         return rows
     finally:

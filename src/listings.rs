@@ -10,18 +10,22 @@
 //! names it had when that was found out. Whether something is ignored is not kept, as the rules
 //! for that can change without the directory changing.
 //!
+//! If all directories of an index were remembered, it is noted which index that was. As long as
+//! it is the same one, the names in it need not even be sorted by directory to compare them.
+//!
 //! This is only done on file systems that are known to keep these times. If the file with all
 //! this is lost, damaged or old, the directories are read.
 
-use crate::sys::{self, MetadataExt};
+use crate::sys::{self, MetadataExt, OsStrExt};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Changes with the form of the file.
-const HEAD: &[u8] = b"fit listings 1\n";
+const HEAD: &[u8] = b"fit listings 2\n";
 
 /// A directory that changed later than this before we looked is not remembered: with a clock
 /// that is not fine enough, it could change again without that showing. FAT has the coarsest,
@@ -60,6 +64,11 @@ pub struct Listing {
 pub struct Listings {
     file: PathBuf,
     all: HashMap<Vec<u8>, Listing>,
+    /// The index whose directories these are, each with the names it has there. Empty if some
+    /// are not here.
+    index: String,
+    /// The one there is now, if that is known.
+    now: Option<String>,
     /// The file system that this is about. Another one can be mounted below.
     dev: i64,
     /// Directories that changed since are not to be remembered.
@@ -74,10 +83,13 @@ impl Listings {
         }
         let dev = fs::symlink_metadata(top).ok()?.dev() as i64;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-        let all = fs::read(&file).ok().and_then(|data| parse(&data));
+        let known = fs::read(&file).ok().and_then(|data| parse(&data));
+        let (index, all) = known.unwrap_or_default();
         Some(Self {
             file,
-            all: all.unwrap_or_default(),
+            all,
+            index,
+            now: None,
             dev,
             before: i64::try_from(now.as_secs()).ok()? - SETTLED,
         })
@@ -89,6 +101,37 @@ impl Listings {
         let mut listings = Self::read(file, top)?;
         listings.before = i64::MAX;
         Some(listings)
+    }
+
+    /// Say which index they are compared with. Another state of it needs another text.
+    pub fn about(mut self, index: String) -> Self {
+        self.now = Some(index).filter(|index| !index.is_empty());
+        self
+    }
+
+    /// Whether the working tree has just the names that the index has, and others that are
+    /// ignored. `false` if a closer look has to tell.
+    pub fn say_the_same(
+        &self,
+        top: &Path,
+        ignored: impl Fn(&Path) -> crate::error::Result<bool>,
+    ) -> crate::error::Result<bool> {
+        if self.all.is_empty() || self.now.as_ref() != Some(&self.index) {
+            return Ok(false);
+        }
+        for (dir, listing) in &self.all {
+            let dir = Path::new(OsStr::from_bytes(dir));
+            let state = fs::symlink_metadata(top.join(dir)).map(|meta| State::of(&meta));
+            if !state.is_ok_and(|state| state == listing.state) {
+                return Ok(false);
+            }
+            for name in &listing.others {
+                if !ignored(&dir.join(OsStr::from_bytes(name)))? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// What is in a directory, if it has not changed and the index has the same names there.
@@ -107,11 +150,14 @@ impl Listings {
         self.all.len()
     }
 
-    /// Remember these too. That it cannot be written only costs time.
-    pub fn add(mut self, new: Vec<(Vec<u8>, Listing)>, dirs: impl Fn(&[u8]) -> bool) {
-        if new.is_empty() {
+    /// Remember these too. `whole` says that there is one now for each directory of the index.
+    /// That it cannot be written only costs time.
+    pub fn add(mut self, new: Vec<(Vec<u8>, Listing)>, dirs: impl Fn(&[u8]) -> bool, whole: bool) {
+        let index = self.now.take().filter(|_| whole);
+        if new.is_empty() && index.as_ref().is_none_or(|index| *index == self.index) {
             return;
         }
+        self.index = index.unwrap_or_default();
         self.all.retain(|dir, _| dirs(dir));
         self.all.extend(new);
         // Someone else may be reading or writing it.
@@ -129,6 +175,7 @@ impl Listings {
             body.extend((name.len() as u32).to_le_bytes());
             body.extend(name);
         };
+        name(&mut body, self.index.as_bytes());
         for (dir, listing) in &self.all {
             name(&mut body, dir);
             for n in listing.state.0 {
@@ -150,7 +197,8 @@ fn sum(body: &[u8]) -> u64 {
     hasher.finish()
 }
 
-fn parse(data: &[u8]) -> Option<HashMap<Vec<u8>, Listing>> {
+/// The index that they are about, and the listings.
+fn parse(data: &[u8]) -> Option<(String, HashMap<Vec<u8>, Listing>)> {
     fn number<const N: usize>(rest: &mut &[u8]) -> Option<[u8; N]> {
         let (number, after) = rest.split_first_chunk::<N>()?;
         *rest = after;
@@ -167,6 +215,7 @@ fn parse(data: &[u8]) -> Option<HashMap<Vec<u8>, Listing>> {
     if u64::from_le_bytes(number(&mut rest)?) != sum(rest) {
         return None;
     }
+    let index = String::from_utf8(name(&mut rest)?).ok()?;
     let mut all = HashMap::new();
     while !rest.is_empty() {
         let dir = name(&mut rest)?;
@@ -187,7 +236,7 @@ fn parse(data: &[u8]) -> Option<HashMap<Vec<u8>, Listing>> {
             },
         );
     }
-    Some(all)
+    Some((index, all))
 }
 
 /// Stands for the names that an index has in one directory, in order, and for which of them
@@ -214,6 +263,8 @@ mod tests {
         };
         Listings {
             file: PathBuf::new(),
+            index: "one".into(),
+            now: None,
             all: HashMap::from([
                 (b"".to_vec(), listing(1, &["target", "new\nline"])),
                 (b"a/b".to_vec(), listing(-2, &[])),
@@ -227,7 +278,7 @@ mod tests {
     fn what_is_written_is_read_again_unless_it_is_damaged() {
         let listings = sample();
         let text = listings.text();
-        assert_eq!(parse(&text), Some(listings.all));
+        assert_eq!(parse(&text), Some((listings.index, listings.all)));
         for length in 0..text.len() {
             assert_eq!(parse(&text[..length]), None, "{length}");
         }
@@ -236,6 +287,50 @@ mod tests {
             bad[at] ^= 0x10;
             assert_eq!(parse(&bad), None, "{at}");
         }
+    }
+
+    #[test]
+    fn the_same_index_and_directories_have_the_same_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("top");
+        fs::create_dir_all(top.join("a")).unwrap();
+        let file = tmp.path().join("listings");
+        let read = |index: &str| {
+            Listings::eager(file.clone(), &top)
+                .unwrap()
+                .about(index.into())
+        };
+        let look = |dir: &str| {
+            let state = State::of(&fs::symlink_metadata(top.join(dir)).unwrap());
+            let others = vec![b"built".to_vec()];
+            let known = 1;
+            (
+                dir.as_bytes().to_vec(),
+                Listing {
+                    state,
+                    known,
+                    others,
+                },
+            )
+        };
+        let same = |index: &str| read(index).say_the_same(&top, |_| Ok(true)).unwrap();
+        assert!(!same("one"));
+        read("one").add(vec![look(""), look("a")], |_| true, true);
+        assert!(same("one"));
+        assert!(!same("two") && !same(""));
+        // The rules can have changed.
+        let ignored = |path: &Path| Ok(path != Path::new("a/built"));
+        assert!(!read("one").say_the_same(&top, ignored).unwrap());
+        // Another index with the same names.
+        read("two").add(Vec::new(), |_| true, true);
+        assert!(same("two") && !same("one"));
+        // Not all are known any more.
+        read("three").add(vec![look("a")], |_| true, false);
+        assert!(!same("two") && !same("three"));
+        read("two").add(vec![look("a")], |_| true, true);
+        assert!(same("two"));
+        fs::write(top.join("a/new"), "").unwrap();
+        assert!(!same("two"));
     }
 
     #[test]

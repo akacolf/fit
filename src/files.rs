@@ -770,6 +770,8 @@ struct Seen {
     unclear: bool,
     /// What to remember of directories that were read.
     listings: Vec<(Vec<u8>, Listing)>,
+    /// How many directories are remembered as they are now, with these.
+    held: usize,
 }
 
 /// Compare one directory with what the index has of it, but not what is in others below.
@@ -824,6 +826,7 @@ fn look_at<T>(
             }
         }
         found.new.extend(listing.others.iter().map(|name| at(name)));
+        found.held += 1;
         return Ok(());
     }
     // Whether all is there that the index has, and each a directory if it has to be one.
@@ -880,6 +883,7 @@ fn look_at<T>(
             others,
         };
         found.listings.push((dir.to_vec(), listing));
+        found.held += 1;
     }
     Ok(())
 }
@@ -1012,6 +1016,7 @@ pub fn scan<'a, T: Sync>(
 
     let mut found = Suspects::default();
     let (mut new, mut missing, mut read) = (Vec::new(), Vec::new(), Vec::new());
+    let mut held = 0;
     for look in looks {
         if look.unclear {
             return Ok(None);
@@ -1020,10 +1025,11 @@ pub fn scan<'a, T: Sync>(
         found.changed.extend(look.changed);
         new.extend(look.new);
         read.extend(look.listings);
+        held += look.held;
     }
     note(format_args!("directories to remember {}", read.len()));
     if let Some(listings) = listings {
-        listings.add(read, |dir| places.contains_key(dir));
+        listings.add(read, |dir| places.contains_key(dir), held == dirs.len());
     }
     if found.changed.len() + new.len() + missing.len() > MANY {
         return Ok(None);

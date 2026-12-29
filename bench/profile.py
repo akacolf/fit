@@ -35,19 +35,22 @@ def hottest(data, lines=45):
 def making(home, repo, fit, data, rounds=9):
     """Making a workspace, which writes every file."""
     print("\n==== fit start", flush=True)
-    took = {"git": [], "fit": []}
-    cpu = {"git": [], "fit": []}
+    # Git writes with one thread unless told otherwise.
+    tools = ("git", "git-all-cores", "fit")
+    took, cpu = {tool: [] for tool in tools}, {tool: [] for tool in tools}
     for i in range(rounds):
-        for tool in ("git", "fit") if i % 2 else ("fit", "git"):
+        for tool in tools if i % 2 else tools[::-1]:
             name = f"{tool}{i}"
-            line = {"git": ["git", "worktree", "add", "-q", "-b", name, home / name, "main"],
+            plain = ["worktree", "add", "-q", "-b", name, home / name, "main"]
+            line = {"git": ["git", *plain],
+                    "git-all-cores": ["git", "-c", "checkout.workers=0", *plain],
                     "fit": [fit, "start", name, "--from", "main"]}[tool]
             before, begin = resource.getrusage(resource.RUSAGE_CHILDREN), time.monotonic()
             subprocess.run(line, cwd=repo, check=True, stdout=subprocess.DEVNULL)
             took[tool].append(time.monotonic() - begin)
             after = resource.getrusage(resource.RUSAGE_CHILDREN)
             cpu[tool].append((after.ru_utime - before.ru_utime, after.ru_stime - before.ru_stime))
-            shutil.rmtree(home / name if tool == "git" else home / "proj.fit" / name)
+            shutil.rmtree(home / "proj.fit" / name if tool == "fit" else home / name)
     for tool, all_of in took.items():
         user, system = (statistics.median(c[i] for c in cpu[tool]) * 1000 for i in (0, 1))
         print(f"start, {tool}: {statistics.median(all_of) * 1000:.0f} ms "

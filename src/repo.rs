@@ -924,6 +924,13 @@ impl Repo {
         };
         let ignored = |path: &Path| self.ignores(ws, path);
         let listings = self.listings(&ws.name, &ws.path);
+        let listings = listings.map(|all| all.about(self.index_stamp(&ws.name)));
+        if let Some(listings) = &listings
+            && listings.say_the_same(&ws.path, ignored)?
+        {
+            note("names as before");
+            return Ok(Some(index));
+        }
         let found = index.scan(&ws.path, Look::ForNames, listings, ignored)?;
         Ok(found.is_some_and(|found| found.is_empty()).then_some(index))
     }

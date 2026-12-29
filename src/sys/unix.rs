@@ -278,6 +278,26 @@ pub fn prepare(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// How far a command stands back behind what people are using. It still gets most of a core.
+const NICE: libc::c_int = 5;
+
+/// Let other programs go first when there is not enough for all.
+pub fn yielding(cmd: &mut Command) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    let stand_back = || {
+        // SAFETY: plain system calls without pointers, about this process alone. If they are
+        // not allowed, it runs as always.
+        unsafe {
+            if libc::getpriority(libc::PRIO_PROCESS, 0) < NICE {
+                libc::setpriority(libc::PRIO_PROCESS, 0, NICE);
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: it does nothing that is forbidden between fork and exec.
+    unsafe { cmd.pre_exec(stand_back) }
+}
+
 /// A process and all that it started.
 pub struct Family(u32);
 

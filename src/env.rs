@@ -7,6 +7,7 @@ use crate::names;
 use crate::queue;
 use crate::repo::{Lock, Repo, Workspace, write_state};
 use crate::settings;
+use crate::turns::{self, Turn};
 use crate::verify::{Outcome, run_logged};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -33,6 +34,8 @@ pub struct Env {
     name: String,
     root: PathBuf,
     port: Option<u16>,
+    /// How many may run at once on this computer, if this one has to wait for that.
+    at_once: Option<usize>,
 }
 
 impl Env {
@@ -42,6 +45,7 @@ impl Env {
             name: name.into(),
             root: repo.root.clone(),
             port: port(repo, name)?,
+            at_once: Some(turns::at_once(&repo.git)?),
         })
     }
 
@@ -51,10 +55,16 @@ impl Env {
         Self::of(repo, &name.to_string_lossy())
     }
 
+    /// Wait until the computer has room for one more command.
+    pub fn turn(&self) -> Option<Turn> {
+        self.at_once.map(turns::take)
+    }
+
     pub fn give(&self, command: &mut Command) {
         command
             .env("FIT_WORKSPACE", &self.name)
-            .env("FIT_ROOT", &self.root);
+            .env("FIT_ROOT", &self.root)
+            .env(turns::HAS_TURN, "1");
         match self.port {
             Some(port) => command.env("FIT_PORT", port.to_string()),
             // One from around us belongs to another workspace.
@@ -156,7 +166,8 @@ pub fn command(
 /// Prepare a new workspace. The caller does not hold its lock, as the command may use fit.
 pub fn set_up(repo: &Repo, ws: &Workspace, command: &str) -> Result<()> {
     let _busy = busy(repo, &ws.name)?;
-    let outcome = run(repo, ws, command, SETUP_LIMIT)?;
+    let env = Env::of(repo, &ws.name)?;
+    let outcome = run(repo, ws, command, &env, SETUP_LIMIT)?;
     let Some(how) = failure(&outcome) else {
         return Ok(());
     };
@@ -192,7 +203,12 @@ pub fn tear_down(repo: &Repo, ws: &Workspace) -> Result<Option<String>> {
             "`{command}` was not run: the directory is gone"
         )));
     }
-    let outcome = run(repo, ws, &command, TEARDOWN_LIMIT)?;
+    // It is short, and makes room for others.
+    let env = Env {
+        at_once: None,
+        ..Env::of(repo, &ws.name)?
+    };
+    let outcome = run(repo, ws, &command, &env, TEARDOWN_LIMIT)?;
     Ok(failure(&outcome).map(|how| {
         let log = outcome
             .log
@@ -201,9 +217,8 @@ pub fn tear_down(repo: &Repo, ws: &Workspace) -> Result<Option<String>> {
     }))
 }
 
-fn run(repo: &Repo, ws: &Workspace, command: &str, limit: Duration) -> Result<Outcome> {
-    let env = Env::of(repo, &ws.name)?;
-    run_logged(&ws.path, command, &env, limit, &repo.state.join("logs"))
+fn run(repo: &Repo, ws: &Workspace, command: &str, env: &Env, limit: Duration) -> Result<Outcome> {
+    run_logged(&ws.path, command, env, limit, &repo.state.join("logs"))
 }
 
 fn failure(outcome: &Outcome) -> Option<String> {

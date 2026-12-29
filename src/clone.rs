@@ -210,8 +210,10 @@ fn same(entry: &IndexEntry, found: &Metadata, original: bool) -> bool {
         && (!original || (now.ctime == entry.ctime && now.ino == entry.ino))
 }
 
+/// Clone a directory with all that is in it, to where there is nothing yet. Files keep their
+/// times.
 #[cfg(target_os = "macos")]
-fn clone_dir(from: &Path, to: &Path) -> io::Result<()> {
+pub fn clone_dir(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::{CString, c_char, c_int};
     unsafe extern "C" {
         fn clonefile(from: *const c_char, to: *const c_char, flags: c_int) -> c_int;
@@ -226,6 +228,6 @@ fn clone_dir(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn clone_dir(_from: &Path, _to: &Path) -> io::Result<()> {
+pub fn clone_dir(_from: &Path, _to: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }

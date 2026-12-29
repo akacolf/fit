@@ -556,7 +556,7 @@ fn run<'a>(
     site.quiet = quiet && outcome.quiet;
     site.left_running = outcome.left_running;
     let changed = site.changed_files(&commit)?;
-    let took = since.elapsed();
+    let took = since.elapsed().saturating_sub(outcome.waited);
     let verdict = judge(command, &outcome, changed, tip);
     let test = journal::Test {
         passed: verdict.is_ok(),

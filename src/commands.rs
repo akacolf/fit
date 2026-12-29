@@ -1,6 +1,7 @@
 use crate::change::from_top;
 use crate::claims;
-use crate::crash::step;
+use crate::clone::clone_dir;
+use crate::crash::{note, step};
 use crate::env::{self, Env};
 use crate::error::{Error, Result};
 use crate::evolve;
@@ -334,6 +335,19 @@ pub fn check_warm(repo: &Repo, path: &Path) -> Result<()> {
 pub fn clone_path(from: &Path, to: &Path) -> Result<()> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
+    }
+    // One step for all of it, where `cp` clones file by file. A build has thousands. It does
+    // not work between disks, for example.
+    let whole = fs::symlink_metadata(from)?.is_dir() && fs::symlink_metadata(to).is_err();
+    if whole {
+        if clone_dir(from, to).is_ok() {
+            note("cloned whole");
+            return Ok(());
+        }
+        // `cp` would put its copy inside of what is there.
+        if fs::symlink_metadata(to).is_ok() {
+            fs::remove_dir_all(to)?;
+        }
     }
     let flags: &[&str] = if cfg!(target_os = "macos") {
         &["-c", "-R", "-p"]

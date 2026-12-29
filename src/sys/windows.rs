@@ -32,9 +32,9 @@ use windows_sys::Win32::System::Memory::{
     UnmapViewOfFile,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, GetExitCodeProcess,
-    GetSystemTimes, OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread,
-    THREAD_SUSPEND_RESUME,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    GetExitCodeProcess, GetSystemTimes, OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION,
+    ResumeThread, THREAD_SUSPEND_RESUME,
 };
 
 /// Programs that come with git set the first.
@@ -501,7 +501,13 @@ pub fn load() -> Option<f64> {
 
 /// It must not start others before it is in its job.
 pub fn prepare(cmd: &mut Command) -> &mut Command {
-    cmd.creation_flags(CREATE_SUSPENDED)
+    // These replace the flags of `yielding`.
+    cmd.creation_flags(CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS)
+}
+
+/// Let other programs go first when there is not enough for all.
+pub fn yielding(cmd: &mut Command) -> &mut Command {
+    cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS)
 }
 
 /// A process and all that it started, which Windows calls a job. They are not ended with us,

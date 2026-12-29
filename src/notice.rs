@@ -114,8 +114,8 @@ fn var(name: &str) -> Option<OsString> {
     std::env::var_os(name).filter(|v| !v.is_empty())
 }
 
-/// One for all repositories.
-fn file() -> Option<PathBuf> {
+/// Where fit keeps what is not about one repository, and can be lost.
+pub fn caches() -> Option<PathBuf> {
     let own = if cfg!(windows) {
         "LOCALAPPDATA"
     } else {
@@ -124,7 +124,12 @@ fn file() -> Option<PathBuf> {
     let caches = var(own)
         .map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(crate::sys::home()?).join(".cache")))?;
-    Some(caches.join("fit/update.json"))
+    Some(caches.join("fit"))
+}
+
+/// One for all repositories.
+fn file() -> Option<PathBuf> {
+    Some(caches()?.join("update.json"))
 }
 
 fn read(file: &Path) -> Known {

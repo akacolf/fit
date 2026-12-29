@@ -14,7 +14,12 @@ on:
         default: scale
       fit:
         description: "land: the released version of fit to measure, or `branch` for this one"
-        default: "0.9.0"
+        default: "0.16.1"
+      suite:
+        description: "land: tests that only wait, or that keep a core busy"
+        type: choice
+        options: [sleep, compute]
+        default: sleep
 
 permissions:
   contents: read
@@ -41,11 +46,11 @@ jobs:
             jj: aarch64-apple-darwin
             sha256: b07c08bb399066b4997322f368a2b55c0cac904e20027a2cd8ba0dbbcca65ede
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 60
     env:
       BENCH_RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       FIT_VERSION: ${{ inputs.fit }}
-      NAME: ${{ matrix.os }}-bad${{ matrix.bad }}-${{ matrix.round }}
+      NAME: ${{ inputs.suite }}-${{ matrix.os }}-bad${{ matrix.bad }}-${{ matrix.round }}
     steps:
       - uses: actions/checkout@v4
       - name: Install the released fit, as users do
@@ -65,6 +70,7 @@ jobs:
       - name: Measure
         run: |
           python3 bench/bench.py land --agents ${{ matrix.bad == 0 && '1 20' || '20' }} --bad ${{ matrix.bad }} \
+            --suite ${{ inputs.suite }} \
             ${{ inputs.fit == 'branch' && '--jobs 4' || '' }} \
             --fit "$HOME/.local/bin/fit" --jj "$RUNNER_TEMP/jj/jj" --json "$NAME.json"
           cat "$NAME.json"

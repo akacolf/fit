@@ -36,4 +36,6 @@ jobs:
       - run: cargo test --locked --no-fail-fast
       # Its tasks are scripts for Unix.
       - if: runner.os != 'Windows'
-        run: python3 replay/replay.py check --fit target/debug/fit
+        run: |
+          python3 replay/replay.py check --fit target/debug/fit
+          python3 replay/replay.py check --with git

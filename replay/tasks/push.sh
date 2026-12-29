@@ -8,6 +8,7 @@ setup() {
   git -C ../other push -q origin main; put ours.txt ours; new_commit Ours
 }
 solve() { fit pull && fit push; }
+solve_git() { git pull -q --rebase && git push -q; }
 check() {
   for f in ours theirs; do
     test "$(git -C "$REPO/../origin.git" show main:$f.txt 2>/dev/null)" = $f || return 1

@@ -673,6 +673,27 @@ fn remove_empty(dir: &Path) -> std::io::Result<()> {
     fs::remove_dir(dir)
 }
 
+/// The files and directories that git ignores. What is in such a directory is not listed.
+pub fn ignored(repo: &Repository) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut options = DiffOptions::new();
+    options
+        .include_ignored(true)
+        // They can also be in a directory that is new, with nothing else in it.
+        .include_untracked(true)
+        .recurse_untracked_dirs(true);
+    let diff = repo.diff_index_to_workdir(None, Some(&mut options))?;
+    let (mut files, mut dirs) = (Vec::new(), Vec::new());
+    for delta in diff.deltas().filter(|d| d.status() == Delta::Ignored) {
+        if let Some(path) = delta.new_file().path_bytes() {
+            match path.strip_suffix(b"/") {
+                Some(dir) => dirs.push(as_path(dir).to_path_buf()),
+                None => files.push(as_path(path).to_path_buf()),
+            }
+        }
+    }
+    Ok((files, dirs))
+}
+
 /// If more places than this may have changed, it is as well to have libgit2 look everywhere.
 const MANY: usize = 2000;
 

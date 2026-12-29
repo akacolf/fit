@@ -4302,3 +4302,35 @@ fn damaged_lists_are_named_or_made_anew() {
     fs::remove_file(file).unwrap();
     fit(&ws, &["claim", "task"]);
 }
+
+#[test]
+fn drop_keeps_ignored_files_that_are_nowhere_else() {
+    let s = Sandbox::new();
+    write(&s.repo, ".gitignore", "cache/\n.env\n*.db\n");
+    git(&s.repo, &["commit", "-qam", "ignore"]);
+    write(&s.repo, ".env", "KEY=shared\n");
+    let ws = s.spawn("one");
+    fs::create_dir_all(ws.join("app")).unwrap();
+    fs::create_dir(ws.join("cache")).unwrap();
+    write(&ws, "cache/built", "x");
+    write(&ws, ".env", "KEY=shared\n"); // as in the main working tree
+    write(&ws, "app/.env", "KEY=only here\n");
+    write(&ws, "dev.db", "rows");
+    let big = fs::File::create(ws.join("big.db")).unwrap();
+    big.set_len(11 * 1024 * 1024).unwrap();
+
+    let out = fit(&ws, &["drop"]);
+    assert!(!ws.exists());
+    let ignored = &out["ignored"];
+    assert_eq!(ignored["kept"], json!(["app/.env", "dev.db"]), "{out}");
+    assert_eq!(ignored["deleted"], json!(["big.db", "cache/"]), "{out}");
+    let dir = PathBuf::from(ignored["dir"].as_str().unwrap());
+    assert_eq!(read(&dir, "app/.env"), "KEY=only here\n");
+    assert_eq!(read(&dir, "dev.db"), "rows");
+    assert!(!dir.join(".env").exists());
+
+    // Where there is nothing to keep, no directory is made.
+    let ws = s.spawn("two");
+    let out = fit(&ws, &["drop"]);
+    assert_eq!(out["ignored"]["dir"], Value::Null, "{out}");
+}

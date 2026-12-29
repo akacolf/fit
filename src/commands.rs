@@ -4,6 +4,7 @@ use crate::crash::step;
 use crate::env::{self, Env};
 use crate::error::{Error, Result};
 use crate::evolve;
+use crate::files;
 use crate::git::{By, Expect, Git, letters, tree_at};
 use crate::hooks;
 use crate::known::Known;
@@ -1349,6 +1350,53 @@ pub fn drop_delivered(repo: &Repo, ws: &Workspace) -> Result<Report> {
     drop_if(repo, ws, true, true)
 }
 
+/// Larger files that git ignores are not kept, nor more than so many.
+const KEEP_BYTES: u64 = 10 * 1024 * 1024;
+const KEEP_FILES: usize = 100;
+
+/// What `drop` did with the files that git ignores, which no checkpoint has.
+#[derive(Default)]
+struct Ignored {
+    /// Where the copies are, if there are any.
+    dir: Option<PathBuf>,
+    kept: Vec<String>,
+    deleted: Vec<String>,
+}
+
+/// Copy single files that git ignores, such as `.env` or a small database, to where they
+/// survive the workspace. Directories that git ignores hold what was built or installed, and
+/// go. So do files that the main working tree has just the same.
+fn keep_ignored(repo: &Repo, ws: &Workspace, head: &str) -> Result<Ignored> {
+    let (files, dirs) = files::ignored(&Git::at(&ws.path).open()?)?;
+    let to = repo.state.join("dropped").join(&ws.name).join(short(head));
+    let mut done = Ignored::default();
+    for path in files {
+        let (from, shown) = (ws.path.join(&path), path.display().to_string());
+        let size = match fs::symlink_metadata(&from) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            _ => continue, // a link, or gone since we looked
+        };
+        if size > KEEP_BYTES || done.kept.len() == KEEP_FILES {
+            done.deleted.push(shown);
+            continue;
+        }
+        let there = repo.root.join(&path);
+        let same_size = fs::symlink_metadata(&there).is_ok_and(|m| m.is_file() && m.len() == size);
+        if same_size && fs::read(&there)? == fs::read(&from)? {
+            continue;
+        }
+        let copy = to.join(&path);
+        fs::create_dir_all(copy.parent().unwrap_or(&to))?;
+        // This keeps who may read it.
+        fs::copy(&from, &copy)?;
+        done.kept.push(shown);
+        done.dir = Some(to.clone());
+    }
+    done.deleted
+        .extend(dirs.iter().map(|dir| format!("{}/", dir.display())));
+    Ok(done)
+}
+
 /// With `only_landed`, look again whether there is something to land, now that no one else can
 /// change the workspace.
 fn drop_if(repo: &Repo, ws: &Workspace, teardown: bool, only_landed: bool) -> Result<Report> {
@@ -1374,7 +1422,9 @@ fn drop_if(repo: &Repo, ws: &Workspace, teardown: bool, only_landed: bool) -> Re
     // Keep the history under another ref first, so nothing can be lost.
     let kept = format!("refs/fit/dropped/{}/{}", ws.name, head.id);
     repo.git.update_ref(&kept, &head.id, Expect::Anything)?;
+    let mut ignored = Ignored::default();
     if exists {
+        ignored = keep_ignored(repo, ws, &head.id)?;
         // With what was built there, this can be a lot of files.
         worktree::remove(&repo.git, &ws.path)?;
     }
@@ -1398,11 +1448,26 @@ fn drop_if(repo: &Repo, ws: &Workspace, teardown: bool, only_landed: bool) -> Re
         ws.target,
         short(&head.id)
     );
+    if let Some(dir) = &ignored.dir {
+        let files = ignored.kept.join(", ");
+        text += &format!("\n  kept git-ignored files in {}: {files}", dir.display());
+    }
+    if !ignored.deleted.is_empty() {
+        text += &format!(
+            "\n  deleted, as git ignores it: {}",
+            ignored.deleted.join(", ")
+        );
+    }
     if let Some(w) = &warning {
         text += &format!("\nwarning: {w}");
     }
     report(
-        json!({ "dropped": ws.name, "head": head.id, "ref": kept, "warning": warning }),
+        json!({
+            "dropped": ws.name, "head": head.id, "ref": kept, "warning": warning,
+            "ignored": {
+                "dir": ignored.dir, "kept": ignored.kept, "deleted": ignored.deleted,
+            },
+        }),
         text,
     )
 }

@@ -1551,7 +1551,8 @@ fn merge_contents(
 
 /// Git's own test for it.
 pub fn is_binary(content: &[u8]) -> bool {
-    content.iter().take(8000).any(|b| *b == 0)
+    // `contains` looks at many bytes at once.
+    content[..content.len().min(8000)].contains(&0)
 }
 
 pub fn renew_file(path: &Path, now: SystemTime) -> std::io::Result<Metadata> {

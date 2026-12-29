@@ -561,7 +561,7 @@ def bench_space(opts):
 
 
 def bench_everyday(opts):
-    """Medians of the same steps done with git and with fit, in turns. What a tool needs several
+    """Medians of the same steps done with git, fit and jj, in turns. What a tool needs several
     commands for counts as one step. Both work on the same files, in trees of their own."""
     home = Path(tempfile.mkdtemp(prefix="fit-bench-")).resolve()
     count = iter(range(10**6))
@@ -584,12 +584,22 @@ def bench_everyday(opts):
             (repo / "p0/m0/0.txt").write_text(f"change {i}\n")
             git(repo, "commit", "-qam", f"change {i}")
         by_git, by_fit = home / "by-git", home / "proj.fit/by-fit"
+        by_jj = home / "by-jj"
+        if opts.jj:
+            # A repository of its own, as jj would also keep up with what the others do to refs.
+            config = home / "jj.toml"
+            config.write_text('[user]\nname = "Bench"\nemail = "bench@example.com"\n')
+            os.environ["JJ_CONFIG"] = str(config)
+            git(home, "clone", "-q", repo, by_jj)
+            run(by_jj, opts.jj, "git", "init", "--colocate")
         git(repo, "worktree", "add", "-q", "-b", "by-git", by_git, "main")
         run(repo, fit, "start", "by-fit", "--from", "main")
         time.sleep(1.1)  # git does not trust files as new as its index
         for ws in (by_git, by_fit, repo):
             git(ws, "status")
             run(ws, fit, "status")
+        if opts.jj:
+            run(by_jj, opts.jj, "status")
 
         def edit(files):
             def go(ws):
@@ -607,29 +617,31 @@ def bench_everyday(opts):
             name = f"new{next(count)}"
 
         name = ""
-        # What is done, what comes before it and is not timed, and how with each tool.
+        # What is done, what comes before it and is not timed, and how with git, fit and jj.
         steps = [
-            ("status, nothing changed", nothing, [["status"]], [["status"]]),
-            ("history, 20 commits", nothing, [["log", "-20"]], [["history", "--limit", "20"]]),
-            ("list the files", nothing, [["ls-files"]], [["files"]]),
+            ("status, nothing changed", nothing, [["status"]], [["status"]], [["status"]]),
+            ("history, 20 commits", nothing, [["log", "-20"]], [["history", "--limit", "20"]],
+             [["log", "-n", "20"]]),
+            ("list the files", nothing, [["ls-files"]], [["files"]], [["file", "list"]]),
             ("search in all files", nothing, [["grep", "-n", "value 77$"]],
-             [["grep", "value 77$"]]),
-            ("status, 1 file changed", edit(1), [["status"]], [["status"]]),
-            ("diff, 1 file changed", edit(1), [["diff"]], [["diff"]]),
+             [["grep", "value 77$"]], None),
+            ("status, 1 file changed", edit(1), [["status"]], [["status"]], [["status"]]),
+            ("diff, 1 file changed", edit(1), [["diff"]], [["diff"]], [["diff", "--git"]]),
             ("save 1 changed file", edit(1), [["add", "-A"], ["commit", "-qm", "x"]],
-             [["checkpoint", "-m", "x"]]),
+             [["checkpoint", "-m", "x"]], [["commit", "-m", "x"]]),
             ("save 50 changed files", edit(50), [["add", "-A"], ["commit", "-qm", "x"]],
-             [["checkpoint", "-m", "x"]]),
+             [["checkpoint", "-m", "x"]], [["commit", "-m", "x"]]),
         ]
-        places = [(by_git, by_fit)] * len(steps)
+        places = [(by_git, by_fit, by_jj)] * len(steps)
         # The main working tree is there once, and fit does not save it when it looks.
-        steps.append(("status of the main tree", nothing, [["status"]], [["status"]]))
-        places.append((repo, repo))
-        for (what, before, with_git, with_fit), (for_git, for_fit) in zip(steps, places):
-            took = {"git": [], "fit": []}
+        steps.append(("status of the main tree", nothing, [["status"]], [["status"]], None))
+        places.append((repo, repo, None))
+        for (what, before, *ways), at in zip(steps, places):
+            tools = [t for t in zip(("git", "fit", "jj"), at, ("git", fit, opts.jj), ways)
+                     if t[2] and t[3]]
+            took = {tool: [] for tool, *_ in tools}
             for i in range(opts.rounds):
-                turns = [("git", for_git, "git", with_git), ("fit", for_fit, fit, with_fit)]
-                for tool, ws, program, commands in turns if i % 2 else turns[::-1]:
+                for tool, ws, program, commands in tools if i % 2 else tools[::-1]:
                     before(ws)
                     took[tool].append(timed(ws, [[program, *c] for c in commands]))
             rows.append(everyday_row(what, opts, took))
@@ -666,7 +678,7 @@ def everyday_row(what, opts, took):
     ms = lambda tool, i: round(statistics.median(t[i] for t in took[tool]) * 1000, 1)
     row = {"step": what, "files": opts.files}
     for i, kind in enumerate(("ms", "cpu_ms")):
-        row |= {f"git_{kind}": ms("git", i), f"fit_{kind}": ms("fit", i)}
+        row |= {f"{t}_{kind}": ms(t, i) if t in took else None for t in ("git", "fit", "jj")}
     # Above 1, fit is faster.
     row["times_as_fast"] = round(row["git_ms"] / max(row["fit_ms"], 0.1), 2)
     return row

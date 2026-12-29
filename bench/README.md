@@ -103,40 +103,46 @@ costs extra runs, so the more changes fail, the smaller the gain.
 ## Everyday steps
 
 One agent does the same steps with git, Jujutsu and fit, in turns, in a repository with 10,000 files.
-fit as of [#126](https://github.com/akacolf/fit/pull/126), after 0.16.1, git 2.56.1 and jj 0.48.0, on
+fit as of [#127](https://github.com/akacolf/fit/pull/127), after 0.16.1, git 2.56.1 and jj 0.48.0, on
 2026-12-29. Medians of three fresh machines each, on which every step ran 9 times with each tool, and the last one
 5 times.
 
 | Step | Linux, git | Linux, jj | Linux, fit | macOS, git | macOS, jj | macOS, fit |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| status, nothing changed | 14 ms | 30 ms | 11 ms | 43 ms | 50 ms | 38 ms |
-| history, 20 commits | 2.2 ms | 34 ms | 2.4 ms | 14 ms | 58 ms | 11 ms |
-| list the files | 2.8 ms | 68 ms | 3.8 ms | 13 ms | 68 ms | 10 ms |
-| search in all files | 52 ms | - | 26 ms | 238 ms | - | 115 ms |
-| status, 1 file changed | 14 ms | 52 ms | 8 ms | 40 ms | 81 ms | 33 ms |
-| diff, 1 file changed | 8.8 ms | 49 ms | 8.4 ms | 27 ms | 78 ms | 32 ms |
-| save 1 changed file | 30 ms | 65 ms | 11 ms | 97 ms | 139 ms | 52 ms |
-| save 50 changed files | 45 ms | 77 ms | 38 ms | 144 ms | 177 ms | 149 ms |
-| status of the main tree | 13 ms | - | 7 ms | 46 ms | - | 32 ms |
-| branch and working tree | 269 ms | - | 385 ms | 1295 ms | - | 344 ms |
+| status, nothing changed | 14 ms | 30 ms | 9 ms | 41 ms | 47 ms | 24 ms |
+| history, 20 commits | 2.2 ms | 34 ms | 2.2 ms | 12 ms | 49 ms | 11 ms |
+| list the files | 2.8 ms | 71 ms | 2.5 ms | 12 ms | 75 ms | 11 ms |
+| search in all files | 52 ms | - | 26 ms | 246 ms | - | 132 ms |
+| status, 1 file changed | 14 ms | 52 ms | 8 ms | 34 ms | 91 ms | 23 ms |
+| diff, 1 file changed | 8.8 ms | 50 ms | 8.4 ms | 27 ms | 92 ms | 24 ms |
+| save 1 changed file | 30 ms | 72 ms | 11 ms | 80 ms | 99 ms | 27 ms |
+| save 50 changed files | 45 ms | 92 ms | 31 ms | 126 ms | 158 ms | 102 ms |
+| status of the main tree | 12 ms | - | 7 ms | 36 ms | - | 20 ms |
+| branch and working tree | 269 ms | - | 96 ms | 1133 ms | - | 306 ms |
 
-**On Linux, git is still faster at making a working tree, and by about a millisecond or less at `history` and at
-listing the files. On macOS, it is at `diff`.** Compare the macOS columns with care: those runners had
-a load of 15 to 20, the Linux ones of 2.
+**On none of the six machines was git faster at any step, but some are close:** on Linux, `history` is level
+to 1.12 times as fast, `diff` 1.05 to 1.07 times, and listing the files 1.12 to 1.19 times. Compare the
+macOS columns with care: those runners had a load of 17 to 19, the Linux ones of 2.
 
 - fit reads what it noted about the files by itself, and leaves out libgit2 if nothing is new or gone.
 - `fit diff` also finds new files, and `fit files` lists them; `git diff` and `git ls-files` do not. For that,
   fit remembers which names a directory had, and reads it again only if its times have changed. This
-  starts two seconds after the last change there, and not on Windows or on file systems of a network.
+  starts 1.2 seconds after the last change there, and not on Windows or on file systems of a network.
 - `status` and `diff` in a workspace write nothing if little was edited: at most 16 files and 1 MB.
 - Searching gains the most if the pattern has some text that every match must contain, as
   `value 77$` has here. One like `[a-z]+` is as slow as before.
 - Edits to known files are quick. New and deleted files, sparse checkouts, unfinished merges and
   repositories with SHA-256 still go through libgit2, and were not measured.
-- To make a workspace, fit is slower on Linux. On macOS files can be cloned.
+- To make a workspace, fit clones the files on macOS. On Linux it writes them on all cores, and builds
+  the index meanwhile. Git writes with one thread unless `checkout.workers` is set. In
+  [another run](https://github.com/akacolf/fit/actions/runs/52609266948) on Linux, git took 266 ms (263
+  to 268 in 9 runs), git on all cores 145 ms (139 to 155), and fit 98 ms (96 to 426). fit varies more, as
+  it waits until its own records are on the disk, which git does not. On macOS, git was only measured
+  with its defaults.
+- Several cores also cost more: on Linux, fit used 207 to 410 ms of CPU time for a workspace, and git 143 to 352 ms.
 
 The numbers come from
-[this public run](https://github.com/akacolf/fit/actions/runs/52599186856), and every measurement is in
+[this public run](https://github.com/akacolf/fit/actions/runs/52609277200), and every measurement is in
 [`results/everyday`](results/everyday). To measure again, start the workflow `bench.yml` with `what`
 set to `everyday`. With `profile`, it shows in which functions the time goes.
 

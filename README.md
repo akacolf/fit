@@ -46,15 +46,16 @@ In a repository with 10,000 files, on Linux:
 
 | | git | Jujutsu | fit |
 | --- | ---: | ---: | ---: |
+| Make a branch and a working tree | 269 ms | - | **96 ms** |
 | Search in all files | 52 ms | - | **26 ms** |
-| Save one changed file | 30 ms | 65 ms | **11 ms** |
+| Save one changed file | 30 ms | 72 ms | **11 ms** |
 | Status, one file changed | 14 ms | 52 ms | **8 ms** |
-| Diff, one file changed | 8.8 ms | 49 ms | **8.4 ms** |
-| List the files | **2.8 ms** | 68 ms | 3.8 ms |
-| Make a branch and a working tree | **269 ms** | - | 385 ms |
+| Diff, one file changed | 8.8 ms | 50 ms | **8.4 ms** |
+| List the files | 2.8 ms | 71 ms | **2.5 ms** |
 
 These are medians of three machines, with the version after 0.16.1. `fit diff` and `fit files` also look
-for new files, which git's do not.
+for new files, which git's do not. fit writes a working tree on all cores. Git uses one unless
+`checkout.workers` is set, and took 145 ms with all of them, where fit took 98 ms.
 [All steps, also on macOS, and the raw data](bench/README.md#everyday-steps).
 
 ## Install

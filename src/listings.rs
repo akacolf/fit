@@ -335,6 +335,9 @@ mod tests {
         assert!(!same("two") && !same("three"));
         read("two").add(vec![look("a")], |_| true, true);
         assert!(same("two"));
+        // The clock of a file system can stand still for some milliseconds. `SETTLED` allows for
+        // that, but not here.
+        std::thread::sleep(Duration::from_millis(100));
         fs::write(top.join("a/new"), "").unwrap();
         assert!(!same("two"));
     }

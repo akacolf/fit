@@ -38,9 +38,9 @@ def main():
         run(ws, fit, "status")
         for command in COMMANDS:
             print(f"\n==== fit {' '.join(command)}", flush=True)
-            # One edit that is not saved yet, as when someone works.
-            (ws / "p0/m0/0.txt").write_text(f"edit {time.time()}\n")
-            loop = f"for i in $(seq {opts.runs}); do \"$0\" \"$@\" >/dev/null; done"
+            # With an edit that is not saved yet each time, as when someone works.
+            loop = (f"for i in $(seq {opts.runs}); do echo \"edit $i $$\" >p0/m0/0.txt; "
+                    "\"$0\" \"$@\" >/dev/null; done")
             subprocess.run(["perf", "record", "-q", "-F", "9999", "-g", "-o", data, "sh", "-c", loop,
                             fit, *command], cwd=ws, check=True, stderr=subprocess.DEVNULL)
             for title, options in (("self", ["--no-children"]), ("with callees", ["--children"])):

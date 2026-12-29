@@ -106,7 +106,10 @@ pub fn files(repo: &Repo, at: Option<&str>, paths: &[String]) -> Result<Report> 
     let found = find(repo, at, paths)?;
     let names: Vec<String> = found.files.into_iter().map(|(_, path)| path).collect();
     let text = names.join("\n");
-    report(json!({ "files": Value::from(names) }), text)
+    // Moved into it, as `json!` would make a copy of every name.
+    let mut facts = json!({});
+    facts["files"] = names.into();
+    report(facts, text)
 }
 
 pub struct Grep {

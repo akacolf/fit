@@ -4525,3 +4525,72 @@ fn copies_of_ignored_files_go_after_a_month() {
     assert_eq!(read(&recent, ".env"), "recent");
     assert_eq!(read(&new, ".env"), "new");
 }
+
+/// Most looks at a workspace do without libgit2. They have to come to what git finds when it
+/// reads every file.
+#[test]
+fn quick_looks_find_what_git_finds() {
+    let s = Sandbox::with_many_files();
+    let ws = s.spawn("one");
+    write(&ws, ".gitignore", "*.log\nbuilt/\n");
+    let trace = s.repo.with_file_name("trace");
+    let everything = || {
+        let index = s.repo.with_file_name("scratch-index");
+        let _ = fs::remove_file(&index);
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&ws)
+                .env("GIT_INDEX_FILE", &index)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?} {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        run(&["add", "-A"]);
+        (run(&["write-tree"]), run(&["ls-files"]))
+    };
+    let mut seed = 11u64;
+    let mut random = move |below: u64| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % below
+    };
+    for round in 0..30 {
+        for _ in 0..=random(3) {
+            let i = random(3);
+            let name = format!("d{i}/e{}/{}", random(3) * 3 + i, random(4));
+            let file = ws.join(&name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            match random(10) {
+                0 => drop(fs::remove_file(&file)),
+                1 => write(&ws, &format!("{name}.new"), "new\n"),
+                2 => write(&ws, &format!("{name}.log"), "ignored\n"),
+                3 => write(&ws, &name, &format!("{round}\r\n")),
+                // The same size, right after it was saved.
+                _ => write(&ws, &name, &format!("{:04}\n", random(10_000))),
+            }
+        }
+        let (tree, files) = everything();
+        let listed = fit(&ws, &["files"]);
+        let listed: Vec<&str> = listed["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap())
+            .collect();
+        assert_eq!(listed.join("\n"), files, "round {round}");
+        let out = fit_command(&ws, &["checkpoint"])
+            .env("FIT_TRACE", &trace)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let saved = git(&s.repo, &["rev-parse", "refs/fit/ws/one^{tree}"]);
+        assert_eq!(saved, tree, "round {round}");
+        assert_eq!(fit(&ws, &["status"])["unsaved"], false, "round {round}");
+    }
+    let trace = fs::read_to_string(&trace).unwrap();
+    assert!(trace.contains("noted edits"), "{trace}");
+    git(&s.repo, &["fsck", "--strict"]);
+}

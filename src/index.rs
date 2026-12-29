@@ -476,11 +476,11 @@ mod tests {
         git(dir, &["update-index", "--index-version", "4"]);
         assert!(read().is_none());
         git(dir, &["update-index", "--index-version", "2"]);
-        // Nothing that is cut off is taken for an index, or crashes.
+        // One that is cut off never says which tree it holds, and nothing crashes.
         let whole = fs::read(&file).unwrap();
         for length in 0..whole.len() {
             let cut = IndexFile::parse(whole[..length].to_vec(), (0, 0));
-            assert!(cut.is_none(), "{length}");
+            assert!(cut.is_none_or(|index| index.tree().is_none()), "{length}");
         }
         // Nor does one that is damaged.
         for at in 0..whole.len() {

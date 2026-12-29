@@ -789,6 +789,9 @@ impl Repo {
                     // Holds the lock, and removes what someone who was killed left behind.
                     let _lock = self.ws_git(ws)?;
                     let repo = Git::at(&ws.path).open()?;
+                    // To find attributes, libgit2 would read the whole index of the workspace,
+                    // for those that are not on disk. Nothing is missing, so all of them are.
+                    repo.set_index(&mut store::Index::new()?)?;
                     if let Some(tree) = index.take_in(&repo, &ws.path, &places.changed)? {
                         index.write(&self.index_file(&ws.name))?;
                         fs::write(self.stored_file(&ws.name), self.index_stamp(&ws.name))?;

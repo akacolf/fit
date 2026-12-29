@@ -50,6 +50,34 @@ enum Cmd {
         #[arg(long, value_name = "SECONDS", default_value_t = 1800)]
         timeout: u64,
     },
+    /// Start a workflow that has the trigger `workflow_dispatch`
+    Start {
+        /// Its file, as in `bench` or `bench.yml`, or its name
+        workflow: String,
+        /// Branch or tag to run it on [default: the default branch on GitHub]
+        #[arg(long, visible_alias = "ref")]
+        branch: Option<String>,
+        /// An input of the workflow; can be repeated
+        #[arg(
+            short,
+            long,
+            value_name = "NAME=VALUE",
+            value_parser = input,
+            allow_hyphen_values = true
+        )]
+        input: Vec<(String, String)>,
+        /// Wait until the run is over, then show it; exits with 4 unless it succeeded
+        #[arg(long)]
+        watch: bool,
+        /// Seconds to wait at most
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            default_value_t = 1800,
+            requires = "watch"
+        )]
+        timeout: u64,
+    },
     /// Run it again
     Rerun {
         run: u64,
@@ -59,6 +87,13 @@ enum Cmd {
     },
     /// Stop a run
     Cancel { run: u64 },
+}
+
+fn input(text: &str) -> std::result::Result<(String, String), String> {
+    match text.split_once('=') {
+        Some((name, value)) if !name.is_empty() => Ok((name.into(), value.into())),
+        _ => Err("write it as NAME=VALUE".into()),
+    }
 }
 
 fn state(item: &Value) -> &str {
@@ -265,6 +300,95 @@ fn watch(hub: &Hub, run: u64, limit: Duration) -> Result<Report> {
     }
 }
 
+/// The workflow that is called this: by its file, or else by its name.
+fn workflow(hub: &Hub, wanted: &str) -> Result<Value> {
+    let path = hub.path("/actions/workflows");
+    let all = hub.list(&path, Some("workflows"), usize::MAX, |_| true)?;
+    let file = |flow: &Value| {
+        let path = str_of(&flow["path"]);
+        path.rsplit('/').next().unwrap_or(path).to_string()
+    };
+    let by_file = |flow: &&Value| {
+        let file = file(flow);
+        let stem = file
+            .rsplit_once('.')
+            .map_or(file.as_str(), |(stem, _)| stem);
+        wanted == file || wanted == stem || wanted == str_of(&flow["path"])
+    };
+    let by_name = |flow: &&Value| str_of(&flow["name"]).eq_ignore_ascii_case(wanted);
+    let mut found: Vec<&Value> = all.iter().filter(by_file).collect();
+    if found.is_empty() {
+        found = all.iter().filter(by_name).collect();
+    }
+    if let [one] = found[..] {
+        return Ok(one.clone());
+    }
+    let (code, why, choice) = if found.is_empty() {
+        let why = format!("{} has no workflow '{wanted}'", hub.site.full());
+        ("not_found", why, all.iter().collect())
+    } else {
+        let why = format!("several workflows are called '{wanted}'");
+        ("bad_arguments", why, found)
+    };
+    let files: Vec<String> = choice.into_iter().map(file).collect();
+    let choice = match files.is_empty() {
+        true => String::new(),
+        false => format!("; choose one of: {}", files.join(", ")),
+    };
+    // The names come from others, and errors are printed as they are.
+    Err(Error::new(code, harmless_text(&format!("{why}{choice}")))
+        .with(json!({ "workflows": files })))
+}
+
+/// Start a workflow, and wait for its run if there is a limit for that.
+fn start(
+    hub: &Hub,
+    wanted: &str,
+    branch: Option<String>,
+    inputs: Vec<(String, String)>,
+    limit: Option<Duration>,
+) -> Result<Report> {
+    let flow = workflow(hub, wanted)?;
+    let branch = match branch {
+        Some(branch) => branch,
+        None => str_of(&hub.get(&hub.path(""))?["default_branch"]).to_string(),
+    };
+    let inputs: serde_json::Map<String, Value> = inputs
+        .into_iter()
+        .map(|(name, value)| (name, value.into()))
+        .collect();
+    let path = hub.path(&format!("/actions/workflows/{}/dispatches", flow["id"]));
+    let body = json!({ "ref": branch, "inputs": inputs, "return_run_details": true });
+    let answer = hub.send("POST", &path, Some(&body))?;
+    let name = str_of(&flow["name"]);
+    let json = json!({
+        "started": true, "workflow": flow["path"], "branch": branch,
+        "run": answer["workflow_run_id"], "url": answer["html_url"],
+    });
+    let Some(run) = answer["workflow_run_id"].as_u64() else {
+        // Older servers do not say which run it is.
+        let text = format!(
+            "started {name} on {branch}, but {} did not say which run it is; \
+             to find it: fit run list",
+            hub.site.host
+        );
+        if limit.is_some() {
+            return Err(Error::new("github_failed", harmless_text(&text)).with(json));
+        }
+        return done(json, text);
+    };
+    match limit {
+        Some(limit) => watch(hub, run, limit),
+        None => done(
+            json,
+            format!(
+                "started {name} on {branch}: run {run}\n{}\nto wait for it: fit run watch {run}",
+                str_of(&answer["html_url"])
+            ),
+        ),
+    }
+}
+
 pub fn run(repo: Option<&Repo>, args: Run) -> Result<Report> {
     let hub = Hub::open(repo, &args.which)?;
     let at = |id: u64, rest: &str| hub.path(&format!("/actions/runs/{id}{rest}"));
@@ -294,6 +418,16 @@ pub fn run(repo: Option<&Repo>, args: Run) -> Result<Report> {
             done(json!({ "run": all }), text)
         }
         Cmd::Watch { run, timeout } => watch(&hub, run, Duration::from_secs(timeout)),
+        Cmd::Start {
+            workflow,
+            branch,
+            input,
+            watch,
+            timeout,
+        } => {
+            let limit = watch.then(|| Duration::from_secs(timeout));
+            start(&hub, &workflow, branch, input, limit)
+        }
         Cmd::Rerun { run, failed } => {
             let what = if failed {
                 "/rerun-failed-jobs"

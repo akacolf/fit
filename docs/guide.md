@@ -401,7 +401,7 @@ fit pull                                                # get the merged result
 | `pr` | `list`, `open`, `show`, `diff`, `get` as a local branch, `comments`, `comment`, `resolve`, `review`, `checks`, `edit`, `ready`, `merge`, `close`, `reopen` |
 | `issue` | `list`, `show`, `open`, `edit`, `comment`, `close`, `reopen` |
 | `release` | `list`, `show`, `create`, `upload`, `download`, `delete` |
-| `run` | `list`, `show` with the logs of failed jobs, `watch`, `rerun`, `cancel` |
+| `run` | `list`, `show` with the logs of failed jobs, `watch`, `start` a workflow, `rerun`, `cancel` |
 | `repo` | `show`, `create`, `fork` |
 | `api [<method>] <path>` | Anything else, as in `fit api repos/{owner}/{repo}/labels`. Without a method it is GET. |
 
@@ -422,6 +422,10 @@ fit pull                                                # get the merged result
   at once, and shows one log of each. It exits with 1 and `no_checks` if there are
   none: that nothing failed does not mean that something was tested. While some are
   still running, `--watch` waits, and without it the `state` is `pending`.
+- `run start <workflow>` starts a workflow that has the trigger `workflow_dispatch`, and says which
+  run that is: `fit run start bench --branch faster --input what=land`. Name the workflow by its file or
+  its name. Without `--branch` it runs on the default branch, and always on what was pushed. With
+  `--watch` it then waits like `run watch`.
 - `run watch <run>` waits for one run, such as that of a release, and then shows it. It exits
   with 4 and `run_failed` unless the run succeeded, and with 1 and `run_pending` if it is not
   over after `--timeout` seconds, 1800 by default.

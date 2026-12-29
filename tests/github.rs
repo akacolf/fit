@@ -710,6 +710,67 @@ fn a_run_can_be_waited_for() {
 }
 
 #[test]
+fn a_workflow_can_be_started() {
+    let s = Sandbox::new();
+    s.list(
+        "repos/o/n/actions/workflows",
+        json!({ "workflows": [
+            { "id": 7, "name": "Benchmark", "path": ".github/workflows/bench.yml" },
+            { "id": 8, "name": "Twice", "path": ".github/workflows/a.yml" },
+            { "id": 9, "name": "Twice", "path": ".github/workflows/b.yaml" },
+        ] }),
+    );
+    s.answer("GET repos/o/n", 200, json!({ "default_branch": "trunk" }));
+    let start = "POST repos/o/n/actions/workflows/7/dispatches";
+    let url = "https://github.com/o/n/actions/runs/3";
+    s.answer(start, 200, json!({ "workflow_run_id": 3, "html_url": url }));
+
+    // By its file or its name, on the default branch or another one.
+    let out = s.fit(&["run", "start", "bench"]);
+    assert_eq!((&out["run"], &out["url"]), (&3.into(), &url.into()));
+    s.fit(&["run", "start", "bench.yml"]);
+    let with_inputs = ["--branch", "x", "-i", "what=land", "--input", "expr=a=b"];
+    s.fit(&[&["run", "start", "benchmark"], &with_inputs[..]].concat());
+    let sent = s.sent();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(
+        body(&sent[0]),
+        json!({ "ref": "trunk", "inputs": {}, "return_run_details": true })
+    );
+    assert_eq!(body(&sent[2])["ref"], "x");
+    assert_eq!(
+        body(&sent[2])["inputs"],
+        json!({ "what": "land", "expr": "a=b" })
+    );
+
+    // Nothing is started if it is not clear what.
+    let json = s.err(&["run", "start", "banch"], "not_found");
+    let message = json["error"]["message"].as_str().unwrap();
+    assert!(message.contains("bench.yml, a.yml, b.yaml"), "{message}");
+    s.err(&["run", "start", "twice"], "bad_arguments");
+    let (code, _) = s.raw(&["run", "start", "bench", "-i", "what"]);
+    assert_ne!(code, 0);
+    assert_eq!(s.sent().len(), 3);
+
+    // It can wait for the run.
+    s.answer(
+        "GET repos/o/n/actions/runs/3",
+        200,
+        json!({ "id": 3, "status": "completed", "conclusion": "success" }),
+    );
+    s.list("repos/o/n/actions/runs/3/jobs", json!({ "jobs": [] }));
+    let out = s.fit(&["run", "start", "bench", "--watch"]);
+    assert_eq!(out["run"]["conclusion"], "success");
+
+    // Older servers do not say which run it is.
+    s.answer(start, 204, Value::Null);
+    let out = s.fit(&["run", "start", "bench"]);
+    assert_eq!((&out["started"], &out["run"]), (&true.into(), &Value::Null));
+    let json = s.err(&["run", "start", "bench", "--watch"], "github_failed");
+    assert_eq!(json["error"]["details"]["started"], true, "{json}");
+}
+
+#[test]
 fn a_repository_is_created_private_and_becomes_origin() {
     let s = Sandbox::new();
     s.answer(

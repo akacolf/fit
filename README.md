@@ -7,13 +7,10 @@ together and puts each on your branch as one clean commit. If one breaks the tes
 refused. No server is needed, and it is still a normal git repository: your remote, CI and pull
 requests work as before.
 
-Three agents finish at the same moment, and each runs `fit land --verify`:
+![Five agents run fit land at the same moment. Four changes land on main, and the one that broke the tests is refused.](docs/demo.svg)
 
-```text
-landed 9b4716f193 on main, tested with `sh test.sh`
-landed 13ba121a3d on main, tested with `sh test.sh` together with 1 other changes
-landed 6550dfeb24 on main, tested with `sh test.sh` together with 1 other changes
-```
+These are real commands and their output, at the speed they ran on a busy laptop:
+[`docs/demo.py`](docs/demo.py) records them.
 
 > **Status: early.** The commands and JSON output may change before 1.0.
 

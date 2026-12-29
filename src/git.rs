@@ -1207,9 +1207,14 @@ fn escaped(path: &[u8], is_pattern: bool) -> Vec<u8> {
     let end = path.trim_ascii_end().len();
     let mut out = Vec::with_capacity(path.len());
     for (i, byte) in path.iter().enumerate() {
+        // As a set of one, because git2 makes a slash of each backslash on Windows.
+        if b"*?[".contains(byte) && !is_pattern {
+            out.extend([b'[', *byte, b']']);
+            continue;
+        }
         let special = match byte {
             b'!' | b'#' => i == 0,
-            b'\\' | b'*' | b'?' | b'[' => !is_pattern,
+            b'\\' => !is_pattern,
             b'\n' | b'\x0b' | b'\x0c' => true,
             _ => i < start || i >= end,
         };

@@ -5,7 +5,7 @@ use crate::commands::show_failure;
 use crate::error::{Error, Result};
 use crate::names;
 use crate::queue;
-use crate::repo::{Lock, Repo, Workspace};
+use crate::repo::{Lock, Repo, Workspace, write_state};
 use crate::settings;
 use crate::verify::{Outcome, run_logged};
 use serde_json::json;
@@ -76,7 +76,8 @@ type Blocks = BTreeMap<u16, String>;
 
 fn blocks(repo: &Repo) -> Result<Blocks> {
     match fs::read(repo.state.join("ports.json")) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        // They can be given out again, which nobody has to be asked for.
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Blocks::new()),
         Err(e) => Err(e.into()),
     }
@@ -116,9 +117,7 @@ pub fn port(repo: &Repo, name: &str) -> Result<Option<u16>> {
         return Ok(None);
     };
     blocks.insert(port, name.into());
-    let tmp = repo.state.join("ports.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(&blocks)?)?;
-    fs::rename(tmp, repo.state.join("ports.json"))?;
+    write_state(&repo.state.join("ports.json"), &blocks)?;
     Ok(Some(port))
 }
 

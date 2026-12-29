@@ -1413,6 +1413,14 @@ fn settle_index(r: &Repository, mut index: Index, ours: &str, theirs: &str) -> R
 
     let mut stages = Vec::new();
     for versions in groups {
+        if let Some(entry) = settled(r, &versions, ours, theirs)? {
+            // Nor can it be a file where the other side has a directory.
+            let below = [entry.path.as_slice(), b"/"].concat();
+            if index.find_prefix(below).is_err() {
+                index.add(&entry)?;
+                continue;
+            }
+        }
         let path = |i: usize| versions[i].as_ref().map(|e| e.path.clone());
         let (base, our, their) = (path(0), path(1), path(2));
         // If one side renamed the file, all of it is about the new name.
@@ -1434,7 +1442,7 @@ fn settle_index(r: &Repository, mut index: Index, ours: &str, theirs: &str) -> R
         }
         let [base, our, their] = &versions;
         let result = match (our, their) {
-            (Some(o), Some(t)) => Some(merge_contents(r, base.as_ref(), o, t, ours, theirs)?),
+            (Some(o), Some(t)) => Some(merge_contents(r, base.as_ref(), o, t, ours, theirs)?.0),
             (Some(e), None) | (None, Some(e)) => Some((e.id, e.mode)),
             (None, None) => None,
         };
@@ -1461,6 +1469,41 @@ fn settle_index(r: &Repository, mut index: Index, ours: &str, theirs: &str) -> R
     })
 }
 
+/// What becomes of a file that libgit2 takes for a conflict and git does not: if one side changed
+/// a binary file and the other whether it can be run, or if both moved it to the same place.
+fn settled(
+    r: &Repository,
+    versions: &[Option<IndexEntry>; 3],
+    ours: &str,
+    theirs: &str,
+) -> Result<Option<IndexEntry>> {
+    let [Some(base), Some(our), Some(their)] = versions else {
+        return Ok(None);
+    };
+    let all = [base, our, their];
+    if all.iter().any(|e| e.mode & 0o170000 != 0o100000) || our.path != their.path {
+        return Ok(None);
+    }
+    // There are only two modes, so sides that both changed it agree.
+    let mode = if our.mode == base.mode {
+        their.mode
+    } else {
+        our.mode
+    };
+    let id = if our.id == base.id || our.id == their.id {
+        their.id
+    } else if their.id == base.id {
+        our.id
+    } else {
+        match merge_contents(r, Some(base), our, their, ours, theirs)? {
+            ((id, _), true) => id,
+            _ => return Ok(None),
+        }
+    };
+    Ok(Some(files::new_entry(our.path.clone(), id, mode)))
+}
+
+/// The contents and the mode of a file that both sides have, and whether nothing in it conflicts.
 fn merge_contents(
     r: &Repository,
     base: Option<&IndexEntry>,
@@ -1468,10 +1511,10 @@ fn merge_contents(
     their: &IndexEntry,
     ours: &str,
     theirs: &str,
-) -> Result<(Oid, u32)> {
+) -> Result<((Oid, u32), bool)> {
     let regular = |e: &IndexEntry| e.mode & 0o170000 == 0o100000;
     if !regular(our) || !regular(their) {
-        return Ok((our.id, our.mode));
+        return Ok(((our.id, our.mode), false));
     }
     let base = base.filter(|b| regular(b));
     let mode = if base.is_some_and(|b| b.mode == our.mode) {
@@ -1483,7 +1526,7 @@ fn merge_contents(
     let old = base.map_or(Ok(Vec::new()), |b| read(b.id))?;
     let (one, two) = (read(our.id)?, read(their.id)?);
     if [&old, &one, &two].iter().any(|c| is_binary(c)) {
-        return Ok((our.id, mode));
+        return Ok(((our.id, mode), false));
     }
     let mut options = MergeFileOptions::new();
     options
@@ -1502,7 +1545,8 @@ fn merge_contents(
     };
     let (old, one, two) = (input(&old), input(&one), input(&two));
     let merged = store::merge_file(&old, &one, &two, Some(&mut options))?;
-    Ok((r.blob(merged.content())?, mode))
+    let id = r.blob(merged.content())?;
+    Ok(((id, mode), merged.is_automergeable()))
 }
 
 /// Git's own test for it.

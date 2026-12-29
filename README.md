@@ -1,7 +1,7 @@
 # fit
 
 <p align="center">
-  <img src="docs/cover.jpg" width="320" alt="fit. January 5, 2027. Version control for coding agents.">
+  <img src="docs/cover.jpg" width="320" alt="fit. Version control for coding agents.">
 </p>
 
 **Run several coding agents on one repository, and land their work without rebase races.**

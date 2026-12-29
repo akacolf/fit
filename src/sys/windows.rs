@@ -181,6 +181,8 @@ impl Dir {
     pub fn facts(&mut self, _: &[u8]) -> io::Result<super::Facts> {
         Err(io::ErrorKind::Unsupported.into())
     }
+
+    pub fn all_facts(&mut self, _: impl FnMut(&[u8], super::Facts)) {}
 }
 
 pub fn has_links(repo: &Repository) -> bool {

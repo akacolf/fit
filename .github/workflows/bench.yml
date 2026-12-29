@@ -5,7 +5,7 @@ name: Benchmark
 #   scale: compares fit in a big repository with a released version.
 #   land:  compares fit with git and Jujutsu when many agents land at once.
 #   everyday: compares fit with git and Jujutsu, step by step, for a single agent.
-#   profile: where the commands that only look spend their time, function by function.
+#   profile: where commands spend their time, function by function.
 on:
   workflow_dispatch:
     inputs:
@@ -21,6 +21,9 @@ on:
         type: choice
         options: [sleep, compute]
         default: sleep
+      only:
+        description: "profile: only these commands, such as `start files`"
+        default: ""
 
 permissions:
   contents: read
@@ -149,6 +152,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
+      ONLY: ${{ inputs.only }}
       CARGO_PROFILE_RELEASE_STRIP: none
       CARGO_PROFILE_RELEASE_DEBUG: "1"
     steps:
@@ -159,4 +163,4 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -yq strace linux-tools-common "linux-tools-$(uname -r)"
           sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-      - run: python3 bench/profile.py --files "$FILES"
+      - run: python3 bench/profile.py --files "$FILES" --only $ONLY

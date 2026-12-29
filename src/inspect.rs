@@ -373,7 +373,8 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
     let range = match args.range {
         Some(range) => range,
         None => match branch_or_default(repo, cwd, None) {
-            Ok(branch) => repo.branch_tip(&branch)?,
+            // As `branch_tip`, but without opening the main working tree as well.
+            Ok(branch) => here.commit_id(&format!("refs/heads/{branch}"))?,
             Err(_) => here.commit_id("HEAD")?,
         },
     };

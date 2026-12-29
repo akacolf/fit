@@ -433,7 +433,7 @@ fn check_free(
 
 /// Refuse names that would reach outside the working tree or into `.git`, which a commit
 /// made on purpose can have. libgit2 knows all the disguises.
-fn check_names<'a>(repo: &Repository, all: impl Iterator<Item = &'a IndexEntry>) -> Result<()> {
+pub fn check_names<'a>(repo: &Repository, all: impl Iterator<Item = &'a IndexEntry>) -> Result<()> {
     let mut scratch = Index::new_ext(repo.object_format())?;
     for entry in all {
         if !sys::can_name(&entry.path) {
@@ -641,6 +641,9 @@ pub fn ignored(repo: &Repository) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     Ok((files, dirs))
 }
 
+/// In a directory with fewer files than this, each is looked at on its own.
+const AT_ONCE: usize = 8;
+
 /// If more places than this may have changed, it is as well to have libgit2 look everywhere.
 const MANY: usize = 2000;
 
@@ -704,7 +707,8 @@ struct Known<'a, T> {
 impl<T> Known<'_, T> {
     fn new() -> Self {
         Self {
-            files: Vec::new(),
+            // Mostly enough, so that it need not grow again and again.
+            files: Vec::with_capacity(32),
             dirs: HashSet::new(),
         }
     }
@@ -766,6 +770,8 @@ struct Seen {
     unclear: bool,
     /// What to remember of directories that were read.
     listings: Vec<(Vec<u8>, Listing)>,
+    /// How many directories are remembered as they are now, with these.
+    held: usize,
 }
 
 /// Compare one directory with what the index has of it, but not what is in others below.
@@ -795,7 +801,21 @@ fn look_at<T>(
     {
         if let Look::Closely(stamp) = how {
             let mut here = sys::Dir::open(&full)?;
-            for (name, file) in &known.files {
+            let mut same = vec![false; known.files.len()];
+            // All at once where that is quicker. What is not told or not the same is looked at
+            // again below.
+            if known.files.len() >= AT_ONCE && listing.others.len() <= known.files.len() {
+                here.all_facts(|name, facts| {
+                    let found = known
+                        .files
+                        .binary_search_by(|(other, _)| (*other).cmp(name));
+                    if let Ok(i) = found {
+                        same[i] = surely_same(&noted(&known.files[i].1), &facts, stamp);
+                    }
+                });
+            }
+            let left = known.files.iter().zip(same).filter(|(_, same)| !same);
+            for ((name, file), _) in left {
                 match here.facts(name) {
                     Ok(facts) if surely_same(&noted(file), &facts, stamp) => {}
                     Ok(_) => found.changed.push(at(name)),
@@ -806,6 +826,7 @@ fn look_at<T>(
             }
         }
         found.new.extend(listing.others.iter().map(|name| at(name)));
+        found.held += 1;
         return Ok(());
     }
     // Whether all is there that the index has, and each a directory if it has to be one.
@@ -862,6 +883,7 @@ fn look_at<T>(
             others,
         };
         found.listings.push((dir.to_vec(), listing));
+        found.held += 1;
     }
     Ok(())
 }
@@ -994,6 +1016,7 @@ pub fn scan<'a, T: Sync>(
 
     let mut found = Suspects::default();
     let (mut new, mut missing, mut read) = (Vec::new(), Vec::new(), Vec::new());
+    let mut held = 0;
     for look in looks {
         if look.unclear {
             return Ok(None);
@@ -1002,10 +1025,11 @@ pub fn scan<'a, T: Sync>(
         found.changed.extend(look.changed);
         new.extend(look.new);
         read.extend(look.listings);
+        held += look.held;
     }
     note(format_args!("directories to remember {}", read.len()));
     if let Some(listings) = listings {
-        listings.add(read, |dir| places.contains_key(dir));
+        listings.add(read, |dir| places.contains_key(dir), held == dirs.len());
     }
     if found.changed.len() + new.len() + missing.len() > MANY {
         return Ok(None);
@@ -1237,6 +1261,12 @@ pub fn fill(
 ) -> Result<()> {
     let top = top_of(repo)?;
     let sparse = Sparse::of(repo)?;
+    #[cfg(unix)]
+    if sparse.is_none()
+        && crate::fresh::fill(repo, &top, commit, known, shared, workers(repo), FEW).is_some()
+    {
+        return Ok(());
+    }
     let mut index = repo.index()?;
     index.read_tree(&repo.find_commit(commit)?.tree()?)?;
     let here: HashSet<&[u8]> = known.iter().map(|e| e.path.as_slice()).collect();

@@ -852,6 +852,43 @@ fn big_workspaces_are_written_by_several_workers() {
 }
 
 #[test]
+fn a_killed_spawn_can_be_repeated_unless_there_is_work() {
+    let s = Sandbox::new();
+    let out = fit_command(&s.repo, &["spawn", "one"])
+        .env("FIT_DIE_AT", "announced")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(137));
+    let list = fit(&s.repo, &["list"]);
+    assert_eq!(list["workspaces"], serde_json::json!([]));
+    let ws = s.spawn("one");
+    write(&ws, "n.txt", "n");
+    fit(&ws, &["checkpoint"]);
+
+    // What was saved in a workspace whose file is lost stays.
+    let saved = git(&s.repo, &["rev-parse", "refs/fit/ws/one"]);
+    fs::remove_file(s.repo.join(".git/fit/workspaces/one.json")).unwrap();
+    let again = s.repo.with_file_name("again");
+    let again = again.to_str().unwrap();
+    let out = fit_command(&s.repo, &["spawn", "one", "--path", again]);
+    assert!(!{ out }.output().unwrap().status.success());
+    assert_eq!(git(&s.repo, &["rev-parse", "refs/fit/ws/one"]), saved);
+    assert!(!Path::new(again).exists());
+
+    // Nor does one that cannot be made leave anything.
+    fs::create_dir(s.repo.with_file_name("full")).unwrap();
+    write(&s.repo.with_file_name("full"), "x", "x");
+    let full = s.repo.with_file_name("full");
+    fit_err(
+        &s.repo,
+        &["spawn", "two", "--path", full.to_str().unwrap()],
+        "path_exists",
+    );
+    assert_eq!(git(&s.repo, &["for-each-ref", "refs/fit/ws/two"]), "");
+    s.spawn("two");
+}
+
+#[test]
 fn edits_right_after_spawn_are_noticed() {
     let s = Sandbox::new();
     for i in 0..5 {

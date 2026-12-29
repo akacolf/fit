@@ -271,13 +271,20 @@ impl Repo {
     pub fn discover(cwd: &Path) -> Result<Self> {
         let r = Git::at(cwd).open()?;
         let not_a_repo = || Error::new("not_a_repo", "not inside a git working tree");
-        let top = crate::sys::canonicalize(r.workdir().ok_or_else(not_a_repo)?)?;
+        // To follow all links in a path takes a while, and what is above a path without any has
+        // none either.
+        let cwd = crate::sys::canonicalize(cwd)?;
+        let real = |path: &Path, below: &Path| match cfg!(unix) && below.starts_with(path) {
+            true => Ok(path.components().collect()),
+            false => crate::sys::canonicalize(path),
+        };
+        let top = real(r.workdir().ok_or_else(not_a_repo)?, &cwd)?;
         // Inside .git there is no working tree.
-        if crate::sys::canonicalize(cwd)?.starts_with(crate::sys::canonicalize(r.path())?) {
+        if cwd.starts_with(crate::sys::canonicalize(r.path())?) {
             return Err(not_a_repo());
         }
         let common = crate::sys::canonicalize(r.commondir())?;
-        let root = crate::sys::canonicalize(worktree::main_of(&r)?)?;
+        let root = real(&worktree::main_of(&r)?, &common)?;
         let state = access::state(common.join("fit"))?;
         // The repository that was opened to find all this serves for what follows.
         let (git, elsewhere) = if access::scratch().is_some() {
@@ -369,7 +376,7 @@ impl Repo {
         self.root.with_file_name(format!("{dir}.fit"))
     }
 
-    fn state_file(&self, name: &str) -> PathBuf {
+    pub fn state_file(&self, name: &str) -> PathBuf {
         self.state.join("workspaces").join(format!("{name}.json"))
     }
 
@@ -465,6 +472,14 @@ impl Repo {
 
     /// The workspace the command was run from, if any.
     pub fn current(&self) -> Result<Option<Workspace>> {
+        // Its directory mostly has its name. Then the others need not be read, of which there
+        // can be many.
+        if let Some(name) = self.cwd_top.file_name().and_then(|name| name.to_str())
+            && let Ok(Some(ws)) = self.find(name)
+            && ws.path == self.cwd_top
+        {
+            return Ok(Some(ws));
+        }
         let (all, damaged) = self.load_workspaces()?;
         let here = all
             .into_iter()
@@ -634,9 +649,32 @@ impl Repo {
         write_state(&self.state_file(&ws.name), ws)
     }
 
+    /// The first checkpoint of a workspace that is about to be made, and its file, which is not
+    /// in its place yet. Both have reached the disk then. After its files were written, that
+    /// would take long: the disk would have to take in all of them first.
+    pub fn announce(&self, ws: &Workspace, base: &str) -> Result<(Checkpoint, Prepared)> {
+        let name = Self::ws_ref(&ws.name);
+        // Left by a fit that was killed right after this. Nobody has worked there.
+        if let Ok(old) = self.checkpoint(&name)
+            && old.meta.kind == Kind::Spawn
+        {
+            self.git.delete_ref(&name, Some(&old.id))?;
+        }
+        let tree = self.git.tree_of(base)?;
+        let head = self.write(ws, &tree, &[base], None, Meta::new(ws, Kind::Spawn, base))?;
+        match prepare_state(&self.state_file(&ws.name), ws) {
+            Ok(file) => Ok((head, file)),
+            Err(e) => {
+                let _ = self.git.delete_ref(&name, Some(&head.id));
+                Err(e)
+            }
+        }
+    }
+
     pub fn forget(&self, name: &str) -> Result<()> {
         for file in [
             self.state_file(name),
+            self.state_file(name).with_extension("tmp"),
             self.index_file(name),
             self.move_file(name),
             self.sparse_file(name),
@@ -887,7 +925,8 @@ impl Repo {
         if !ws.only.is_empty() || saved != self.index_stamp(&ws.name) {
             return None;
         }
-        let format = self.git.with(|r| Ok(r.object_format())).ok()?;
+        // All working trees have the same, and the one we are in is open already.
+        let format = self.git_here().with(|r| Ok(r.object_format())).ok()?;
         IndexFile::read(&self.index_file(&ws.name), format)
     }
 
@@ -908,6 +947,13 @@ impl Repo {
         };
         let ignored = |path: &Path| self.ignores(ws, path);
         let listings = self.listings(&ws.name, &ws.path);
+        let listings = listings.map(|all| all.about(self.index_stamp(&ws.name)));
+        if let Some(listings) = &listings
+            && listings.say_the_same(&ws.path, ignored)?
+        {
+            note("names as before");
+            return Ok(Some(index));
+        }
         let found = index.scan(&ws.path, Look::ForNames, listings, ignored)?;
         Ok(found.is_some_and(|found| found.is_empty()).then_some(index))
     }
@@ -1274,12 +1320,32 @@ fn describe(meta: &Meta) -> Result<String> {
 /// Replace a file of fit's own as a whole. It reaches the disk before it takes the place of the
 /// old one, or a power cut could leave an empty file there. The caller holds the lock.
 pub fn write_state(file: &Path, what: &impl Serialize) -> Result<()> {
+    prepare_state(file, what)?.put()
+}
+
+/// A file that is on the disk already, but not yet in its place.
+pub struct Prepared {
+    tmp: PathBuf,
+    file: PathBuf,
+}
+
+impl Prepared {
+    pub fn put(self) -> Result<()> {
+        Ok(sys::replace(&self.tmp, &self.file)?)
+    }
+}
+
+/// The first half of `write_state`, which has to wait for the disk.
+pub fn prepare_state(file: &Path, what: &impl Serialize) -> Result<Prepared> {
     let tmp = file.with_extension("tmp");
     let mut new = File::create(&tmp)?;
     new.write_all(&serde_json::to_vec_pretty(what)?)?;
     new.sync_all()?;
     drop(new); // Windows does not rename what is open
-    Ok(sys::replace(tmp, file)?)
+    Ok(Prepared {
+        tmp,
+        file: file.to_path_buf(),
+    })
 }
 
 /// What such a file holds. If it is damaged, the error says which one, and `advice`.

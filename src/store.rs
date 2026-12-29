@@ -86,6 +86,15 @@ pub fn use_index(repo: &Repository, index: &mut Index) -> Result<(), Error> {
     }
 }
 
+/// Where libgit2 looks for the settings and attributes of this kind.
+#[cfg(unix)]
+pub fn places(level: ConfigLevel) -> Result<Vec<std::path::PathBuf>, Error> {
+    // SAFETY: nothing here ever changes these.
+    let all = unsafe { git2::opts::get_search_path(level) }?;
+    let all = std::ffi::OsString::from(all.to_string_lossy().into_owned());
+    Ok(std::env::split_paths(&all).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;

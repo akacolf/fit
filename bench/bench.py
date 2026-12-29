@@ -511,7 +511,7 @@ def bench_everyday(opts):
         git(repo, "worktree", "add", "-q", "-b", "by-git", by_git, "main")
         run(repo, fit, "start", "by-fit", "--from", "main")
         time.sleep(1.1)  # git does not trust files as new as its index
-        for ws in (by_git, by_fit):
+        for ws in (by_git, by_fit, repo):
             git(ws, "status")
             run(ws, fit, "status")
 
@@ -545,10 +545,14 @@ def bench_everyday(opts):
             ("save 50 changed files", edit(50), [["add", "-A"], ["commit", "-qm", "x"]],
              [["checkpoint", "-m", "x"]]),
         ]
-        for what, before, with_git, with_fit in steps:
+        places = [(by_git, by_fit)] * len(steps)
+        # The main working tree is there once, and fit does not save it when it looks.
+        steps.append(("status of the main tree", nothing, [["status"]], [["status"]]))
+        places.append((repo, repo))
+        for (what, before, with_git, with_fit), (for_git, for_fit) in zip(steps, places):
             took = {"git": [], "fit": []}
             for i in range(opts.rounds):
-                turns = [("git", by_git, "git", with_git), ("fit", by_fit, fit, with_fit)]
+                turns = [("git", for_git, "git", with_git), ("fit", for_fit, fit, with_fit)]
                 for tool, ws, program, commands in turns if i % 2 else turns[::-1]:
                     before(ws)
                     took[tool].append(timed(ws, [[program, *c] for c in commands]))

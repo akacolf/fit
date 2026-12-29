@@ -1,0 +1,108 @@
+{
+  "about": {
+    "fit": "fit 0.15.0",
+    "fit_sha256": "83e40064fc8c87db96b473e0dbba3be95281565d0071a503c0aff911a9a82060",
+    "git": "git version 2.56.1",
+    "jj": null,
+    "system": "macOS-26.7.3-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpus": 3,
+    "load": 18.0,
+    "started": "2026-12-29T06:45:51Z",
+    "test_seconds": 1,
+    "bad": 0,
+    "run": "https://github.com/akacolf/fit/actions/runs/52466795441"
+  },
+  "rows": [
+    {
+      "step": "status, nothing changed",
+      "files": 10000,
+      "git_ms": 20.1,
+      "fit_ms": 35.5,
+      "git_cpu_ms": 29.5,
+      "fit_cpu_ms": 34.3,
+      "times_as_fast": 0.57
+    },
+    {
+      "step": "history, 20 commits",
+      "files": 10000,
+      "git_ms": 7.6,
+      "fit_ms": 6.9,
+      "git_cpu_ms": 6.5,
+      "fit_cpu_ms": 5.9,
+      "times_as_fast": 1.1
+    },
+    {
+      "step": "list the files",
+      "files": 10000,
+      "git_ms": 7.2,
+      "fit_ms": 37.0,
+      "git_cpu_ms": 6.1,
+      "fit_cpu_ms": 35.9,
+      "times_as_fast": 0.19
+    },
+    {
+      "step": "search in all files",
+      "files": 10000,
+      "git_ms": 164.0,
+      "fit_ms": 240.9,
+      "git_cpu_ms": 446.0,
+      "fit_cpu_ms": 610.6,
+      "times_as_fast": 0.68
+    },
+    {
+      "step": "status, 1 file changed",
+      "files": 10000,
+      "git_ms": 23.9,
+      "fit_ms": 103.8,
+      "git_cpu_ms": 31.1,
+      "fit_cpu_ms": 46.7,
+      "times_as_fast": 0.23
+    },
+    {
+      "step": "diff, 1 file changed",
+      "files": 10000,
+      "git_ms": 18.2,
+      "fit_ms": 130.4,
+      "git_cpu_ms": 23.9,
+      "fit_cpu_ms": 54.8,
+      "times_as_fast": 0.14
+    },
+    {
+      "step": "save 1 changed file",
+      "files": 10000,
+      "git_ms": 82.6,
+      "fit_ms": 58.5,
+      "git_cpu_ms": 68.4,
+      "fit_cpu_ms": 50.4,
+      "times_as_fast": 1.41
+    },
+    {
+      "step": "save 50 changed files",
+      "files": 10000,
+      "git_ms": 76.1,
+      "fit_ms": 97.4,
+      "git_cpu_ms": 95.5,
+      "fit_cpu_ms": 92.6,
+      "times_as_fast": 0.78
+    },
+    {
+      "step": "status of the main tree",
+      "files": 10000,
+      "git_ms": 21.6,
+      "fit_ms": 39.0,
+      "git_cpu_ms": 35.8,
+      "fit_cpu_ms": 37.8,
+      "times_as_fast": 0.55
+    },
+    {
+      "step": "branch and working tree",
+      "files": 10000,
+      "git_ms": 783.7,
+      "fit_ms": 223.6,
+      "git_cpu_ms": 689.0,
+      "fit_cpu_ms": 197.2,
+      "times_as_fast": 3.5
+    }
+  ]
+}

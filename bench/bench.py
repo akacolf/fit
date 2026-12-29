@@ -6,6 +6,7 @@
     bench/bench.py lose    # what survives a wiped working tree?
     bench/bench.py kill    # what survives kill -9 during a landing?
     bench/bench.py scale   # how long do commands take in a big repository?
+    bench/bench.py everyday  # the same everyday steps, with git and with fit
     bench/bench.py summary results/*.json   # medians of several runs of land
 
 Needs only Python 3, git and fit; Jujutsu is included if there is a `jj`.
@@ -483,6 +484,118 @@ def bench_scale(opts):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def bench_everyday(opts):
+    """Medians of the same steps done with git and with fit, in turns. What a tool needs several
+    commands for counts as one step. Both work on the same files, in trees of their own."""
+    home = Path(tempfile.mkdtemp(prefix="fit-bench-")).resolve()
+    count = iter(range(10**6))
+    rows = []
+
+    def used():
+        now = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return now.ru_utime + now.ru_stime
+
+    def timed(cwd, commands):
+        start, before = time.monotonic(), used()
+        for command in commands:
+            run(cwd, *command)
+        return time.monotonic() - start, used() - before
+
+    try:
+        repo, fit = big_repo(home, opts.files), opts.fit
+        # So that there is a history to look at.
+        for i in range(30):
+            (repo / "p0/m0/0.txt").write_text(f"change {i}\n")
+            git(repo, "commit", "-qam", f"change {i}")
+        by_git, by_fit = home / "by-git", home / "proj.fit/by-fit"
+        git(repo, "worktree", "add", "-q", "-b", "by-git", by_git, "main")
+        run(repo, fit, "start", "by-fit", "--from", "main")
+        time.sleep(1.1)  # git does not trust files as new as its index
+        for ws in (by_git, by_fit, repo):
+            git(ws, "status")
+            run(ws, fit, "status")
+
+        def edit(files):
+            def go(ws):
+                for i in range(files):
+                    # Spread over the directories, of which a small repository has few.
+                    d = i % min(50, opts.files // 100)
+                    (ws / f"p0/m{d}/{d * 100 + i // 50}.txt").write_text(f"edit {next(count)}\n")
+            return go
+
+        def nothing(ws):
+            pass
+
+        def new(_):
+            nonlocal name
+            name = f"new{next(count)}"
+
+        name = ""
+        # What is done, what comes before it and is not timed, and how with each tool.
+        steps = [
+            ("status, nothing changed", nothing, [["status"]], [["status"]]),
+            ("history, 20 commits", nothing, [["log", "-20"]], [["history", "--limit", "20"]]),
+            ("list the files", nothing, [["ls-files"]], [["files"]]),
+            ("search in all files", nothing, [["grep", "-n", "value 77$"]],
+             [["grep", "value 77$"]]),
+            ("status, 1 file changed", edit(1), [["status"]], [["status"]]),
+            ("diff, 1 file changed", edit(1), [["diff"]], [["diff"]]),
+            ("save 1 changed file", edit(1), [["add", "-A"], ["commit", "-qm", "x"]],
+             [["checkpoint", "-m", "x"]]),
+            ("save 50 changed files", edit(50), [["add", "-A"], ["commit", "-qm", "x"]],
+             [["checkpoint", "-m", "x"]]),
+        ]
+        places = [(by_git, by_fit)] * len(steps)
+        # The main working tree is there once, and fit does not save it when it looks.
+        steps.append(("status of the main tree", nothing, [["status"]], [["status"]]))
+        places.append((repo, repo))
+        for (what, before, with_git, with_fit), (for_git, for_fit) in zip(steps, places):
+            took = {"git": [], "fit": []}
+            for i in range(opts.rounds):
+                turns = [("git", for_git, "git", with_git), ("fit", for_fit, fit, with_fit)]
+                for tool, ws, program, commands in turns if i % 2 else turns[::-1]:
+                    before(ws)
+                    took[tool].append(timed(ws, [[program, *c] for c in commands]))
+            rows.append(everyday_row(what, opts, took))
+            show(rows[-1:], len(rows) == 1)
+
+        # A place of its own for a new task. Fewer rounds, as this writes every file.
+        took = {"git": [], "fit": []}
+        for i in range(min(opts.rounds, 5)):
+            for tool in ("git", "fit") if i % 2 else ("fit", "git"):
+                new(None)
+                command = {
+                    "git": ["git", "worktree", "add", "-q", "-b", name, home / name, "main"],
+                    "fit": [fit, "start", name, "--from", "main"],
+                }[tool]
+                took[tool].append(timed(repo, [command]))
+                at = home / name if tool == "git" else home / "proj.fit" / name
+                if len(list(at.glob("p0/m0/*.txt"))) != 100:
+                    raise RuntimeError(f"{tool} left files out")
+                shutil.rmtree(at)
+        rows.append(everyday_row("branch and working tree", opts, took))
+        show(rows[-1:], False)
+
+        # Both saved the same edits last, so neither may have missed any.
+        for ws, commit in ((by_git, "by-git"), (by_fit, "refs/fit/ws/by-fit")):
+            wanted = (ws / "p0/m0/0.txt").read_text().strip()
+            if git(repo, "show", f"{commit}:p0/m0/0.txt") != wanted:
+                raise RuntimeError(f"{commit} does not have the last edit")
+        return rows
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def everyday_row(what, opts, took):
+    ms = lambda tool, i: round(statistics.median(t[i] for t in took[tool]) * 1000, 1)
+    row = {"step": what, "files": opts.files}
+    for i, kind in enumerate(("ms", "cpu_ms")):
+        row |= {f"git_{kind}": ms("git", i), f"fit_{kind}": ms("fit", i)}
+    # Above 1, fit is faster.
+    row["times_as_fast"] = round(row["git_ms"] / max(row["fit_ms"], 0.1), 2)
+    return row
+
+
 def about(opts):
     """What a result needs for someone else to judge or repeat it."""
     def version(*args):
@@ -534,7 +647,7 @@ def show(rows, header):
 def main():
     os.environ["FIT_NO_UPDATE_NOTICE"] = "1"  # so that no run looks for updates meanwhile
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    p.add_argument("what", choices=["land", "break", "lose", "kill", "scale", "summary"])
+    p.add_argument("what", choices=["land", "break", "lose", "kill", "scale", "everyday", "summary"])
     p.add_argument("results", nargs="*", help="files written with --json (summary)")
     p.add_argument("--fit", default=str(ROOT / "target/release/fit"))
     p.add_argument("--jj", default=shutil.which("jj"))
@@ -544,7 +657,8 @@ def main():
     p.add_argument("--only", help="strategies whose name contains this (land)")
     p.add_argument("--test-seconds", type=float, default=1)
     p.add_argument("--trials", type=int, default=12)
-    p.add_argument("--files", type=int, default=20000, help="size of the repository (scale)")
+    p.add_argument("--files", type=int, default=20000, help="size of the repository (scale, everyday)")
+    p.add_argument("--rounds", type=int, default=9, help="runs of each step (everyday)")
     p.add_argument("--json", help="also write the results to this file")
     opts = p.parse_args()
     if opts.what == "summary":

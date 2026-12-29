@@ -571,7 +571,7 @@ fn write_one(
     let made = if entry.mode == LINK {
         None
     } else {
-        filter::smudge(repo, path, blob.content())?
+        filter::smudge(repo, path, entry.id, blob.content())?
     };
     match fs::symlink_metadata(&full) {
         // Only empty directories can be left by now.

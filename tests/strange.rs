@@ -702,6 +702,59 @@ fn files_can_differ_on_disk_from_what_is_stored() {
 }
 
 #[test]
+fn ids_in_files_are_those_of_git() {
+    let s = Sandbox::new();
+    write(
+        &s.repo,
+        ".gitattributes",
+        "*.id ident\n*.bat ident eol=crlf\n",
+    );
+    let text = "$Id$ and $Id$\n$Idea costs 5$\n$Id: one\ntwo$\n";
+    for name in ["a.id", "a.bat", "b.id"] {
+        write(&s.repo, name, text);
+    }
+    fit(&s.repo, &["commit", "-m", "Ids"]);
+    assert_eq!(git(&s.repo, &["show", "main:a.id"]), text.trim_end());
+
+    let ws = spawn(&s.repo, "one");
+    let by_git = s.next_to("by-git");
+    let as_git_does = |name: &str| {
+        let place = by_git.to_str().unwrap();
+        git(
+            &s.repo,
+            &["worktree", "add", "-q", "--detach", place, "main"],
+        );
+        let there = read(&by_git, name);
+        git(&s.repo, &["worktree", "remove", "--force", place]);
+        there
+    };
+    for name in ["a.id", "a.bat", "b.id"] {
+        let id = git(&s.repo, &["rev-parse", &format!("main:{name}")]);
+        let here = read(&ws, name);
+        assert!(
+            here.starts_with(&format!("$Id: {id} $ and $Id: {id} $")),
+            "{here}"
+        );
+        assert_eq!(here, as_git_does(name));
+    }
+    is_clean(&ws);
+    assert_eq!(fit(&ws, &["land", "-m", "Nothing"])["landed"], false);
+
+    // Edits next to an id change just what was edited, and the file gets its new id.
+    let edited = read(&ws, "a.id").replace("costs 5", "costs 6");
+    write(&ws, "a.id", &edited);
+    fit(&ws, &["checkpoint"]);
+    fit(&ws, &["undo"]);
+    assert_eq!(read(&ws, "a.id"), as_git_does("a.id"));
+    write(&ws, "a.id", &edited);
+    fit(&ws, &["land", "-m", "Edit"]);
+    let stored = text.trim_end().replace("costs 5", "costs 6");
+    assert_eq!(git(&s.repo, &["show", "main:a.id"]), stored);
+    assert_eq!(read(&s.repo, "a.id"), as_git_does("a.id"));
+    is_clean(&s.repo);
+}
+
+#[test]
 fn a_path_can_be_too_long_for_a_workspace() {
     // Deep directories next to the limit: they fit in the short path of the main working
     // tree, but not in that of a workspace.

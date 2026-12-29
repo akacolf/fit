@@ -364,7 +364,7 @@ impl Work<'_> {
                     *repo = Some(Git::at(self.top).open().ok()?);
                 }
                 let path = Path::new(OsStr::from_bytes(self.plan.path(file)));
-                changed = filter::smudge(repo.as_ref()?, path, &content).ok()?;
+                changed = filter::smudge(repo.as_ref()?, path, file.id, &content).ok()?;
             }
             let mut new = dir.create(name, file.mode == PROGRAM).ok()?;
             new.write_all(changed.as_ref().unwrap_or(&content)).ok()?;
@@ -721,8 +721,13 @@ mod tests {
     #[test]
     fn attributes_are_heeded() {
         let (_tmp, dir) = sample(&[
-            (".gitattributes", "* text=auto\n*.bat eol=crlf\n"),
+            (
+                ".gitattributes",
+                "* text=auto\n*.bat eol=crlf\n*.id ident\nb.bat ident\n",
+            ),
             ("a.bat", "one\ntwo\n"),
+            ("a.id", "$Id$ $Id$\n$Idea costs 5$\n$Id: a.c 1.2 me $\n"),
+            ("b.bat", "$Id$\n\0"),
             ("a.txt", "one\ntwo\n"),
             ("d/b.sh", "x\n"),
             ("d/.gitattributes", "*.txt -text\nup filter=up\n"),

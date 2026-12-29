@@ -220,7 +220,7 @@ impl SharedIndex {
 
     /// Make what was written the index.
     pub fn finish(self) -> Result<()> {
-        Ok(fs::rename(&self.copy, &self.index)?)
+        Ok(sys::replace(&self.copy, &self.index)?)
     }
 }
 
@@ -308,7 +308,7 @@ impl Repo {
     }
 
     fn lock_file(&self, name: &str) -> std::io::Result<File> {
-        File::create(self.state.join("locks").join(name))
+        sys::create(self.state.join("locks").join(name))
     }
 
     pub fn lock(&self, name: &str) -> Result<Lock> {
@@ -386,7 +386,7 @@ impl Repo {
         for entry in fs::read_dir(self.state.join("workspaces"))? {
             let path = entry?.path();
             if path.extension().is_some_and(|e| e == "json") {
-                match fs::read(&path) {
+                match sys::read(&path) {
                     Ok(bytes) => match read_workspace(&path, &bytes) {
                         Ok(ws) => all.push(ws),
                         Err(e) => {
@@ -418,7 +418,7 @@ impl Repo {
     pub fn find(&self, name: &str) -> Result<Option<Workspace>> {
         validate_name(name)?;
         let file = self.state_file(name);
-        match fs::read(&file) {
+        match sys::read(&file) {
             Ok(bytes) => Ok(Some(read_workspace(&file, &bytes)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
@@ -617,7 +617,7 @@ impl Repo {
             self.sparse_file(name),
             self.stored_file(name),
         ] {
-            match fs::remove_file(file) {
+            match sys::delete(file) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             }
@@ -923,7 +923,7 @@ impl Repo {
         };
         write_state(&file, &plan)?;
         if let Err(e) = self.switch_files(ws, &head.tree, tree) {
-            fs::remove_file(file)?; // nothing was changed
+            sys::delete(file)?; // nothing was changed
             return Err(e);
         }
         step("switched");
@@ -931,7 +931,7 @@ impl Repo {
         step("followed");
         self.set_base(ws, &new.meta.base)?;
         self.reveal(ws, &new)?;
-        fs::remove_file(file)?;
+        sys::delete(file)?;
         Ok(new)
     }
 
@@ -942,7 +942,7 @@ impl Repo {
             return Ok(());
         }
         let file = self.move_file(&ws.name);
-        let plan: Move = match fs::read(&file) {
+        let plan: Move = match sys::read(&file) {
             Ok(bytes) => {
                 let advice = "it says how a sync that was cut off goes on; to stay with the files \
                               as they are, remove it, then look at fit diff before you land";
@@ -965,7 +965,7 @@ impl Repo {
             self.set_base(ws, &head.meta.base)?;
             self.reveal(ws, &head)?;
         }
-        fs::remove_file(file)?;
+        sys::delete(file)?;
         Ok(())
     }
 
@@ -1150,7 +1150,7 @@ pub fn write_state(file: &Path, what: &impl Serialize) -> Result<()> {
     new.write_all(&serde_json::to_vec_pretty(what)?)?;
     new.sync_all()?;
     drop(new); // Windows does not rename what is open
-    Ok(fs::rename(tmp, file)?)
+    Ok(sys::replace(tmp, file)?)
 }
 
 /// What such a file holds. If it is damaged, the error says which one, and `advice`.

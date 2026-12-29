@@ -13,7 +13,8 @@ use std::process::{Child, Command};
 use std::sync::OnceLock;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    ERROR_LOCK_VIOLATION, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, FILETIME, HANDLE,
+    INVALID_HANDLE_VALUE, STILL_ACTIVE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
@@ -174,6 +175,13 @@ pub fn symlink(target: &[u8], link: &Path) -> io::Result<()> {
     } else {
         std::os::windows::fs::symlink_file(target, link)
     }
+}
+
+/// Whether something may have failed only because another program has the file open. A file
+/// that was deleted while open counts as one that nobody may access, until all have closed it.
+pub fn in_use(e: &io::Error) -> bool {
+    let code = e.raw_os_error().map(|code| code as u32);
+    matches!(code, Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION))
 }
 
 /// Remove a file or a link. One to a directory counts as a directory.
@@ -584,6 +592,7 @@ fn resume(pid: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
 
     #[test]
     fn names_that_lead_elsewhere_are_refused() {
@@ -628,6 +637,60 @@ mod tests {
         assert!(family.kill());
         std::thread::sleep(Duration::from_millis(500));
         assert!(family.is_gone(log).unwrap());
+    }
+
+    /// Have a file open for a while so that nobody else can do anything with it.
+    fn occupy(path: &Path, millis: u64) -> std::thread::JoinHandle<()> {
+        let file = OpenOptions::new().read(true).share_mode(0).open(path);
+        let file = file.unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(millis));
+            drop(file);
+        })
+    }
+
+    #[test]
+    fn files_that_others_have_open_are_waited_for() {
+        use super::super::{create, delete, open, read, replace};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (new, path) = (tmp.path().join("new"), tmp.path().join("x"));
+        fs::write(&path, "old").unwrap();
+        fs::write(&new, "new").unwrap();
+
+        let other = occupy(&path, 200);
+        assert!(in_use(&fs::rename(&new, &path).unwrap_err()));
+        replace(&new, &path).unwrap();
+        other.join().unwrap();
+
+        let other = occupy(&path, 200);
+        assert!(in_use(&fs::read(&path).unwrap_err()));
+        assert_eq!(read(&path).unwrap(), b"new");
+        other.join().unwrap();
+
+        let other = occupy(&path, 200);
+        open(&path).unwrap();
+        other.join().unwrap();
+
+        let other = occupy(&path, 200);
+        create(&path).unwrap();
+        other.join().unwrap();
+
+        let other = occupy(&path, 200);
+        delete(&path).unwrap();
+        other.join().unwrap();
+        assert!(!path.exists());
+        // What is not there is not waited for.
+        assert_eq!(read(&path).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_file_that_stays_in_use_is_named() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("busy.json");
+        fs::write(&path, "x").unwrap();
+        let _file = OpenOptions::new().read(true).share_mode(0).open(&path);
+        let why = super::super::read(&path).unwrap_err().to_string();
+        assert!(why.contains("busy.json"), "{why}");
     }
 
     #[test]

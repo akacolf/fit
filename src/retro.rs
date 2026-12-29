@@ -428,7 +428,7 @@ pub fn news(repo: &Repo) -> Result<Option<Finding>> {
             .state
             .join(format!("noticed-{}.tmp", std::process::id()));
         fs::write(&tmp, serde_json::to_vec(&told)?)?;
-        fs::rename(tmp, path)?;
+        crate::sys::replace(tmp, path)?;
     }
     Ok(new)
 }

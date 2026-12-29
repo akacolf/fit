@@ -126,7 +126,7 @@ impl Ticket {
         let alive = File::create(&tmp)?;
         crate::sys::lock(&alive)?;
         fs::write(&tmp, serde_json::to_vec(request)?)?;
-        fs::rename(&tmp, &path)?;
+        crate::sys::replace(&tmp, &path)?;
         Ok(Self {
             path,
             _alive: alive,
@@ -134,7 +134,7 @@ impl Ticket {
     }
 
     fn answer(&self) -> Result<Option<Answer>> {
-        match fs::read(self.path.with_extension("answer")) {
+        match crate::sys::read(self.path.with_extension("answer")) {
             Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
@@ -144,8 +144,8 @@ impl Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-        let _ = fs::remove_file(self.path.with_extension("answer"));
+        let _ = crate::sys::delete(&self.path);
+        let _ = crate::sys::delete(self.path.with_extension("answer"));
     }
 }
 
@@ -179,7 +179,7 @@ impl Waiting {
     fn reply(&self, answer: &Answer) -> Result<()> {
         let tmp = self.path.with_extension("answer-tmp");
         fs::write(&tmp, serde_json::to_vec(answer)?)?;
-        fs::rename(tmp, self.path.with_extension("answer"))?;
+        crate::sys::replace(tmp, self.path.with_extension("answer"))?;
         Ok(())
     }
 
@@ -196,7 +196,7 @@ fn waiting(repo: &Repo, target: &str) -> Result<Vec<Waiting>> {
         if path.extension().is_none_or(|e| e != "json") {
             continue;
         }
-        let Ok(file) = File::open(&path) else {
+        let Ok(file) = crate::sys::open(&path) else {
             continue; // withdrawn just now
         };
         if crate::sys::try_lock(&file).unwrap_or(false) {
@@ -204,7 +204,7 @@ fn waiting(repo: &Repo, target: &str) -> Result<Vec<Waiting>> {
             let _ = fs::remove_file(&path);
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else {
+        let Ok(bytes) = crate::sys::read(&path) else {
             continue;
         };
         let request: Request = serde_json::from_slice(&bytes)?;

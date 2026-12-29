@@ -15,7 +15,7 @@ use crate::store::{
     self, Delta, DiffOptions, Index, IndexEntry, IndexTime, ObjectType, Oid, Repository, Tree,
 };
 use crate::sys::{self, MetadataExt, OsStrExt};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -694,33 +694,245 @@ pub fn ignored(repo: &Repository) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     Ok((files, dirs))
 }
 
-/// Bring the index up to date with all files, including untracked ones, and return
-/// whether anything had changed.
-pub fn add_all(repo: &Repository) -> Result<bool> {
-    let top = top_of(repo)?;
-    let mut index = index_of(repo)?;
+/// If more places than this may have changed, it is as well to have libgit2 look everywhere.
+const MANY: usize = 2000;
+
+/// A directory with files in the index.
+#[derive(Default)]
+struct Known<'a> {
+    files: HashMap<&'a [u8], &'a IndexEntry>,
+    dirs: HashSet<&'a [u8]>,
+}
+
+/// What a look at one directory found.
+#[derive(Default)]
+struct Look {
+    /// Files of the index that are not as they were, or gone.
+    changed: Vec<Vec<u8>>,
+    /// What the index does not have. It may be ignored.
+    new: Vec<Vec<u8>>,
+    missing: Vec<Vec<u8>>,
+    /// There is something here that only libgit2 can judge.
+    unclear: bool,
+}
+
+/// Compare one directory with what the index has of it, but not what is in others below.
+fn look_at(
+    top: &Path,
+    dir: &[u8],
+    known: &Known,
+    stamp: (i32, u32),
+    found: &mut Look,
+) -> std::io::Result<()> {
+    let at = |name: &[u8]| match dir.is_empty() {
+        true => name.to_vec(),
+        false => [dir, b"/", name].concat(),
+    };
+    let full = top.join(as_path(dir));
+    let mut seen = 0;
+    // A link to a directory is no directory of ours.
+    let is_dir = fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir());
+    if is_dir {
+        for child in fs::read_dir(&full)? {
+            let child = child?;
+            let name = sys::git_path(Path::new(&child.file_name()));
+            if name == b".git" {
+                // Somewhere else than at the top, it makes this another repository.
+                found.unclear |= !dir.is_empty();
+            } else if known.dirs.contains(name.as_slice()) {
+                if !child.file_type()?.is_dir() {
+                    found.unclear = true;
+                }
+            } else if let Some(entry) = known.files.get(name.as_slice()) {
+                seen += 1;
+                if !surely_same(entry, &child.metadata()?, stamp) {
+                    found.changed.push(at(&name));
+                }
+            } else {
+                found.new.push(at(&name));
+            }
+        }
+    }
+    if seen < known.files.len() {
+        for (name, entry) in &known.files {
+            let gone = || fs::symlink_metadata(full.join(as_path(name))).is_err();
+            if !is_absent(entry) && (!is_dir || gone()) {
+                found.missing.push(at(name));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a file has all that the index noted about it, and was not written so late that it
+/// may have changed since without that showing.
+fn surely_same(entry: &IndexEntry, meta: &fs::Metadata, stamp: (i32, u32)) -> bool {
+    let kind = match entry.mode {
+        LINK => meta.is_symlink(),
+        MODULE => false, // libgit2 looks into it
+        mode => meta.is_file() && sys::runs_as(mode == 0o100755, meta),
+    };
+    let now = index_entry(entry, meta);
+    let time = |t: &IndexTime| (t.seconds(), t.nanoseconds());
+    kind && time(&now.mtime) == time(&entry.mtime)
+        && time(&now.ctime) == time(&entry.ctime)
+        && now.ino == entry.ino
+        && now.uid == entry.uid
+        && now.gid == entry.gid
+        && now.file_size == entry.file_size
+        && time(&entry.mtime) < stamp
+}
+
+/// Where files may differ from the index: every file that does is at or below one of these
+/// places, but not all that is there has to differ. `None` if this cannot be told.
+///
+/// libgit2 looks at one file after the other, and most of the time nothing or little has
+/// changed. This does the same comparison of times and sizes on all cores, so that libgit2
+/// only has to look where something may have happened. It alone decides what did.
+pub fn suspects(repo: &Repository, index: &Index) -> Result<Option<Vec<Vec<u8>>>> {
+    let (top, stamp) = (top_of(repo)?, stamp_of(index));
+    let entries: Vec<IndexEntry> = index.iter().collect();
+    let mut dirs: HashMap<&[u8], Known> = HashMap::from([(&b""[..], Known::default())]);
+    for entry in &entries {
+        if (entry.flags >> 12) & 3 != 0 {
+            return Ok(None); // in the middle of a merge
+        }
+        let cut = |path: &[u8]| path.iter().rposition(|b| *b == b'/');
+        let split = |path: &'_ [u8]| cut(path).map_or((0, 0), |at| (at, at + 1));
+        let (end, start) = split(&entry.path);
+        let mut dir = &entry.path[..end];
+        let known = dirs.entry(dir).or_default();
+        known.files.insert(&entry.path[start..], entry);
+        // The directories above it, up to one that is known already.
+        while !dir.is_empty() {
+            let (end, start) = split(dir);
+            if !dirs
+                .entry(&dir[..end])
+                .or_default()
+                .dirs
+                .insert(&dir[start..])
+            {
+                break;
+            }
+            dir = &dir[..end];
+        }
+    }
+
+    let all: Vec<(&[u8], &Known)> = dirs.iter().map(|(dir, known)| (*dir, known)).collect();
+    let threads = match entries.len() < FEW {
+        true => 1,
+        false => std::thread::available_parallelism().map_or(1, |n| n.get()),
+    };
+    note(format_args!("scanners {threads}"));
+    let parts = Mutex::new(all.chunks(all.len().div_ceil(threads * 8).max(1)));
+    let work = || -> std::io::Result<Look> {
+        let mut found = Look::default();
+        loop {
+            let next = parts.lock().unwrap_or_else(|e| e.into_inner()).next();
+            let Some(part) = next else {
+                return Ok(found);
+            };
+            for (dir, known) in part {
+                look_at(&top, dir, known, stamp, &mut found)?;
+            }
+        }
+    };
+    let looks = std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+        let mut looks = vec![work()];
+        looks.extend(others.into_iter().map(|t| match t.join() {
+            Ok(look) => look,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }));
+        looks.into_iter().collect::<std::io::Result<Vec<Look>>>()
+    });
+    // Something cannot be read, or changes just now. libgit2 knows what to say about that.
+    let Ok(looks) = looks else {
+        return Ok(None);
+    };
+
+    let (mut places, mut new, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    for look in looks {
+        if look.unclear {
+            return Ok(None);
+        }
+        missing.extend(look.missing);
+        places.extend(look.changed);
+        new.extend(look.new);
+    }
+    if places.len() + new.len() + missing.len() > MANY {
+        return Ok(None);
+    }
+    for path in new {
+        if !repo.is_path_ignored(as_path(&path))? {
+            // Where names can be the same but for capitals or accents, this can be a file that
+            // the index has under another name.
+            if missing.iter().any(|old| may_be_called(old, &path)) {
+                return Ok(None);
+            }
+            places.push(path);
+        }
+    }
+    places.extend(missing);
+    Ok(Some(places))
+}
+
+/// Whether some systems could take `new` for the file `old`, or for a directory above it.
+fn may_be_called(old: &[u8], new: &[u8]) -> bool {
+    if !new.is_ascii() {
+        return !old.is_ascii();
+    }
+    old.len() >= new.len()
+        && old[..new.len()].eq_ignore_ascii_case(new)
+        && old.get(new.len()).is_none_or(|b| *b == b'/')
+}
+
+/// The files that differ from the index at some places, or anywhere, and whether they are gone.
+fn differences(
+    repo: &Repository,
+    index: &Index,
+    places: Option<&[Vec<u8>]>,
+    update: bool,
+) -> Result<Vec<(Vec<u8>, bool)>> {
     let mut options = DiffOptions::new();
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
         .include_typechange(true)
         // So that a file that only got a new time is read just once.
-        .update_index(true);
-    let mut found = Vec::new();
-    {
-        let diff = repo.diff_index_to_workdir(None, Some(&mut options))?;
-        for delta in diff.deltas() {
-            let file = delta.new_file();
-            let Some(path) = file.path_bytes().or(delta.old_file().path_bytes()) else {
-                continue;
-            };
-            let deleted = delta.status() == Delta::Deleted;
-            if deleted && left_out(&index, path) {
-                continue;
-            }
-            found.push((path.to_vec(), deleted));
+        .update_index(update);
+    if let Some(places) = places {
+        if places.is_empty() {
+            return Ok(Vec::new()); // naming nothing would mean everything
+        }
+        options.disable_pathspec_match(true);
+        for path in places {
+            options.pathspec(path.as_slice())?;
         }
     }
+    let mut found = Vec::new();
+    let diff = repo.diff_index_to_workdir(None, Some(&mut options))?;
+    for delta in diff.deltas() {
+        let file = delta.new_file();
+        let Some(path) = file.path_bytes().or(delta.old_file().path_bytes()) else {
+            continue;
+        };
+        let deleted = delta.status() == Delta::Deleted;
+        if deleted && left_out(index, path) {
+            continue;
+        }
+        found.push((path.to_vec(), deleted));
+    }
+    Ok(found)
+}
+
+/// Bring the index up to date with all files, including untracked ones, and return
+/// whether anything had changed.
+pub fn add_all(repo: &Repository) -> Result<bool> {
+    let top = top_of(repo)?;
+    let mut index = index_of(repo)?;
+    let places = suspects(repo, &index)?;
+    let found = differences(repo, &index, places.as_deref(), true)?;
     for (path, deleted) in &found {
         // A repository in here is listed as a directory.
         let nested = path.ends_with(b"/");
@@ -980,6 +1192,94 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "git {args:?}");
         String::from_utf8(out.stdout).unwrap().trim_end().into()
+    }
+
+    /// Whatever happens to the files, looking at the suspects finds what looking at all finds.
+    #[test]
+    fn suspects_are_all_that_differs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q"]);
+        fs::write(
+            dir.join(".gitignore"),
+            "*.log\nbuilt/\nhalf/*\n!half/kept\n",
+        )
+        .unwrap();
+        for i in 0..120 {
+            let below = dir.join(format!("d{}/e{}", i % 5, i % 3));
+            fs::create_dir_all(&below).unwrap();
+            fs::write(below.join(format!("f{i}")), format!("{i}\n")).unwrap();
+        }
+        git(dir, &["add", "."]);
+        git(dir, &["add", "-f", "."]);
+        git(dir, &["commit", "-qm", "files"]);
+        // Files as new as the index are always suspects, and this is about the others.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        git(dir, &["update-index", "--really-refresh"]);
+        git(dir, &["read-tree", "HEAD"]);
+        git(dir, &["update-index", "-q", "--refresh"]);
+
+        let mut seed = 5u64;
+        let mut random = move |below: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        let look = || {
+            let repo = Repository::open(dir).unwrap();
+            let [narrow, everywhere] = crate::inspect::tests::both_ways(&repo);
+            assert_eq!(narrow, everywhere);
+            let index = index_of(&repo).unwrap();
+            let places = suspects(&repo, &index).unwrap();
+            let few = differences(&repo, &index, places.as_deref(), false).unwrap();
+            let all = differences(&repo, &index, None, false).unwrap();
+            (places, few, all)
+        };
+        let (places, _, all) = look();
+        assert_eq!((places, all), (Some(Vec::new()), Vec::new()));
+        let mut narrow = 0;
+        for round in 0..60 {
+            let i = random(120);
+            let below = dir.join(format!("d{}/e{}", i % 5, i % 3));
+            let file = below.join(format!("f{i}"));
+            let _ = fs::create_dir_all(&below);
+            let what = random(9);
+            match what {
+                0 => drop(fs::remove_file(&file)),
+                1 => drop(fs::write(&file, format!("new {round}\n"))),
+                2 => drop(fs::write(below.join(format!("new{round}")), "x")),
+                3 => drop(fs::write(below.join("some.log"), "x")),
+                4 => {
+                    fs::create_dir_all(below.join("built/x")).unwrap();
+                    fs::write(below.join("built/x/y"), "x").unwrap();
+                }
+                5 => {
+                    fs::create_dir_all(dir.join("half")).unwrap();
+                    let name = ["kept", "other"][random(2) as usize];
+                    fs::write(dir.join("half").join(name), "x").unwrap();
+                }
+                6 => {
+                    // A directory where a file was.
+                    let _ = fs::remove_file(&file);
+                    let _ = fs::create_dir(&file);
+                    fs::write(file.join("in"), "x").unwrap_or_default();
+                }
+                7 if round % 4 == 0 => {
+                    // A file where a directory was.
+                    fs::remove_dir_all(&below).unwrap();
+                    fs::write(&below, "x").unwrap();
+                }
+                _ => drop(fs::rename(&file, below.join(format!("moved{round}")))),
+            }
+            let (places, few, all) = look();
+            assert_eq!(few, all, "round {round}, {what}");
+            narrow += usize::from(places.is_some());
+            if below.is_file() {
+                fs::remove_file(&below).unwrap();
+            }
+        }
+        assert!(narrow > 40, "{narrow}");
     }
 
     #[test]

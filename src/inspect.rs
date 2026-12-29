@@ -182,11 +182,6 @@ fn who_is_here(repo: &Repo) -> Result<(Vec<Value>, String)> {
 
 /// The files that differ from the newest commit, each with a letter for how.
 fn uncommitted(r: &store::Repository) -> Result<Vec<(String, String)>> {
-    let mut options = store::StatusOptions::new();
-    options
-        .include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .update_index(crate::access::scratch().is_none());
     let index = files::index_of(r)?;
     // To compare the index with the newest commit, libgit2 reads every directory of it. If
     // the index itself says that it holds the very tree of that commit, leave that out.
@@ -196,23 +191,48 @@ fn uncommitted(r: &store::Repository) -> Result<Vec<(String, String)>> {
             files::staged_tree(&r.path().join("index")).is_some_and(|id| id == tree.id().as_bytes())
         })
     };
-    let skipped = clean_index();
-    if skipped {
-        options.show(store::StatusShow::Workdir);
+    if clean_index() {
+        // Then only the files can differ, and libgit2 has to look at just those that may.
+        let places = files::suspects(r, &index)?;
+        let found = states(r, &index, store::StatusShow::Workdir, places.as_deref())?;
+        // Someone may have staged something in the meantime.
+        if clean_index() {
+            return Ok(found);
+        }
     }
-    let mut found = r.statuses(Some(&mut options))?;
-    // Someone may have staged something in the meantime.
-    if skipped && !clean_index() {
-        options.show(store::StatusShow::IndexAndWorkdir);
-        found = r.statuses(Some(&mut options))?;
+    states(r, &index, store::StatusShow::IndexAndWorkdir, None)
+}
+
+/// What libgit2 finds at some places, or anywhere.
+fn states(
+    r: &store::Repository,
+    index: &store::Index,
+    show: store::StatusShow,
+    places: Option<&[Vec<u8>]>,
+) -> Result<Vec<(String, String)>> {
+    let mut options = store::StatusOptions::new();
+    options
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .update_index(crate::access::scratch().is_none())
+        .show(show);
+    if let Some(places) = places {
+        if places.is_empty() {
+            return Ok(Vec::new()); // naming nothing would mean everything
+        }
+        options.disable_pathspec_match(true);
+        for path in places {
+            options.pathspec(path.as_slice())?;
+        }
     }
-    let mut all: Vec<_> = found
+    let mut all: Vec<_> = r
+        .statuses(Some(&mut options))?
         .iter()
         .filter_map(|entry| {
             use crate::store::Status as S;
             let s = entry.status();
             let any = |of: S| s.intersects(of);
-            if s == S::WT_DELETED && files::left_out(&index, entry.path_bytes()) {
+            if s == S::WT_DELETED && files::left_out(index, entry.path_bytes()) {
                 return None;
             }
             let letter = if any(S::CONFLICTED) {
@@ -747,4 +767,18 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
         );
     }
     report(facts, shown)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// What `status` finds, after a look at the likely places only and after one everywhere.
+    pub fn both_ways(r: &store::Repository) -> [Vec<(String, String)>; 2] {
+        let index = files::index_of(r).unwrap();
+        // Without this, both would look everywhere.
+        assert!(files::staged_tree(&r.path().join("index")).is_some());
+        let everywhere = states(r, &index, store::StatusShow::IndexAndWorkdir, None);
+        [uncommitted(r).unwrap(), everywhere.unwrap()]
+    }
 }

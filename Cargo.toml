@@ -47,12 +47,13 @@ tempfile = "3"
 # and keeps their exit code.
 #
 # fit's own code and the command line parser are built for size, which makes the binary a
-# quarter smaller and costs next to nothing: the work that takes time, such as hashing,
+# sixth smaller and costs next to nothing: the work that takes time, such as hashing,
 # compressing and comparing, is in the other packages, and those are built for speed.
+#
+# Do not strip the symbols: without them, the trace of a crash is empty.
 [profile.release]
 lto = "fat"
 codegen-units = 1
-strip = "symbols"
 opt-level = "s"
 
 [profile.release.package."*"]

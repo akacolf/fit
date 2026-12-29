@@ -45,6 +45,18 @@ tempfile = "3"
 # Agents start fit all the time. This makes the binary smaller and a little quicker to
 # start, for about a minute more to build. Panics still unwind, which removes lock files
 # and keeps their exit code.
+#
+# fit's own code and the command line parser are built for size, which makes the binary a
+# quarter smaller and costs next to nothing: the work that takes time, such as hashing,
+# compressing and comparing, is in the other packages, and those are built for speed.
 [profile.release]
 lto = "fat"
 codegen-units = 1
+strip = "symbols"
+opt-level = "s"
+
+[profile.release.package."*"]
+opt-level = 3
+
+[profile.release.package.clap_builder]
+opt-level = "s"

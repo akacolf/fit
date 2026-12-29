@@ -53,7 +53,7 @@ In a repository with 10,000 files, on Linux:
 | Diff, one file changed | 8.8 ms | 50 ms | **8.4 ms** |
 | List the files | 2.8 ms | 71 ms | **2.5 ms** |
 
-These are medians of three machines, with the version after 0.16.1. `fit diff` and `fit files` also look
+These are medians of three machines, measured shortly before 0.17.0. `fit diff` and `fit files` also look
 for new files, which git's do not. fit writes a working tree on all cores. Git uses one unless
 `checkout.workers` is set, and took 145 ms with all of them, where fit took 98 ms.
 [All steps, also on macOS, and the raw data](bench/README.md#everyday-steps).

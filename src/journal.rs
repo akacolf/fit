@@ -150,11 +150,12 @@ pub struct Running {
 }
 
 impl Running {
-    pub fn new(args: &[String]) -> Self {
-        let (command, unknown) = name(args);
+    /// `fit` describes all commands. It may have read the arguments already, since `since`.
+    pub fn new(args: &[String], fit: &mut clap::Command, since: Instant) -> Self {
+        let (command, unknown) = name(args, fit);
         crate::access::begin(&command, args);
         Self {
-            since: Instant::now(),
+            since,
             at_unix: now(),
             command,
             unknown,
@@ -235,17 +236,19 @@ pub fn digest(text: &str) -> String {
 }
 
 /// The command that was typed, and the word in its place if fit has no such command.
-fn name(args: &[String]) -> (String, Option<String>) {
+fn name(args: &[String], fit: &mut clap::Command) -> (String, Option<String>) {
     let mut words = args.iter().filter(|a| !a.starts_with('-'));
     let Some(first) = words.next() else {
         return (String::new(), None);
     };
-    let mut fit = crate::Cli::command();
     // This runs before every command, so build only the one that it is about.
-    if let Some(command) = fit.find_subcommand_mut(first) {
-        command.build();
-    } else {
-        fit.build(); // which adds `help`
+    match fit.find_subcommand_mut(first) {
+        Some(command) if first != "help" => command.build(),
+        // Only a new one gets a `help` that knows all commands.
+        _ => {
+            *fit = crate::Cli::command();
+            fit.build();
+        }
     }
     let Some(command) = fit.find_subcommand(first) else {
         return (String::new(), Some(word(first)));
@@ -287,7 +290,14 @@ mod tests {
     use super::*;
 
     fn named(line: &str) -> (String, Option<String>) {
-        name(&line.split(' ').map(String::from).collect::<Vec<_>>())
+        let args: Vec<_> = line.split(' ').map(String::from).collect();
+        let name_with = |fit: &mut clap::Command| name(&args, fit);
+        let found = name_with(&mut crate::Cli::command());
+        // It is the same after the arguments were read.
+        let mut used = crate::Cli::command();
+        let _ = used.try_get_matches_from_mut(std::iter::once("fit").chain(line.split(' ')));
+        assert_eq!(name_with(&mut used), found);
+        found
     }
 
     #[test]

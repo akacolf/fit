@@ -1596,8 +1596,15 @@ fn fit() -> ExitCode {
         notice::look();
         return ExitCode::SUCCESS;
     }
-    let running = journal::Running::new(&args);
-    let cli = match Cli::try_parse().or_else(|e| read_again(&args, e)) {
+    let since = std::time::Instant::now();
+    // As `Cli::try_parse` does it, but the description is needed once more.
+    let mut described = <Cli as clap::CommandFactory>::command();
+    let matches = described.try_get_matches_from_mut(std::env::args_os());
+    let cli = matches
+        .and_then(|mut found| <Cli as clap::FromArgMatches>::from_arg_matches_mut(&mut found))
+        .map_err(|e| e.format(&mut described));
+    let running = journal::Running::new(&args, &mut described, since);
+    let cli = match cli.or_else(|e| read_again(&args, e)) {
         Ok(cli) => cli,
         Err(e) => return misread(&args, running, &e),
     };
@@ -1606,7 +1613,7 @@ fn fit() -> ExitCode {
     let outcome = run(cli.command, cli.json);
     running.over(outcome.as_ref().map(|r| &r.json));
     access::end();
-    let (out, code) = match outcome {
+    let (mut out, code) = match outcome {
         Ok(r) if cli.json => {
             let mut value = r.json;
             value["ok"] = json!(true);
@@ -1622,7 +1629,10 @@ fn fit() -> ExitCode {
             for note in r.json["notes"].as_array().into_iter().flatten() {
                 eprintln!("note: {}", note.as_str().unwrap_or_default());
             }
-            (r.text.trim_end().to_string(), 0)
+            // Cut and not copied, as it can be long.
+            let mut text = r.text;
+            text.truncate(text.trim_end().len());
+            (text, 0)
         }
         Err(e) if cli.json => (e.to_json().to_string(), e.exit_code()),
         Err(e) => {
@@ -1632,7 +1642,8 @@ fn fit() -> ExitCode {
     };
     // Ignore a closed pipe, as in `fit log | head`.
     if !out.is_empty() {
-        let _ = writeln!(std::io::stdout(), "{out}");
+        out.push('\n');
+        let _ = std::io::stdout().write_all(out.as_bytes());
     }
     if notice {
         notice::after_command();

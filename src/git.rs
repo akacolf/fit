@@ -270,10 +270,23 @@ impl Git {
 
     /// A setting, if it has a value. The last one counts.
     pub fn config(&self, key: &str) -> Result<Option<String>> {
-        Ok(self
-            .all_config()?
-            .remove(&config_key(key))
-            .filter(|value| !value.is_empty()))
+        let key = config_key(key);
+        let mut from_env = config_from_env().into_iter().rev();
+        if let Some((_, value)) = from_env.find(|(name, _)| *name == key) {
+            return Ok(Some(value).filter(|value| !value.is_empty()));
+        }
+        let read = |config: store::Config| match config.get_entry(&key) {
+            Ok(entry) => Ok(Some(lossy(entry.value_bytes()))),
+            Err(e) if e.code() == store::ErrorCode::NotFound => Ok(None),
+            Err(e) if e.code() == store::ErrorCode::InvalidSpec => Ok(None),
+            Err(e) => Err(Error::from(e)),
+        };
+        let found = match self.with(|r| read(r.config()?)) {
+            // Those for all repositories count everywhere.
+            Err(e) if e.code == "not_a_repo" => read(settings_for_all()?)?,
+            other => other?,
+        };
+        Ok(found.filter(|value| !value.is_empty()))
     }
 
     /// Every setting as text, to notice when any of them changes.

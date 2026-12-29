@@ -2385,3 +2385,60 @@ fn files_come_and_go_in_directories_that_are_remembered() {
         assert!(changes.contains(&edited), "{status}");
     }
 }
+
+/// How many objects are stored one by one.
+fn loose(repo: &Path) -> usize {
+    let count = git(repo, &["count-objects"]);
+    count.split(' ').next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn a_look_at_an_edit_stores_nothing_and_a_save_everything() {
+    let s = Sandbox::new();
+    let ws = s.spawn("w");
+    fit(&ws, &["status"]);
+    let before = loose(&s.repo);
+    for i in 0..3 {
+        write(&ws, "a.txt", &format!("edit {i}\n"));
+        let status = fit(&ws, &["status"]);
+        let edited = json!([{ "path": "a.txt", "status": "modified" }]);
+        assert_eq!(
+            (&status["changes"], &status["unsaved"]),
+            (&edited, &json!(true))
+        );
+        let diff = fit(&ws, &["diff"]);
+        assert_eq!(diff["files"], json!(["a.txt"]));
+        assert!(
+            diff["patch"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("+edit {i}"))
+        );
+        let stat = fit(&ws, &["diff", "--stat"]);
+        assert!(stat["stat"].as_str().unwrap().contains("a.txt"));
+        // From somewhere else, it has to say the same.
+        assert_eq!(fit(&s.repo, &["diff", "-w", "w"])["patch"], diff["patch"]);
+    }
+    let seen_from_elsewhere = loose(&s.repo);
+    write(&ws, "a.txt", "last edit\n");
+    fit(&ws, &["status"]);
+    fit(&ws, &["diff"]);
+    assert_eq!(loose(&s.repo), seen_from_elsewhere);
+    assert!(seen_from_elsewhere > before);
+    assert_eq!(fit(&ws, &["checkpoint"])["created"], true);
+    assert_eq!(git(&s.repo, &["show", "refs/fit/ws/w:a.txt"]), "last edit");
+    git(&s.repo, &["fsck", "--strict"]);
+
+    // Much is stored at once, so that the next look need not read it again.
+    let much = "0123456789\n".repeat(200_000);
+    write(&ws, "a.txt", &much);
+    let before = loose(&s.repo);
+    fit(&ws, &["status"]);
+    let stored = loose(&s.repo);
+    assert!(stored > before);
+    assert_eq!(
+        fit(&ws, &["diff", "--name-only"])["files"],
+        json!(["a.txt"])
+    );
+    assert_eq!(loose(&s.repo), stored);
+}

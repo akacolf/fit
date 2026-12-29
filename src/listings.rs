@@ -16,7 +16,7 @@
 use crate::sys::{self, MetadataExt};
 use std::collections::HashMap;
 use std::fs::{self, Metadata};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -193,11 +193,13 @@ fn parse(data: &[u8]) -> Option<HashMap<Vec<u8>, Listing>> {
 /// Stands for the names that an index has in one directory, in order, and for which of them
 /// are directories.
 pub fn known<'a>(names: impl Iterator<Item = (&'a [u8], bool)>) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    for one in names {
-        one.hash(&mut hasher);
+    // In one piece, which is quicker to hash. No name has a zero byte in it.
+    let mut all = Vec::with_capacity(4096);
+    for (name, is_dir) in names {
+        all.extend(name);
+        all.extend([0, u8::from(is_dir)]);
     }
-    hasher.finish()
+    sum(&all)
 }
 
 #[cfg(test)]

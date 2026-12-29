@@ -55,8 +55,8 @@ pub fn status(repo: &Repo, ws: Option<Workspace>) -> Result<Report> {
     if let Some(ws) = ws {
         let _lock = repo.lock(&ws.name)?;
         let head = repo.head(&ws)?;
-        let tree = repo.snapshot(&ws)?;
-        let rows = as_rows(&repo.git.changes(&head.meta.base, &tree)?);
+        let tree = repo.look(&ws)?;
+        let rows = as_rows(&repo.git_for(&ws).changes(&head.meta.base, &tree)?);
         let tip = repo.branch_tip(&ws.target).ok();
         let behind = match &tip {
             Some(tip) => Some(repo.git.count_ahead(&head.meta.base, tip)?),
@@ -712,6 +712,7 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
         None => None,
     };
     let mut place_name = None;
+    let mut git = &repo.git;
     let (base, new) = match (from, &args.to) {
         (Some(from), Some(to)) => (from, state(to)?),
         (from, _) => {
@@ -723,7 +724,8 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
                 None if ws.is_main() => repo.git.commit_id("HEAD")?,
                 None => head.meta.base,
             };
-            let new = repo.snapshot(&ws)?;
+            let new = repo.look(&ws)?;
+            git = repo.git_for(&ws);
             place_name = Some(ws.name);
             (base, new)
         }
@@ -743,10 +745,8 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
         _ => {}
     }
     let ends = (base.as_str(), new.as_str());
-    repo.git.with(files::spare_index)?;
-    let files = repo
-        .git
-        .compare(ends.0, ends.1, &args.paths, false, letters)?;
+    git.with(files::spare_index)?;
+    let files = git.compare(ends.0, ends.1, &args.paths, false, letters)?;
     let files = names_of(files);
     let mut facts = json!({ "base": base, "files": &files });
     if !notes.is_empty() {
@@ -756,9 +756,7 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
     if args.name_only {
         shown = files.join("\n");
     } else if args.stat {
-        shown = repo
-            .git
-            .compare(ends.0, ends.1, &args.paths, true, crate::git::stat)?;
+        shown = git.compare(ends.0, ends.1, &args.paths, true, crate::git::stat)?;
         facts["stat"] = shown.clone().into();
     } else {
         // A directory does not name the files in it.
@@ -767,7 +765,7 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
             .iter()
             .map(|p| p.trim_start_matches("./").to_string());
         let named: Vec<String> = named.collect();
-        let (whole, kept, omitted) = patches(&repo.git, ends, args.all, &args.paths, &named)?;
+        let (whole, kept, omitted) = patches(git, ends, args.all, &args.paths, &named)?;
         shown = if limit::limits_text() {
             limit::marked(&kept, &omitted)
         } else {

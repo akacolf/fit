@@ -774,6 +774,34 @@ impl Repo {
 
     /// Record the workspace's files, including untracked ones, as a git tree.
     pub fn snapshot(&self, ws: &Workspace) -> Result<String> {
+        self.record(ws, false)
+    }
+
+    /// `snapshot`, for a command that only looks. If little was edited, what is new is not
+    /// written to disk, and only `git_for` knows the tree.
+    pub fn look(&self, ws: &Workspace) -> Result<String> {
+        self.record(ws, true)
+    }
+
+    /// Git to ask about the files of a workspace after a `look` at them.
+    pub fn git_for(&self, ws: &Workspace) -> &Git {
+        match ws.path == self.cwd_top {
+            true => self.git_here(),
+            false => &self.git,
+        }
+    }
+
+    /// Whether to store these files again at each look takes less than to write them once.
+    fn is_little(&self, ws: &Workspace, paths: &[Vec<u8>]) -> bool {
+        let size = |path: &Vec<u8>| {
+            let path = ws.path.join(Path::new(OsStr::from_bytes(path)));
+            fs::symlink_metadata(path).map_or(u64::MAX, |meta| meta.len())
+        };
+        let sizes = paths.iter().map(size);
+        paths.len() <= 16 && sizes.fold(0, u64::saturating_add) <= 1 << 20
+    }
+
+    fn record(&self, ws: &Workspace, only_look: bool) -> Result<String> {
         if !ws.path.exists() {
             return Err(Error::new(
                 "workspace_missing",
@@ -786,7 +814,7 @@ impl Repo {
             ));
         }
         let mut places = None;
-        if let Some(mut index) = self.saved_index(ws)
+        if let Some(index) = self.saved_index(ws)
             && let Some(old) = index.tree()
         {
             let look = Look::Closely(index.stamp);
@@ -797,6 +825,23 @@ impl Repo {
                     return Ok(old.to_string());
                 }
                 // Most of the time, someone only edited some files that are known.
+                if places.others.is_empty()
+                    && only_look
+                    && ws.path == self.cwd_top
+                    && access::scratch().is_none()
+                    && self.is_little(ws, &places.changed)
+                {
+                    let taken = self.git_here().with(|repo| {
+                        store::keep_objects_in_memory(repo)?;
+                        // See below. Nothing asks this one for its index later.
+                        repo.set_index(&mut store::Index::new()?)?;
+                        index.take_in(repo, &ws.path, &places.changed)
+                    })?;
+                    if let Some((tree, _)) = taken {
+                        note("looked at edits");
+                        return Ok(tree.to_string());
+                    }
+                }
                 if places.others.is_empty() {
                     // Holds the lock, and removes what someone who was killed left behind.
                     let _lock = self.ws_git(ws)?;
@@ -804,8 +849,8 @@ impl Repo {
                     // To find attributes, libgit2 would read the whole index of the workspace,
                     // for those that are not on disk. Nothing is missing, so all of them are.
                     repo.set_index(&mut store::Index::new()?)?;
-                    if let Some(tree) = index.take_in(&repo, &ws.path, &places.changed)? {
-                        index.write(&self.index_file(&ws.name))?;
+                    if let Some((tree, edits)) = index.take_in(&repo, &ws.path, &places.changed)? {
+                        index.write(&edits, &self.index_file(&ws.name))?;
                         fs::write(self.stored_file(&ws.name), self.index_stamp(&ws.name))?;
                         note("noted edits");
                         return Ok(tree.to_string());

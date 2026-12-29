@@ -293,6 +293,8 @@ mod tests {
         }
     }
 
+    /// Windows does not remember any.
+    #[cfg(unix)]
     #[test]
     fn the_same_index_and_directories_have_the_same_names() {
         let tmp = tempfile::tempdir().unwrap();

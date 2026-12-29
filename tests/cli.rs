@@ -3295,6 +3295,39 @@ fn spawn_big(s: &Sandbox, name: &str) -> (PathBuf, bool) {
 }
 
 #[test]
+fn files_share_blocks_where_that_works() {
+    let s = Sandbox::with_many_files();
+    fs::create_dir(s.repo.join("cache")).unwrap();
+    write(&s.repo, "cache/big", &"built ".repeat(10_000));
+    // Neither of these may reach the workspace.
+    write(&s.repo, "d1/e1/5", "X 5\n");
+    fs::remove_file(s.repo.join("d2/e5/7")).unwrap();
+    let trace = s.repo.with_file_name("trace");
+    let out = fit_command(&s.repo, &["spawn", "one", "--warm", "cache"])
+        .env("FIT_TRACE", &trace)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let trace = fs::read_to_string(&trace).unwrap();
+    // CI also runs this on Btrfs, XFS and ReFS.
+    if std::env::var_os("FIT_TEST_SHARES").is_some() {
+        assert!(trace.contains("files share blocks"), "{trace}");
+        assert!(trace.contains("copies share blocks"), "{trace}");
+    }
+    let ws = s.repo.with_file_name("proj.fit").join("one");
+    assert_eq!(git(&ws, &["status", "--porcelain"]), "");
+    assert_eq!(read(&ws, "d1/e1/5"), "1 5\n");
+    assert_eq!(read(&ws, "d2/e5/7"), "5 7\n");
+    assert_eq!(read(&ws, "cache/big").len(), 60_000);
+    assert!(!ws.join(".fit-probe").exists());
+    // What one of them changes is not seen by the other.
+    write(&ws, "d0/e0/3", "mine\n");
+    write(&ws, "cache/big", "mine");
+    assert_eq!(read(&s.repo, "d0/e0/3"), "0 3\n");
+    assert_eq!(read(&s.repo, "cache/big").len(), 60_000);
+}
+
+#[test]
 fn cloned_files_are_tested_with_new_times() {
     let s = Sandbox::with_many_files();
     let ws = s.spawn("one");

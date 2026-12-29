@@ -119,7 +119,8 @@ pub fn add(
             }
             None => Vec::new(),
         };
-        files::fill(&new, oid(commit)?, &known)?;
+        let shared = clone::Shared::new(from, path, commit);
+        files::fill(&new, oid(commit)?, &known, shared.as_ref())?;
         // Like git, keep the files even if this hook fails.
         let nothing = "0".repeat(commit.len());
         hooks::tell(&new, "post-checkout", &[&nothing, commit, "1"], "");

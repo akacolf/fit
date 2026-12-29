@@ -47,6 +47,34 @@ pub fn in_use(_: &io::Error) -> bool {
     false
 }
 
+/// Make an empty file a clone of another one, if the file system can do that.
+#[cfg(target_os = "linux")]
+pub fn share_blocks(from: &File, to: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: both are open, and nothing else is passed.
+    match unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// macOS clones by name, and whole directories at once.
+#[cfg(not(target_os = "linux"))]
+pub fn share_blocks(_: &File, _: &File) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Make a link that says the same as another one.
+pub fn copy_link(from: &Path, to: &Path, _: (&Path, &Path)) -> io::Result<()> {
+    std::os::unix::fs::symlink(fs::read_link(from)?, to)
+}
+
+/// Give a copied directory the time and the rights of the original.
+pub fn finish_dir(dir: &Path, original: &Metadata) -> io::Result<()> {
+    File::open(dir)?.set_modified(original.modified()?)?;
+    fs::set_permissions(dir, original.permissions())
+}
+
 /// Remove a file or a link.
 pub fn remove(path: &Path, _: &Metadata) -> io::Result<()> {
     fs::remove_file(path)

@@ -3,7 +3,10 @@
 //! Creating files is what makes a working tree of a big repository slow. APFS can
 //! clone a whole directory at once, sharing its disk blocks, many times faster. So
 //! directories of the main working tree that hold exactly the files of the wanted
-//! commit are cloned, and the rest is written. Cloning single files gains nothing.
+//! commit are cloned, and the rest is written. Cloning single files gains nothing there.
+//!
+//! Btrfs, XFS and the ReFS of a Windows Dev Drive only know clones of single files. Those take
+//! about as long as writing, but neither space nor unpacking.
 //!
 //! Which files are unchanged is known the way git knows it: by the size and times in
 //! the index. Whenever anything is unusual, all files are written.
@@ -12,13 +15,13 @@ use crate::crash::may_fail;
 use crate::error::Result;
 use crate::git::{Git, index_entry};
 use crate::store::{self, IndexEntry, Repository};
-use crate::sys::MetadataExt;
-use crate::sys::OsStrExt;
+use crate::sys::{self, MetadataExt, OsStrExt};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Below this many files, looking for directories to clone costs more than it saves.
 const MANY: usize = 2000;
@@ -60,7 +63,7 @@ impl Plan {
         for dir in &self.whole {
             let new = to.join(dir);
             fs::create_dir_all(new.parent().unwrap_or(to))?;
-            clone_dir(&self.source.root.join(dir), &new)?;
+            clone_whole(&self.source.root.join(dir), &new)?;
             self.source.check(to, dir, &mut cloned)?;
             may_fail("clone")?;
         }
@@ -68,7 +71,101 @@ impl Plan {
     }
 }
 
+/// Files that need not be written, as they can share the disk blocks of the main working tree.
+pub struct Shared {
+    source: Source,
+    works: AtomicBool,
+}
+
+impl Shared {
+    /// `None` if files at `to` had better be written.
+    pub fn new(from: &Path, to: &Path, commit: &str) -> Option<Self> {
+        if cfg!(target_os = "macos") {
+            return None;
+        }
+        // Most file systems cannot do it. Find out before looking at every file.
+        let source = Git::at(from).fast(|r| {
+            let index = r.path().join("index");
+            if !can_share(&index, to) {
+                return Err(store::Error::from_str("cannot share"));
+            }
+            Source::read(r, commit)
+        })?;
+        Some(Self {
+            source,
+            works: AtomicBool::new(true),
+        })
+    }
+
+    /// Make the file at `full` if it can share its blocks. It is a new file, with a new time.
+    pub fn make(&self, entry: &IndexEntry, full: &Path) -> Option<Metadata> {
+        if !self.works.load(Ordering::Relaxed) || entry.mode == 0o120000 {
+            return None;
+        }
+        let path = Path::new(OsStr::from_bytes(&entry.path));
+        let known = self.source.entry(path)?;
+        if known.id != entry.id || known.mode != entry.mode || known.file_size == 0 {
+            return None;
+        }
+        let original = self.source.root.join(path);
+        let unchanged = || fs::symlink_metadata(&original).is_ok_and(|m| same(known, &m, true));
+        if !unchanged() {
+            return None;
+        }
+        let from = File::open(&original).ok()?;
+        let mut options = OpenOptions::new();
+        // Windows only shares with what can also be read.
+        options.read(true).write(true).create_new(true);
+        let new = sys::runnable(&mut options, entry.mode == 0o100755)
+            .open(full)
+            .ok()?;
+        let shared = sys::share_blocks(&from, &new);
+        if shared.is_err() {
+            self.works.store(false, Ordering::Relaxed);
+        }
+        // Someone may have written to it meanwhile.
+        if shared.is_ok()
+            && unchanged()
+            && let Ok(meta) = new.metadata()
+        {
+            return Some(meta);
+        }
+        drop(new);
+        let _ = fs::remove_file(full);
+        None
+    }
+
+    pub fn works(&self) -> bool {
+        self.works.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether a file in the directory `to` can share blocks with `file`.
+fn can_share(file: &Path, to: &Path) -> bool {
+    let probe = to.join(".fit-probe");
+    let shared = || -> io::Result<()> {
+        let from = File::open(file)?;
+        let new = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&probe)?;
+        sys::share_blocks(&from, &new)
+    };
+    let can = shared().is_ok();
+    let _ = fs::remove_file(probe);
+    can
+}
+
 impl Source {
+    /// What is known about an unchanged file.
+    fn entry(&self, path: &Path) -> Option<&IndexEntry> {
+        self.dirs
+            .get(path.parent()?)?
+            .get(path.file_name()?)?
+            .as_ref()
+    }
+
     fn read(repo: &Repository, commit: &str) -> std::result::Result<Self, store::Error> {
         let odd = |why: &str| store::Error::from_str(why);
         let root = repo.workdir().ok_or_else(|| odd("bare"))?.to_path_buf();
@@ -210,10 +307,10 @@ fn same(entry: &IndexEntry, found: &Metadata, original: bool) -> bool {
         && (!original || (now.ctime == entry.ctime && now.ino == entry.ino))
 }
 
-/// Clone a directory with all that is in it, to where there is nothing yet. Files keep their
+/// Clone a file, or a directory with all that is in it, to where there is nothing yet. Files keep their
 /// times.
 #[cfg(target_os = "macos")]
-pub fn clone_dir(from: &Path, to: &Path) -> io::Result<()> {
+pub fn clone_whole(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::{CString, c_char, c_int};
     unsafe extern "C" {
         fn clonefile(from: *const c_char, to: *const c_char, flags: c_int) -> c_int;
@@ -228,6 +325,6 @@ pub fn clone_dir(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn clone_dir(_from: &Path, _to: &Path) -> io::Result<()> {
+pub fn clone_whole(_from: &Path, _to: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }

@@ -406,8 +406,8 @@ def bench_kill(opts):
     return rows
 
 
-def big_repo(home, files):
-    """100 files of 2 KB to a directory, made by fast-import."""
+def big_repo(home, files, lines=170):
+    """100 files to a directory, of 2 KB unless told otherwise, made by fast-import."""
     repo = home / "proj"
     git(home, "init", "-q", "-b", "main", repo)
     for key, value in {
@@ -420,7 +420,7 @@ def big_repo(home, files):
     write(b"commit refs/heads/main\ncommitter Bench <bench@example.com> 1 +0000\n"
           b"data 4\ninit\n")
     for i in range(files):
-        text = f"value {i}\n".encode() * 170
+        text = f"value {i}\n".encode() * lines
         write(f"M 100644 inline p{i // 5000}/m{i // 100 % 50}/{i}.txt\n"
               f"data {len(text)}\n".encode() + text)
     p.stdin.close()
@@ -479,6 +479,49 @@ def bench_scale(opts):
         verify = [fit, "land", "-m", "x", "--verify", "true"]
         measure("fit land --verify, first", a, *verify, before=edit(a))
         measure("fit land --verify, later", a, *verify, runs=3, before=edit(a))
+        return rows
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def bench_space(opts):
+    """What another working tree takes: disk space, CPU and time. Medians, made in turns. The
+    files are of 20 KB, as some file systems keep small ones elsewhere."""
+    home = Path(tempfile.mkdtemp(prefix="fit-bench-")).resolve()
+
+    def used():
+        now = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return now.ru_utime + now.ru_stime
+
+    def free():
+        os.sync()
+        disk = os.statvfs(home)
+        return disk.f_bfree * disk.f_frsize
+
+    try:
+        repo, took = big_repo(home, opts.files, 1700), {"git worktree add": [], "fit spawn": []}
+        for i in range(6):
+            for tool in list(took)[:: 1 if i % 2 else -1]:
+                at = home / f"git{i}" if tool.startswith("git") else home / f"proj.fit/w{i}"
+                command = {
+                    "git worktree add": ["git", "-c", "checkout.workers=0", "worktree", "add",
+                                         "-q", "--detach", at, "main"],
+                    "fit spawn": [opts.fit, "spawn", at.name],
+                }[tool]
+                space, cpu, start = free(), used(), time.monotonic()
+                run(repo, *command)
+                row = [time.monotonic() - start, used() - cpu]
+                if i:  # the first finds nothing in memory
+                    took[tool].append([*row, (space - free()) / 1e6])
+                if len(list(at.glob("p0/m0/*.txt"))) != 100:
+                    raise RuntimeError(f"{tool} left files out")
+                shutil.rmtree(at)
+        rows = []
+        for tool, runs in took.items():
+            seconds, cpu, space = (statistics.median(column) for column in zip(*runs))
+            rows.append({"command": tool, "files": opts.files, "seconds": round(seconds, 2),
+                         "cpu_seconds": round(cpu, 2), "megabytes": round(space, 1)})
+        show(rows, True)
         return rows
     finally:
         shutil.rmtree(home, ignore_errors=True)
@@ -647,7 +690,7 @@ def show(rows, header):
 def main():
     os.environ["FIT_NO_UPDATE_NOTICE"] = "1"  # so that no run looks for updates meanwhile
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    p.add_argument("what", choices=["land", "break", "lose", "kill", "scale", "everyday", "summary"])
+    p.add_argument("what", choices=["land", "break", "lose", "kill", "scale", "everyday", "space", "summary"])
     p.add_argument("results", nargs="*", help="files written with --json (summary)")
     p.add_argument("--fit", default=str(ROOT / "target/release/fit"))
     p.add_argument("--jj", default=shutil.which("jj"))
@@ -657,7 +700,7 @@ def main():
     p.add_argument("--only", help="strategies whose name contains this (land)")
     p.add_argument("--test-seconds", type=float, default=1)
     p.add_argument("--trials", type=int, default=12)
-    p.add_argument("--files", type=int, default=20000, help="size of the repository (scale, everyday)")
+    p.add_argument("--files", type=int, default=20000, help="size of the repository (scale, everyday, space)")
     p.add_argument("--rounds", type=int, default=9, help="runs of each step (everyday)")
     p.add_argument("--json", help="also write the results to this file")
     opts = p.parse_args()

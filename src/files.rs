@@ -4,6 +4,7 @@
 //! leaves everything as it was. Files are written by several threads, and the index
 //! notes their size and times, so that nobody has to read them again.
 
+use crate::clone::Shared;
 use crate::crash::note;
 use crate::error::{Error, Result};
 use crate::filter;
@@ -558,14 +559,23 @@ fn workers(repo: &Repository) -> usize {
 
 /// Write files, replacing what is there. Returns the entries with their sizes and times.
 /// The caller has checked that nothing is lost.
-fn write_all(repo: &Repository, top: &Path, mut all: Vec<IndexEntry>) -> Result<Vec<IndexEntry>> {
+fn write_all(repo: &Repository, top: &Path, all: Vec<IndexEntry>) -> Result<Vec<IndexEntry>> {
+    write_or_share(repo, top, all, None)
+}
+
+fn write_or_share(
+    repo: &Repository,
+    top: &Path,
+    mut all: Vec<IndexEntry>,
+    shared: Option<&Shared>,
+) -> Result<Vec<IndexEntry>> {
     // These say how others are to be written, so they come first.
     let rules = |e: &IndexEntry| e.path.ends_with(b".gitattributes");
     all.sort_by_key(|e| !rules(e));
     let first = all.iter().take_while(|e| rules(e)).count();
     let mut done = Vec::with_capacity(all.len());
     for entry in &all[..first] {
-        done.push(write_one(repo, top, entry)?);
+        done.push(write_one(repo, top, entry, shared)?);
     }
     let rest = &all[first..];
     let threads = workers(repo).min(rest.len());
@@ -579,7 +589,7 @@ fn write_all(repo: &Repository, top: &Path, mut all: Vec<IndexEntry>) -> Result<
             repo
         };
         for entry in rest {
-            done.push(write_one(repo, top, entry)?);
+            done.push(write_one(repo, top, entry, shared)?);
         }
         return Ok(done);
     }
@@ -596,7 +606,7 @@ fn write_all(repo: &Repository, top: &Path, mut all: Vec<IndexEntry>) -> Result<
                         let part = parts.lock().unwrap_or_else(|e| e.into_inner()).next();
                         let Some(part) = part else { return Ok(mine) };
                         for entry in part {
-                            mine.push(write_one(&repo, top, entry)?);
+                            mine.push(write_one(&repo, top, entry, shared)?);
                         }
                     }
                 })
@@ -611,13 +621,21 @@ fn write_all(repo: &Repository, top: &Path, mut all: Vec<IndexEntry>) -> Result<
     Ok(done)
 }
 
-fn write_one(repo: &Repository, top: &Path, entry: &IndexEntry) -> Result<IndexEntry> {
+fn write_one(
+    repo: &Repository,
+    top: &Path,
+    entry: &IndexEntry,
+    shared: Option<&Shared>,
+) -> Result<IndexEntry> {
     let path = as_path(&entry.path);
     let full = top.join(path);
     make_parents(top, path)?;
     if entry.mode == MODULE {
         fs::create_dir_all(&full)?;
         return Ok(new_entry(entry.path.clone(), entry.id, entry.mode));
+    }
+    if let Some(made) = shared.and_then(|s| s.make(entry, &full)) {
+        return Ok(index_entry(entry, &made));
     }
     let blob = repo.find_blob(entry.id)?;
     // Before the old file goes, as a filter can fail.
@@ -1056,7 +1074,12 @@ pub fn clean(repo: &Repository, index: &Index, ignored: bool, keep: &[PathBuf]) 
 
 /// Fill an empty working tree with the files of `commit`. Those that `known` has are there
 /// already.
-pub fn fill(repo: &Repository, commit: Oid, known: &[IndexEntry]) -> Result<()> {
+pub fn fill(
+    repo: &Repository,
+    commit: Oid,
+    known: &[IndexEntry],
+    shared: Option<&Shared>,
+) -> Result<()> {
     let top = top_of(repo)?;
     let sparse = Sparse::of(repo)?;
     let mut index = repo.index()?;
@@ -1075,7 +1098,10 @@ pub fn fill(repo: &Repository, commit: Oid, known: &[IndexEntry]) -> Result<()> 
         }
     }
     check_names(repo, write.iter())?;
-    let written = write_all(repo, &top, write)?;
+    let written = write_or_share(repo, &top, write, shared)?;
+    if shared.is_some_and(Shared::works) {
+        note("files share blocks");
+    }
     for entry in known.iter().chain(&absent).chain(&written) {
         index.add(entry)?;
     }

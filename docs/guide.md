@@ -89,9 +89,9 @@ one. All commands that fit runs, tests too, are told:
 
 ### Many agents on a small computer
 
-A workspace is only files: nothing runs for it while nobody works there. On a Mac, its files share
-their disk space with the main working tree until they change, and so do those of `--warm`. What
-takes memory and keeps the cores busy is what agents run in it, so fit holds that back:
+A workspace is only files: nothing runs for it while nobody works there. On APFS,
+Btrfs, XFS and a Dev Drive, its files share their disk space with the main working tree until they
+change, and so do those of `--warm`. What takes memory and keeps the cores busy is what agents run in it, so fit holds that back:
 
 - Over all your repositories, only so many runs of fit have a setup or tests going at once: half as
   many as there are cores, but at least two. The others say that they are waiting for a turn. The

@@ -1,6 +1,7 @@
 //! Finding the commit that broke something.
 
-use crate::commands::{Report, check_warm, clone_path, report, short};
+use crate::commands::{Report, check_warm, report, short};
+use crate::copy::copy;
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::git::{Git, oid};
@@ -136,7 +137,7 @@ pub fn bisect(repo: &Repo, args: Args) -> Result<Report> {
     }
     let site = Site::create(repo, &bad, &args.warm)?;
     for dir in &args.warm {
-        clone_path(&repo.root.join(dir), &site.path.join(dir))?;
+        copy(&repo.root.join(dir), &site.path.join(dir))?;
     }
 
     // Otherwise a command that never works would blame the first commit after

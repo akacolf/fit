@@ -1,9 +1,10 @@
 //! Converting files on their way in and out, for what libgit2 does not do itself.
 //!
-//! Line endings and `ident` are built in. Filters that are programs, such as Git LFS,
-//! are not, and without them their files would be stored as they are on disk.
+//! Line endings are built in. Filters that are programs, such as Git LFS, are not, and without
+//! them their files would be stored as they are on disk. `ident` is, but it only heeds the
+//! first `$Id` of a file, and stores all up to the next `$` as `$Id$`, whatever it is.
 
-use crate::store::{self, Repository, raw};
+use crate::store::{self, Binding, Oid, Repository, raw};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -40,6 +41,9 @@ struct Filter {
 
 unsafe extern "C" {
     fn git_filter_register(name: *const c_char, filter: *mut Filter, priority: c_int) -> c_int;
+    fn git_filter_lookup(name: *const c_char) -> *mut Filter;
+    fn git_filter_list_contains(filters: *mut raw::git_filter_list, name: *const c_char) -> c_int;
+    fn git_filter_source_id(src: *const Source) -> *const raw::git_oid;
     fn git_filter_source_repo(src: *const Source) -> *mut raw::git_repository;
     fn git_filter_source_path(src: *const Source) -> *const c_char;
     fn git_filter_source_mode(src: *const Source) -> c_int;
@@ -57,10 +61,16 @@ unsafe extern "C" {
         from: *const c_char,
         len: usize,
     ) -> c_int;
+    fn git_filter_list_apply_to_blob(
+        out: *mut raw::git_buf,
+        filters: *mut raw::git_filter_list,
+        blob: *mut raw::git_blob,
+    ) -> c_int;
     fn git_filter_list_free(filters: *mut raw::git_filter_list);
 }
 
 const TO_WORKTREE: c_int = 0;
+const IDENT: &CStr = c"ident";
 
 /// Make the filters known.
 pub fn register() {
@@ -82,6 +92,13 @@ pub fn register() {
         // the priority that libgit2 names for filters like this.
         let code = unsafe { git_filter_register(c"fit-driver".as_ptr(), filter, 200) };
         assert_eq!(code, 0, "libgit2 takes the filter");
+        // It cannot be replaced, but what it does can.
+        // SAFETY: a filter of libgit2 that lives as long as it does, and is not in use yet.
+        unsafe {
+            let ident = git_filter_lookup(IDENT.as_ptr());
+            assert!(!ident.is_null(), "libgit2 has the filter");
+            (*ident).stream = Some(ident_stream);
+        }
     });
 }
 
@@ -182,13 +199,38 @@ unsafe fn setting(repo: *mut raw::git_repository, key: &str) -> Option<String> {
     }
 }
 
-/// Collects a file, and passes on what the program makes of it.
+enum Change {
+    Program(*const Job),
+    /// Put this id into the file.
+    Expand(String),
+    /// Take out the ids there are.
+    Collapse,
+    Nothing,
+}
+
+/// Collects a file, and passes on what becomes of it.
 #[repr(C)]
 struct Pipe {
     base: raw::git_writestream,
     input: Vec<u8>,
-    job: *const Job,
+    change: Change,
     next: *mut raw::git_writestream,
+}
+
+impl Pipe {
+    fn open(change: Change, next: *mut raw::git_writestream) -> *mut raw::git_writestream {
+        let pipe = Box::new(Self {
+            base: raw::git_writestream {
+                write: Some(write),
+                close: Some(close),
+                free: Some(free),
+            },
+            input: Vec::new(),
+            change,
+            next,
+        });
+        Box::into_raw(pipe).cast()
+    }
 }
 
 extern "C" fn stream(
@@ -198,19 +240,69 @@ extern "C" fn stream(
     _: *const Source,
     next: *mut raw::git_writestream,
 ) -> c_int {
-    let pipe = Box::new(Pipe {
-        base: raw::git_writestream {
-            write: Some(write),
-            close: Some(close),
-            free: Some(free),
-        },
-        input: Vec::new(),
-        // SAFETY: `check` has set it, and `cleanup` comes after the stream is freed.
-        job: unsafe { *payload }.cast(),
-        next,
-    });
-    unsafe { *out = Box::into_raw(pipe).cast() };
+    // SAFETY: `check` has set it, and `cleanup` comes after the stream is freed.
+    unsafe { *out = Pipe::open(Change::Program((*payload).cast()), next) };
     0
+}
+
+extern "C" fn ident_stream(
+    out: *mut *mut raw::git_writestream,
+    _: *mut Filter,
+    _: *mut *mut c_void,
+    src: *const Source,
+    next: *mut raw::git_writestream,
+) -> c_int {
+    // SAFETY: libgit2 vouches for the source, and an id has at most 64 digits.
+    unsafe {
+        let id = git_filter_source_id(src);
+        let change = if git_filter_source_mode(src) != TO_WORKTREE {
+            Change::Collapse
+        } else if id.is_null() {
+            Change::Nothing
+        } else {
+            let mut text = [0; 65];
+            raw::git_oid_tostr(text.as_mut_ptr(), text.len(), id);
+            Change::Expand(CStr::from_ptr(text.as_ptr()).to_string_lossy().into_owned())
+        };
+        *out = Pipe::open(change, next);
+    }
+    0
+}
+
+/// Every `$Id$` in the content with this id in it, or without one. This does just what git
+/// does: one that spans lines is none, and one from another system is left alone on the way out.
+fn ident(content: &[u8], id: Option<&str>) -> Vec<u8> {
+    let find = |text: &[u8], byte| text.iter().position(|b| *b == byte);
+    let mut out = Vec::with_capacity(content.len() + 64);
+    let mut rest = content;
+    while let Some(at) = find(rest, b'$') {
+        out.extend(&rest[..=at]);
+        rest = &rest[at + 1..];
+        let length = if id.is_some() && rest.starts_with(b"Id$") {
+            3
+        } else if let Some(inside) = rest.strip_prefix(b"Id:") {
+            let Some(end) = find(inside, b'$') else {
+                break;
+            };
+            let inside = &inside[..end];
+            // Such as `$Id: file.c 1.2 name $`, but not `$Id: 1234 $`.
+            let space = inside.get(1..).and_then(|text| find(text, b' '));
+            let foreign = id.is_some() && space.is_some_and(|space| space + 2 < end);
+            if foreign || inside.contains(&b'\n') {
+                continue;
+            }
+            end + 4
+        } else {
+            continue;
+        };
+        match id {
+            Some(id) => out.extend(format!("Id: {id} $").bytes()),
+            None => out.extend(b"Id$"),
+        }
+        rest = &rest[length..];
+    }
+    out.extend(rest);
+    out
 }
 
 extern "C" fn write(pipe: *mut raw::git_writestream, data: *const c_char, len: usize) -> c_int {
@@ -228,15 +320,22 @@ extern "C" fn write(pipe: *mut raw::git_writestream, data: *const c_char, len: u
 extern "C" fn close(pipe: *mut raw::git_writestream) -> c_int {
     // SAFETY: as above.
     let pipe = unsafe { &mut *pipe.cast::<Pipe>() };
-    // SAFETY: the job is a value of its own, which lives longer.
-    let job = unsafe { &*pipe.job };
-    let made = match run(job, &pipe.input) {
-        Ok(made) => made,
-        Err(why) if job.required => return fail(&format!("{}: {why}", job.name)),
-        // Then the file stays as it is, as with git.
-        Err(why) => {
-            eprintln!("warning: {}: {why}", job.name);
-            std::mem::take(&mut pipe.input)
+    let made = match &pipe.change {
+        Change::Expand(id) => ident(&pipe.input, Some(id)),
+        Change::Collapse => ident(&pipe.input, None),
+        Change::Nothing => std::mem::take(&mut pipe.input),
+        Change::Program(job) => {
+            // SAFETY: the job is a value of its own, which lives longer.
+            let job = unsafe { &**job };
+            match run(job, &pipe.input) {
+                Ok(made) => made,
+                Err(why) if job.required => return fail(&format!("{}: {why}", job.name)),
+                // Then the file stays as it is, as with git.
+                Err(why) => {
+                    eprintln!("warning: {}: {why}", job.name);
+                    std::mem::take(&mut pipe.input)
+                }
+            }
         }
     };
     // SAFETY: `next` is a stream that is open until we close it.
@@ -290,25 +389,28 @@ fn run(job: &Job, input: &[u8]) -> std::result::Result<Vec<u8>, String> {
     }
 }
 
-/// What a file with these stored contents looks like in the working tree.
+/// What a file with these stored contents, which have this id, looks like in the working tree.
 /// `None` if it looks the same.
 pub fn smudge(
     repo: &Repository,
     path: &Path,
+    id: Oid,
     stored: &[u8],
 ) -> std::result::Result<Option<Vec<u8>>, store::Error> {
     let path = CString::new(crate::sys::git_path(path))?;
     let mut list = std::ptr::null_mut();
+    let mut blob = std::ptr::null_mut();
     let mut out = raw::git_buf {
         ptr: std::ptr::null_mut(),
         reserved: 0,
         size: 0,
     };
-    // SAFETY: the list and the buffer are freed below, whatever happens.
+    let repo = crate::git::raw_repo(repo);
+    // SAFETY: the list, the blob and the buffer are freed below, whatever happens.
     unsafe {
         let code = git_filter_list_load(
             &mut list,
-            crate::git::raw_repo(repo),
+            repo,
             std::ptr::null_mut(),
             path.as_ptr(),
             TO_WORKTREE,
@@ -320,8 +422,15 @@ pub fn smudge(
         if list.is_null() {
             return Ok(None);
         }
-        let code =
-            git_filter_list_apply_to_buffer(&mut out, list, stored.as_ptr().cast(), stored.len());
+        let code = if git_filter_list_contains(list, IDENT.as_ptr()) != 0 {
+            // Only so do the filters learn the id.
+            match raw::git_blob_lookup(&mut blob, repo, id.raw()) {
+                0 => git_filter_list_apply_to_blob(&mut out, list, blob),
+                code => code,
+            }
+        } else {
+            git_filter_list_apply_to_buffer(&mut out, list, stored.as_ptr().cast(), stored.len())
+        };
         let made = if code < 0 {
             Err(store::Error::last_error(code))
         } else if out.size == 0 {
@@ -332,6 +441,33 @@ pub fn smudge(
         };
         raw::git_buf_dispose(&mut out);
         git_filter_list_free(list);
+        raw::git_blob_free(blob);
         made
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_go_in_and_out_as_with_git() {
+        for (stored, on_disk) in [
+            ("", ""),
+            ("$Id$", "$Id: 12 $"),
+            ("a $Id$ b $Id$\n$Id$", "a $Id: 12 $ b $Id: 12 $\n$Id: 12 $"),
+            // Not ids, whatever they look like.
+            ("$Idea costs 5$ $id$ $Id", "$Idea costs 5$ $id$ $Id"),
+            ("$Id: one\ntwo$ $Id$", "$Id: one\ntwo$ $Id: 12 $"),
+            ("$$Id$$ $Id: ", "$$Id: 12 $$ $Id: "),
+        ] {
+            assert_eq!(ident(stored.as_bytes(), Some("12")), on_disk.as_bytes());
+            assert_eq!(ident(on_disk.as_bytes(), None), stored.as_bytes());
+        }
+        // Someone stored it with an id.
+        assert_eq!(ident(b"$Id: 7 $ $Id:$", Some("12")), b"$Id: 12 $ $Id: 12 $");
+        let foreign = b"$Id: a.c 1.2 me $";
+        assert_eq!(ident(foreign, Some("12")), foreign);
+        assert_eq!(ident(foreign, None), b"$Id$");
     }
 }

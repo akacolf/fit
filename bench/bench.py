@@ -46,6 +46,34 @@ done
 """
 
 
+# With `--suite compute`, this replaces the sleep: unit tests that parse, sort, compress and hash.
+# The work is always the same, so runs next to each other compete for the cores, as real ones do.
+SUITE = """import hashlib, json, pathlib, random, re, sys, unittest, zlib
+
+FILES = sorted(pathlib.Path(".").glob("d*/*.txt"))
+WORK = int(sys.argv.pop())
+
+
+class Tests(unittest.TestCase):
+    def one(self, seed):
+        rng = random.Random(seed)
+        text = "".join(f.read_text() for f in FILES[seed::20])
+        self.assertTrue(re.fullmatch("([0-9]+\\n)+", text))
+        for _ in range(WORK):
+            rows = [{"id": i, "key": rng.random(), "text": text[i:i + 40]} for i in range(2000)]
+            rows.sort(key=lambda r: r["key"])
+            data = json.dumps(rows).encode()
+            packed = zlib.compress(data, 6)
+            self.assertEqual(json.loads(zlib.decompress(packed)), rows)
+            self.assertEqual(len(hashlib.sha256(data).hexdigest()), 64)
+
+
+for n in range(20):
+    setattr(Tests, f"test_{n}", lambda self, n=n: self.one(n))
+unittest.main()
+"""
+
+
 def run(cwd, *args, ok=True, env=None):
     p = subprocess.run(
         [str(a) for a in args], cwd=cwd, text=True, errors="replace", env=env,
@@ -80,7 +108,11 @@ class Setup:
             d = self.repo / f"d{i % 20}"
             d.mkdir(exist_ok=True)
             (d / f"{i}.txt").write_text(f"{i}\n" * 20)
-        (self.repo / "check.sh").write_text(CHECK)
+        check = CHECK
+        if opts.suite == "compute":
+            check = check.replace('sleep "$2"', 'python3 -B suite.py "$2" || exit 1')
+            (self.repo / "suite.py").write_text(SUITE)
+        (self.repo / "check.sh").write_text(check)
         git(self.repo, "add", ".")
         git(self.repo, "commit", "-qm", "init")
         # Nobody has main checked out, so no tool has to update files there.
@@ -274,7 +306,8 @@ def bench_land(opts):
         for i in range(opts.bad if n > opts.bad else 0):
             files[(i * 7 + 3) % n] = f"bad-{i}"
         for way in ways:
-            rows.append(race(opts, way, files, opts.test_seconds))
+            rows.append(race(opts, way, files,
+                             opts.work if opts.suite == "compute" else opts.test_seconds))
             show(rows[-1:], len(rows) == 1)
     return rows
 
@@ -652,7 +685,8 @@ def about(opts):
         "system": platform.platform(), "machine": platform.machine(),
         "cpus": os.cpu_count(), "load": round(os.getloadavg()[0], 1),
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "test_seconds": opts.test_seconds, "bad": opts.bad,
+        "suite": opts.suite, "bad": opts.bad,
+        **({"work": opts.work} if opts.suite == "compute" else {"test_seconds": opts.test_seconds}),
         "run": os.environ.get("BENCH_RUN"),
     }
 
@@ -663,10 +697,11 @@ def summary(files):
     for file in files:
         data = json.loads(Path(file).read_text())
         for r in data["rows"]:
-            key = (data["about"]["system"].split("-")[0], r["agents"], data["about"]["bad"])
+            key = (data["about"]["system"].split("-")[0], r["agents"], data["about"]["bad"],
+                   data["about"].get("suite", "sleep"))
             groups.setdefault(key, {}).setdefault(r["strategy"], []).append(r)
-    for (system, agents, bad), ways in sorted(groups.items()):
-        print(f"\n{system}, {agents} agents, {bad} failing\n")
+    for (system, agents, bad, suite), ways in sorted(groups.items()):
+        print(f"\n{system}, {agents} agents, {bad} failing, suite: {suite}\n")
         print("| Strategy | Runs | Landed | Time, median | Time, range | Test runs, median "
               "| Test runs, range | Broken states |")
         print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
@@ -699,6 +734,9 @@ def main():
     p.add_argument("--jobs", type=int, help="also land with this many tests at once (land)")
     p.add_argument("--only", help="strategies whose name contains this (land)")
     p.add_argument("--test-seconds", type=float, default=1)
+    p.add_argument("--suite", choices=["sleep", "compute"], default="sleep",
+                   help="tests that only wait, or that keep a core busy (land)")
+    p.add_argument("--work", type=int, default=8, help="how much each test of `compute` does")
     p.add_argument("--trials", type=int, default=12)
     p.add_argument("--files", type=int, default=20000, help="size of the repository (scale, everyday, space)")
     p.add_argument("--rounds", type=int, default=9, help="runs of each step (everyday)")
@@ -706,6 +744,8 @@ def main():
     opts = p.parse_args()
     if opts.what == "summary":
         return summary(opts.results)
+    if opts.suite == "compute" and opts.what != "land":
+        p.error("--suite compute is only for land")
     opts.fit = str(Path(opts.fit).resolve())
     if opts.jj:
         opts.jj = str(Path(opts.jj).resolve())

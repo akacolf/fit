@@ -23,17 +23,18 @@ Worktrees keep agents apart while they work, and fit uses them too. The trouble 
 agents finish. Each one rebases and tests, finds that main has moved, and starts again. Or they
 skip that, and two changes that each passed break main together.
 
-20 agents landing at the same moment, with a test suite that takes one second:
+20 agents landing at the same moment, with unit tests that keep a core busy for about a second:
 
 | | Time | Test runs |
 | --- | ---: | ---: |
-| git: rebase, test, retry if main moved | 20.8 s | 210 |
-| git: one at a time under a lock | 20.7 s | 20 |
-| Jujutsu: one at a time under a lock | 21.6 s | 20 |
-| `fit land --verify` | 2.3 s | 2 |
+| git: rebase, test, retry if main moved | 91.8 s | 206 |
+| git: one at a time under a lock | 22.9 s | 20 |
+| Jujutsu: one at a time under a lock | 24.3 s | 20 |
+| `fit land --verify` | 2.6 s | 2 |
 
-These are medians of five Linux machines with fit 0.9.0. The agents are scripts and the tests only
-sleep. The more changes fail their tests, the smaller the gain: with 2 of 20 failing, fit took 13.0 s.
+These are medians of five Linux machines with fit 0.16.1. The agents are scripts, and the tests are
+short. The more changes fail their tests, the smaller the gain: with 2 of 20 failing, fit took 13.6 s,
+and git under a lock 27.6 s.
 [How this was measured, and the raw data](bench/README.md).
 
 **When you do not need fit:** for one agent making one small change, git does the job. Most single

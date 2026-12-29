@@ -189,6 +189,7 @@ fit config fit.warm node_modules          # what to copy to new workspaces
 fit config fit.setup "npm ci"             # what to run in new workspaces
 fit config fit.jobs 4                     # tests `land` may run at once
 fit config fit.maxJobs 4                  # or let fit choose, up to so many
+fit config fit.maxRunning 2               # runs of fit that may build or test at once, see below
 fit config fit.maxReruns 2                # how often fit may repeat tests it knows as flaky
 fit config fit.signoff true               # sign off your commits
 fit config fit.authorEmail me@example.com # for the commits of `pr merge`
@@ -250,6 +251,24 @@ one. All commands that fit runs, tests too, are told:
 - If the teardown fails or takes over 5 minutes, there is a warning, and the workspace is
   removed all the same. `--no-teardown` skips it.
 - The checkouts for tests are not set up: let the test command do what it needs.
+
+### Many agents on a small computer
+
+A workspace is only files: nothing runs for it while nobody works there. On a Mac, its files share
+their disk space with the main working tree until they change, and so do those of `--warm`. What
+takes memory and keeps the cores busy is what agents run in it, so fit holds that back:
+
+- Over all your repositories, only so many runs of fit have a setup or tests going at once: half as
+  many as there are cores, but at least two. The others say that they are waiting for a turn. The
+  timeout of the tests begins after that. Set another number with
+  `fit config --global fit.maxRunning <n>`.
+- After ten minutes without a turn, a command runs all the same, as someone may have started a server.
+- Tests that one `land --jobs` runs next to each other count as one.
+- These commands, and what they start, get a lower priority than what you use yourself.
+- fit does not see what an agent runs in its own shell. Have agents run big builds and tests with
+  `fit checkpoint --verify "<command>"`, and they take turns too.
+- `fit.warm` saves every agent the first full build. `--only` leaves out files, and
+  `core.fsmonitor` costs one process for each workspace, so turn that on only if there are few.
 
 ## Sharing out the work
 

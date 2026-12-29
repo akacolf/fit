@@ -29,6 +29,8 @@ pub struct Outcome {
     pub quiet: bool,
     /// Its time was up, but something it started could not be stopped.
     pub left_running: bool,
+    /// How long it took until it could begin.
+    pub waited: Duration,
 }
 
 impl Outcome {
@@ -49,6 +51,7 @@ fn shell(dir: &Path, command: &str, env: &Env) -> Command {
         cmd.env_remove(var);
     }
     env.give(&mut cmd);
+    sys::yielding(&mut cmd);
     cmd
 }
 
@@ -60,6 +63,7 @@ fn code(status: ExitStatus) -> i32 {
 /// Run a command, showing its output on stderr so that stdout stays
 /// machine-readable.
 pub fn run_shown(dir: &Path, command: &str, env: &Env) -> Result<i32> {
+    let _turn = env.turn();
     let status = shell(dir, command, env)
         .stdout(Stdio::from(std::io::stderr()))
         .status()?;
@@ -75,6 +79,9 @@ pub fn run_logged(
     limit: Duration,
     logs: &Path,
 ) -> Result<Outcome> {
+    let began = Instant::now();
+    let _turn = env.turn();
+    let waited = began.elapsed();
     fs::create_dir_all(logs)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -130,6 +137,7 @@ pub fn run_logged(
         log: failed.then(|| log.clone()),
         quiet,
         left_running,
+        waited,
     })
 }
 

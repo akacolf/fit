@@ -29,11 +29,13 @@ pub const JOURNAL: &str = "fit.journal";
 pub const MAX_JOBS: &str = "fit.maxJobs";
 /// Up to how often fit may run a failing test again if nobody says how often.
 pub const MAX_RERUNS: &str = "fit.maxReruns";
+/// How many runs of fit may have commands going at once on this computer.
+pub const MAX_RUNNING: &str = "fit.maxRunning";
 
 /// Whether to say that there is a newer fit, which is on unless turned off.
 pub const UPDATE_NOTICE: &str = "fit.updateNotice";
 
-const ALL: [&str; 12] = [
+const ALL: [&str; 13] = [
     VERIFY,
     WARM,
     SETUP,
@@ -45,6 +47,7 @@ const ALL: [&str; 12] = [
     JOURNAL,
     MAX_JOBS,
     MAX_RERUNS,
+    MAX_RUNNING,
     UPDATE_NOTICE,
 ];
 

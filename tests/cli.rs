@@ -3656,6 +3656,93 @@ fn tests_at_the_same_time_have_different_ports() {
 }
 
 #[test]
+fn commands_of_many_agents_take_turns() {
+    let s = Sandbox::new();
+    let (turns, seen) = (
+        s.repo.with_file_name("turns"),
+        s.repo.with_file_name("seen"),
+    );
+    let go = s.repo.with_file_name("go");
+    fit(&s.repo, &["config", "fit.maxRunning", "1"]);
+    // What has a turn can use fit without waiting for itself.
+    let nested = s.spawn("nested");
+    let command = format!(
+        "cd '{}' && '{}' checkpoint --verify true && echo x >> '{}'; \
+         while [ ! -e '{}' ]; do sleep 0.05; done",
+        nested.display(),
+        env!("CARGO_BIN_EXE_fit"),
+        seen.display(),
+        go.display()
+    );
+    let run = |name: &str| {
+        fit_command(&s.spawn(name), &["checkpoint", "--verify", &command])
+            .env("FIT_TURNS", &turns)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let begun = || fs::read_to_string(&seen).map_or(0, |t| t.lines().count());
+    let first = run("one");
+    wait_until("the first runs", || begun() == 1);
+    let second = run("two");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(begun(), 1);
+    fs::write(&go, "").unwrap();
+    assert!(first.wait_with_output().unwrap().status.success());
+    let second = second.wait_with_output().unwrap();
+    assert!(second.status.success());
+    let said = String::from_utf8_lossy(&second.stderr);
+    assert!(said.contains("waiting for a turn"), "{said}");
+    assert_eq!(begun(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn commands_let_other_programs_go_first() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    let seen = s.repo.with_file_name("nice");
+    let command = format!("ps -o nice= -p $$ > '{}'", seen.display());
+    fit(&ws, &["checkpoint", "--verify", &command]);
+    let nice: i32 = fs::read_to_string(&seen).unwrap().trim().parse().unwrap();
+    assert!(nice >= 5, "{nice}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn warm_directories_are_cloned_whole() {
+    let s = Sandbox::new();
+    fs::create_dir_all(s.repo.join("cache/deep")).unwrap();
+    write(&s.repo, "cache/deep/big", "built");
+    std::os::unix::fs::symlink("deep/big", s.repo.join("cache/link")).unwrap();
+    let trace = s.repo.with_file_name("trace");
+    let out = fit_command(&s.repo, &["spawn", "one", "--warm", "cache"])
+        .env("FIT_TRACE", &trace)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let trace = fs::read_to_string(&trace).unwrap();
+    assert!(trace.contains("cloned whole"), "{trace}");
+    let out: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ws = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    let time = |dir: &Path| {
+        fs::metadata(dir.join("cache/deep/big"))
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    assert_eq!(time(&ws), time(&s.repo));
+    assert_eq!(
+        fs::read_link(ws.join("cache/link")).unwrap(),
+        Path::new("deep/big")
+    );
+    // It is a copy: neither sees what happens to the other.
+    write(&ws, "cache/deep/big", "changed");
+    assert_eq!(read(&s.repo, "cache/deep/big"), "built");
+}
+
+#[test]
 fn a_workspace_can_be_set_up_and_torn_down() {
     let s = Sandbox::new();
     let gone = s.repo.with_file_name("gone");

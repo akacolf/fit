@@ -5,12 +5,13 @@ name: Benchmark
 #   scale: compares fit in a big repository with a released version.
 #   land:  compares fit with git and Jujutsu when many agents land at once.
 #   everyday: compares fit with git, step by step, for a single agent.
+#   profile: where the commands that only look spend their time, function by function.
 on:
   workflow_dispatch:
     inputs:
       what:
         type: choice
-        options: [scale, land, everyday]
+        options: [scale, land, everyday, profile]
         default: scale
       fit:
         description: "land: the released version of fit to measure, or `branch` for this one"
@@ -130,3 +131,20 @@ jobs:
         with:
           name: ${{ env.NAME }}
           path: ${{ env.NAME }}.json
+
+  profile:
+    if: inputs.what == 'profile'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: none
+      CARGO_PROFILE_RELEASE_DEBUG: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: cargo build --release --locked
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq strace linux-tools-common "linux-tools-$(uname -r)"
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+      - run: python3 bench/profile.py --files "$FILES"

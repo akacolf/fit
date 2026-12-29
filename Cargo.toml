@@ -22,6 +22,11 @@ libz-sys = { version = "1.1", default-features = false, features = ["libc"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# To find and load a library takes a noticeable part of the two milliseconds of a short command.
+# macOS has it loaded already, and made for its processors.
+[target.'cfg(target_os = "linux")'.dependencies]
+libz-sys = { version = "1.1", default-features = false, features = ["libc", "static"] }
+
 # What Windows itself lacks: regular expressions, and names for its functions.
 [target.'cfg(windows)'.dependencies]
 memchr = "2"

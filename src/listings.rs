@@ -22,15 +22,15 @@ use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Changes with the form of the file.
 const HEAD: &[u8] = b"fit listings 2\n";
 
 /// A directory that changed later than this before we looked is not remembered: with a clock
-/// that is not fine enough, it could change again without that showing. FAT has the coarsest,
-/// with two seconds.
-const SETTLED: i64 = 2;
+/// that is not fine enough, it could change again without that showing. The coarsest among the
+/// file systems that `keeps_times` knows have full seconds, such as HFS+ and old ext3.
+const SETTLED: Duration = Duration::from_millis(1200);
 
 /// Tells one state of a directory from another.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -72,7 +72,7 @@ pub struct Listings {
     /// The file system that this is about. Another one can be mounted below.
     dev: i64,
     /// Directories that changed since are not to be remembered.
-    before: i64,
+    before: (i64, i64),
 }
 
 impl Listings {
@@ -83,6 +83,7 @@ impl Listings {
         }
         let dev = fs::symlink_metadata(top).ok()?.dev() as i64;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        let before = now.checked_sub(SETTLED)?;
         let known = fs::read(&file).ok().and_then(|data| parse(&data));
         let (index, all) = known.unwrap_or_default();
         Some(Self {
@@ -91,7 +92,10 @@ impl Listings {
             index,
             now: None,
             dev,
-            before: i64::try_from(now.as_secs()).ok()? - SETTLED,
+            before: (
+                i64::try_from(before.as_secs()).ok()?,
+                i64::from(before.subsec_nanos()),
+            ),
         })
     }
 
@@ -99,7 +103,7 @@ impl Listings {
     #[cfg(test)]
     pub fn eager(file: PathBuf, top: &Path) -> Option<Self> {
         let mut listings = Self::read(file, top)?;
-        listings.before = i64::MAX;
+        listings.before = (i64::MAX, 0);
         Some(listings)
     }
 
@@ -142,8 +146,8 @@ impl Listings {
 
     /// Whether what was found in a directory in this state holds until its times change.
     pub fn holds(&self, state: State) -> bool {
-        let State([dev, _, mtime, _, ctime, _]) = state;
-        dev == self.dev && mtime < self.before && ctime < self.before
+        let State([dev, _, mtime, mtime_nsec, ctime, ctime_nsec]) = state;
+        dev == self.dev && (mtime, mtime_nsec) < self.before && (ctime, ctime_nsec) < self.before
     }
 
     pub fn len(&self) -> usize {
@@ -270,7 +274,7 @@ mod tests {
                 (b"a/b".to_vec(), listing(-2, &[])),
             ]),
             dev: 1,
-            before: 10,
+            before: (10, 5),
         }
     }
 
@@ -347,7 +351,8 @@ mod tests {
         }
         // Just now, in the future, or on another file system.
         assert!(listings.holds(state));
-        assert!(!listings.holds(State([1, 1, 10, 0, 5, 0])));
+        assert!(listings.holds(State([1, 1, 10, 4, 5, 0])));
+        assert!(!listings.holds(State([1, 1, 10, 5, 5, 0])));
         assert!(!listings.holds(State([1, 1, 3, 0, 99, 0])));
         assert!(!listings.holds(State([2, 1, 3, 0, 5, 0])));
     }

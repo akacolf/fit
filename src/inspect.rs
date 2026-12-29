@@ -9,9 +9,10 @@ use crate::habits::not_a_commit;
 use crate::history;
 use crate::index::IndexFile;
 use crate::limit;
+use crate::listings::Listings;
 use crate::names;
 use crate::remote::{branch_or_default, distance};
-use crate::repo::{Repo, Workspace};
+use crate::repo::{MAIN, Repo, Workspace};
 use crate::store;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -88,7 +89,10 @@ pub fn status(repo: &Repo, ws: Option<Workspace>) -> Result<Report> {
     let here = repo.git_here();
     let branch = here.current_branch();
     let head = here.commit_id("HEAD").ok();
-    let changes = here.with(uncommitted)?;
+    // Of a working tree that git made, fit keeps nothing.
+    let is_root = repo.cwd_top == repo.root;
+    let listings = is_root.then(|| repo.listings(MAIN, &repo.root)).flatten();
+    let changes = here.with(|r| uncommitted(r, listings))?;
     let rows = as_rows(&changes);
     let busy = in_progress(here)?;
     let mut text = match &branch {
@@ -182,7 +186,7 @@ fn who_is_here(repo: &Repo) -> Result<(Vec<Value>, String)> {
 }
 
 /// The files that differ from the newest commit, each with a letter for how.
-fn uncommitted(r: &store::Repository) -> Result<Vec<(String, String)>> {
+fn uncommitted(r: &store::Repository, listings: Option<Listings>) -> Result<Vec<(String, String)>> {
     let file = r.path().join("index");
     // To compare the index with the newest commit, libgit2 reads every directory of it. If
     // the index itself says that it holds the very tree of that commit, leave that out.
@@ -195,7 +199,8 @@ fn uncommitted(r: &store::Repository) -> Result<Vec<(String, String)>> {
         // Then only the files can differ, and libgit2 has to look at just those that may.
         let how = files::Look::Closely(index.stamp);
         let ignored = |path: &Path| Ok(r.is_path_ignored(path)?);
-        let places = index.scan(top, how, ignored)?.map(files::Suspects::all);
+        let places = index.scan(top, how, listings, ignored)?;
+        let places = places.map(files::Suspects::all);
         let found = match &places {
             Some(places) if places.is_empty() => Vec::new(),
             _ => {
@@ -783,12 +788,15 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
 pub mod tests {
     use super::*;
 
-    /// What `status` finds, after a look at the likely places only and after one everywhere.
-    pub fn both_ways(r: &store::Repository) -> [Vec<(String, String)>; 2] {
+    /// What `status` finds, after a look at the likely places only, after one that leaves out
+    /// directories that are remembered, and after one everywhere.
+    pub fn all_ways(r: &store::Repository) -> [Vec<(String, String)>; 3] {
         let index = files::index_of(r).unwrap();
         // Without this, both would look everywhere.
         assert!(files::staged_tree(&r.path().join("index")).is_some());
         let everywhere = states(r, &index, store::StatusShow::IndexAndWorkdir, None);
-        [uncommitted(r).unwrap(), everywhere.unwrap()]
+        let listings = Listings::eager(r.path().join("listings"), r.workdir().unwrap());
+        let [none, some] = [None, listings].map(|l| uncommitted(r, l).unwrap());
+        [none, some, everywhere.unwrap()]
     }
 }

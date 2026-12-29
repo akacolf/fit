@@ -17,11 +17,41 @@ pub use unix::*;
 pub use windows::*;
 
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
+
+/// What the system says about a file, as far as an index notes it.
+pub struct Facts {
+    pub file: bool,
+    pub link: bool,
+    /// Whether it can be run. On Windows, nothing says so.
+    pub runs: bool,
+    pub ctime: (i32, u32),
+    pub mtime: (i32, u32),
+    pub ino: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u32,
+}
+
+impl Facts {
+    pub fn of(meta: &Metadata) -> Self {
+        Self {
+            file: meta.is_file(),
+            link: meta.is_symlink(),
+            runs: runs_as(true, meta),
+            ctime: (meta.ctime() as i32, meta.ctime_nsec() as u32),
+            mtime: (meta.mtime() as i32, meta.mtime_nsec() as u32),
+            ino: meta.ino() as u32,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            size: meta.len() as u32,
+        }
+    }
+}
 
 /// Where the user's own files are.
 pub fn home() -> Option<OsString> {

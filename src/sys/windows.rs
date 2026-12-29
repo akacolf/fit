@@ -165,6 +165,24 @@ pub fn can_name(path: &[u8]) -> bool {
 
 // --- files
 
+/// NTFS keeps such times, but may note them late.
+pub fn keeps_times(_: &Path) -> bool {
+    false
+}
+
+/// To look at files by name, which is only done where `keeps_times`.
+pub struct Dir;
+
+impl Dir {
+    pub fn open(_: &Path) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn facts(&mut self, _: &[u8]) -> io::Result<super::Facts> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 pub fn has_links(repo: &Repository) -> bool {
     let set = repo.config().and_then(|c| c.get_bool("core.symlinks"));
     // Git for Windows, too, only makes links if it is told that they work.

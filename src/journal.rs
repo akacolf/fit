@@ -236,12 +236,17 @@ pub fn digest(text: &str) -> String {
 
 /// The command that was typed, and the word in its place if fit has no such command.
 fn name(args: &[String]) -> (String, Option<String>) {
-    let mut fit = crate::Cli::command();
-    fit.build();
     let mut words = args.iter().filter(|a| !a.starts_with('-'));
     let Some(first) = words.next() else {
         return (String::new(), None);
     };
+    let mut fit = crate::Cli::command();
+    // This runs before every command, so build only the one that it is about.
+    if let Some(command) = fit.find_subcommand_mut(first) {
+        command.build();
+    } else {
+        fit.build(); // which adds `help`
+    }
     let Some(command) = fit.find_subcommand(first) else {
         return (String::new(), Some(word(first)));
     };
@@ -291,6 +296,8 @@ mod tests {
         assert_eq!(named("pr open x --title secret"), ("pr open".into(), None));
         assert_eq!(named("pr secret"), ("pr".into(), None));
         assert_eq!(named("merge-base a b"), ("base".into(), None));
+        assert_eq!(named("help land"), ("help land".into(), None));
+        assert_eq!(named("pr view 1"), ("pr show".into(), None));
         assert_eq!(named("ls"), (String::new(), Some("ls".into())));
         assert_eq!(named("s3cret"), (String::new(), Some("<other>".into())));
         assert_eq!(option("--token=secret"), "--token");

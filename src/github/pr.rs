@@ -26,6 +26,7 @@ pub struct Pr {
 
 // In all of these, a pull request can be given as its number, its URL or its branch.
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum Cmd {
     /// List pull requests, newest first
     List {

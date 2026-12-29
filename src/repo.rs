@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::files::Look;
 use crate::git::{By, CHECKPOINT_PREFIX, Expect, Git, Merge, SKIP_WORKTREE, oid, tree_at};
 use crate::index::IndexFile;
+use crate::listings::Listings;
 use crate::names;
 use crate::store;
 use crate::sys::OsStrExt;
@@ -386,6 +387,15 @@ impl Repo {
         self.state.join(format!("stored-{name}"))
     }
 
+    fn listings_file(&self, name: &str) -> PathBuf {
+        self.state.join(format!("listings-{name}"))
+    }
+
+    /// What is remembered of the directories of a working tree.
+    pub fn listings(&self, name: &str, top: &Path) -> Option<Listings> {
+        Listings::read(self.listings_file(name), top)
+    }
+
     fn index_file(&self, name: &str) -> PathBuf {
         self.state.join("index").join(name)
     }
@@ -631,6 +641,7 @@ impl Repo {
             self.move_file(name),
             self.sparse_file(name),
             self.stored_file(name),
+            self.listings_file(name),
         ] {
             match sys::delete(file) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -779,7 +790,8 @@ impl Repo {
             && let Some(old) = index.tree()
         {
             let look = Look::Closely(index.stamp);
-            places = index.scan(&ws.path, look, |p| self.ignores(ws, p))?;
+            let listings = self.listings(&ws.name, &ws.path);
+            places = index.scan(&ws.path, look, listings, |p| self.ignores(ws, p))?;
             if let Some(places) = &places {
                 if places.is_empty() {
                     return Ok(old.to_string());
@@ -850,7 +862,8 @@ impl Repo {
             return Ok(None);
         };
         let ignored = |path: &Path| self.ignores(ws, path);
-        let found = index.scan(&ws.path, Look::ForNames, ignored)?;
+        let listings = self.listings(&ws.name, &ws.path);
+        let found = index.scan(&ws.path, Look::ForNames, listings, ignored)?;
         Ok(found.is_some_and(|found| found.is_empty()).then_some(index))
     }
 

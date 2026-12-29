@@ -11,6 +11,7 @@
 use crate::error::Result;
 use crate::files::{self, Look, Noted, Suspects};
 use crate::git::SKIP_WORKTREE;
+use crate::listings::Listings;
 use crate::store::{ObjectFormat, Oid, Repository, Tree};
 use crate::sys::{self, OsStrExt};
 use std::collections::BTreeMap;
@@ -169,9 +170,11 @@ impl IndexFile {
         &self,
         top: &Path,
         how: Look,
+        listings: Option<Listings>,
         ignored: impl Fn(&Path) -> Result<bool>,
     ) -> Result<Option<Suspects>> {
-        files::scan(top, self.paths(), |entry| self.noted(*entry), how, ignored)
+        let noted = |entry: &usize| self.noted(*entry);
+        files::scan(top, self.paths(), noted, how, listings, ignored)
     }
 
     /// `parse` has checked that all entries are there.

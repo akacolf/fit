@@ -6,7 +6,7 @@ use crate::git::{is_binary, oid};
 use crate::history::Pattern;
 use crate::index::IndexFile;
 use crate::names;
-use crate::repo::Repo;
+use crate::repo::{Repo, Workspace};
 use crate::store::Oid;
 use serde_json::{Value, json};
 use std::fs;
@@ -23,6 +23,44 @@ struct Found {
     files: Vec<(Oid, String)>,
 }
 
+/// What fit saves of the working tree we are in, unless git made it.
+fn place(repo: &Repo) -> Result<Option<Workspace>> {
+    match repo.current()? {
+        None if repo.cwd_top == repo.root => repo.main_tree(),
+        found => Ok(found),
+    }
+}
+
+/// The names of all files there that are not ignored: in an index if possible, and in a tree.
+fn names_in(repo: &Repo, ws: &Workspace) -> Result<(Option<IndexFile>, String)> {
+    let _lock = repo.lock(&ws.name)?;
+    // Only their names matter, so look at their times only if there are others.
+    let index = repo.names_in(ws)?;
+    if let Some(tree) = index.as_ref().and_then(IndexFile::tree) {
+        return Ok((index, tree.to_string()));
+    }
+    let tree = repo.snapshot(ws)?;
+    Ok((repo.saved_index(ws), tree))
+}
+
+/// The names in an index, one on each line. `None` if there are some that have to be written in
+/// another way, or are in another order.
+fn as_text(index: &IndexFile) -> Option<String> {
+    let mut text = String::new();
+    let mut last: &[u8] = b"";
+    for entry in index.entries() {
+        if entry.path <= last || entry.path[0] == b'"' {
+            return None;
+        }
+        last = entry.path;
+        if entry.mode != 0o160000 {
+            text.push_str(std::str::from_utf8(entry.path).ok()?);
+            text.push('\n');
+        }
+    }
+    Some(text)
+}
+
 /// The files at `paths`: those here that are not ignored, or those of a commit.
 fn find(repo: &Repo, at: Option<&str>, paths: &[String]) -> Result<Found> {
     let here = repo.git_here();
@@ -30,30 +68,15 @@ fn find(repo: &Repo, at: Option<&str>, paths: &[String]) -> Result<Found> {
     let (mut index, mut top) = (None, None);
     let tree = match at {
         Some(rev) => here.commit_id(rev)?,
-        None => {
-            let ws = match repo.current()? {
-                Some(ws) => Some(ws),
-                None if repo.cwd_top == repo.root => repo.main_tree()?,
-                None => None,
-            };
-            match ws {
-                Some(ws) => {
-                    let _lock = repo.lock(&ws.name)?;
-                    top = Some(repo.cwd_top.clone());
-                    // Only their names matter, so look at their times only if there are others.
-                    index = repo.names_in(&ws)?;
-                    match index.as_ref().and_then(IndexFile::tree) {
-                        Some(tree) => tree.to_string(),
-                        None => {
-                            let tree = repo.snapshot(&ws)?;
-                            index = repo.saved_index(&ws);
-                            tree
-                        }
-                    }
-                }
-                None => here.commit_id("HEAD")?,
+        None => match place(repo)? {
+            Some(ws) => {
+                top = Some(repo.cwd_top.clone());
+                let (found, tree) = names_in(repo, &ws)?;
+                index = found;
+                tree
             }
-        }
+            None => here.commit_id("HEAD")?,
+        },
     };
     let mut files = Vec::new();
     let everything = [String::new()];
@@ -102,7 +125,18 @@ fn find(repo: &Repo, at: Option<&str>, paths: &[String]) -> Result<Found> {
     Ok(Found { top, files })
 }
 
-pub fn files(repo: &Repo, at: Option<&str>, paths: &[String]) -> Result<Report> {
+/// `as_json` says that the facts will be wanted, and not only the text.
+pub fn files(repo: &Repo, at: Option<&str>, paths: &[String], as_json: bool) -> Result<Report> {
+    // What is asked most is answered without a copy of every name.
+    if !as_json
+        && at.is_none()
+        && paths.is_empty()
+        && let Some(ws) = place(repo)?
+        && let (Some(index), _) = names_in(repo, &ws)?
+        && let Some(text) = as_text(&index)
+    {
+        return report(json!({}), text);
+    }
     let found = find(repo, at, paths)?;
     let names: Vec<String> = found.files.into_iter().map(|(_, path)| path).collect();
     let text = names.join("\n");

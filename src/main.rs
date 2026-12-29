@@ -27,6 +27,7 @@ mod inspect;
 mod journal;
 mod known;
 mod limit;
+mod listings;
 mod merge;
 mod names;
 mod needles;
@@ -98,7 +99,7 @@ struct Target {
     workspace: Option<String>,
 }
 
-/// Git-ignored paths to copy from the main working tree.
+// Git-ignored paths to copy from the main working tree.
 #[derive(Args)]
 struct Warm {
     /// Also copy this git-ignored path, such as node_modules (repeatable)
@@ -110,7 +111,7 @@ struct Warm {
     no_warm: bool,
 }
 
-/// How to prepare a new workspace.
+// How to prepare a new workspace.
 #[derive(Args)]
 struct Setup {
     /// Run this in the new workspace, and make none if it fails [default: the setting
@@ -122,7 +123,7 @@ struct Setup {
     no_setup: bool,
 }
 
-/// Like `Target`, for commands that also work on the main working tree.
+// Like `Target`, for commands that also work on the main working tree.
 #[derive(Args)]
 struct Place {
     #[command(flatten)]
@@ -394,7 +395,10 @@ struct CheckArgs {
     signoff: SignOff,
 }
 
+// Deferred: to describe the options of all commands takes longer than many commands do.
+// A `///` on a struct of options would then replace what the command says about itself.
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum Cmd {
     /// Start a repository, with the files that are there as its first commit
     Init {
@@ -882,6 +886,7 @@ Settings of fit, which options override:
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum RemoteCmd {
     /// List them (also without a command)
     List,
@@ -903,6 +908,7 @@ enum RemoteCmd {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum AgentsCmd {
     /// Show which agents are here, and whether they know fit
     List,
@@ -1058,7 +1064,8 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
         }
         other => other,
     };
-    let repo = Repo::discover(&cwd)?;
+    // Never freed: the process is about to end, and the system is quicker at that.
+    let repo = std::mem::ManuallyDrop::new(Repo::discover(&cwd)?);
     let select = |t: Target, outside| repo.select(t.workspace.as_deref(), outside);
     let pick = |t: Target| select(t, Outside::Workspaces);
     let find = |p: Place, outside| -> Result<Workspace> {
@@ -1274,11 +1281,11 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             all,
             target,
         } => tree::only(&repo, &pick(target)?, tree::Only { add, remove, all }),
-        Cmd::Files { paths, at } => match search::files(&repo, at.as_deref(), &paths) {
+        Cmd::Files { paths, at } => match search::files(&repo, at.as_deref(), &paths, as_json) {
             // As in `git ls-tree <commit> <path>`. A path of that name goes first.
             Err(e) if e.code == "unknown_file" && at.is_none() => match paths.split_first() {
                 Some((rev, rest)) if repo.git_here().commit_id(rev).is_ok() => {
-                    search::files(&repo, Some(rev), rest)
+                    search::files(&repo, Some(rev), rest, as_json)
                 }
                 _ => Err(e),
             },
@@ -1700,5 +1707,21 @@ mod tests {
     #[test]
     fn the_arguments_of_all_commands_make_sense() {
         super::Cli::command().debug_assert();
+    }
+
+    /// The options are only described once a command is used, which must not change what it is for.
+    #[test]
+    fn a_command_says_the_same_about_itself_as_the_list() {
+        fn check(listed: &clap::Command, built: &clap::Command) {
+            for command in built.get_subcommands().filter(|c| c.get_name() != "help") {
+                let before = listed.find_subcommand(command.get_name()).unwrap();
+                let about = |c: &clap::Command| c.get_about().map(ToString::to_string);
+                assert_eq!(about(before), about(command), "{}", command.get_name());
+            }
+        }
+        let listed = super::Cli::command();
+        let mut built = listed.clone();
+        built.build();
+        check(&listed, &built);
     }
 }

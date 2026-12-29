@@ -2316,3 +2316,72 @@ fn fit_alone_shows_what_there_is() {
     // A program that wants JSON forgot something.
     assert_eq!(run(&["--json"]).status.code(), Some(2));
 }
+
+/// Directories whose times are as before are not read again, and nothing is missed by that.
+#[test]
+fn files_come_and_go_in_directories_that_are_remembered() {
+    let s = Sandbox::new();
+    for dir in ["d", "d/e", "f"] {
+        fs::create_dir_all(s.repo.join(dir)).unwrap();
+        write(&s.repo, &format!("{dir}/one"), "1\n");
+        write(&s.repo, &format!("{dir}/two"), "2\n");
+    }
+    write(&s.repo, ".gitignore", "cache/\n*.log\n");
+    commit(&s.repo, "c.txt", "c\n");
+    let ws = s.spawn("w");
+    write(&ws, "f/x.log", "x");
+    write(&s.repo, "f/x.log", "x");
+    // What changed just now is not remembered.
+    std::thread::sleep(std::time::Duration::from_millis(3100));
+
+    let trace = s.repo.with_file_name("trace");
+    // How many directories were read to be remembered, if this file system can do that.
+    let look = |dir: &Path, args: &[&str]| -> Option<usize> {
+        let _ = fs::remove_file(&trace);
+        let mut cmd = command(dir, args);
+        let out = cmd.env("FIT_TRACE", &trace).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let trace = fs::read_to_string(&trace).unwrap_or_default();
+        let line = trace.lines().rev();
+        let mut counts = line.filter_map(|l| l.strip_prefix("directories to remember "));
+        counts.next().map(|n| n.parse().unwrap())
+    };
+    let check = |dir: &Path| {
+        let expected = git(dir, &["ls-files", "-co", "--exclude-standard"]);
+        let mut expected: Vec<&str> = expected.lines().collect();
+        expected.retain(|file| fs::symlink_metadata(dir.join(file)).is_ok());
+        expected.sort();
+        assert_eq!(fit(dir, &["files"])["files"], json!(expected));
+        let text = command(dir, &["files"]).output().unwrap().stdout;
+        assert_eq!(
+            String::from_utf8(text).unwrap().trim_end(),
+            expected.join("\n")
+        );
+    };
+    for dir in [&ws, &s.repo] {
+        check(dir);
+        look(dir, &["status"]);
+        assert_eq!(look(dir, &["files"]).unwrap_or(0), 0);
+        assert_eq!(look(dir, &["status"]).unwrap_or(0), 0);
+
+        write(dir, "d/e/new", "n");
+        check(dir);
+        fs::remove_file(dir.join("d/two")).unwrap();
+        check(dir);
+        fs::rename(dir.join("f/one"), dir.join("f/three")).unwrap();
+        check(dir);
+        // Its directory has not changed, but the rules have.
+        write(dir, ".gitignore", "cache/\n");
+        check(dir);
+        assert!(fit(dir, &["files"])["files"].to_string().contains("x.log"));
+        fs::remove_dir_all(dir.join("d/e")).unwrap();
+        write(dir, "d/e", "a file now");
+        check(dir);
+        // An edit changes no name, and is still seen.
+        write(dir, "c.txt", "edited\n");
+        let status = fit(dir, &["status"]);
+        let changes = status["changes"].as_array().unwrap();
+        let edited = json!({ "path": "c.txt", "status": "modified" });
+        assert!(changes.contains(&edited), "{status}");
+    }
+}

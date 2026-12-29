@@ -1,8 +1,9 @@
 //! macOS and Linux.
 
+use super::Facts;
 use crate::store::Repository;
 use std::borrow::Cow;
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -40,6 +41,92 @@ pub fn has_links(_: &Repository) -> bool {
 
 pub fn symlink(target: &[u8], link: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(OsStr::from_bytes(target), link)
+}
+
+/// Whether this is a file system on this computer that is known to give a directory a new time
+/// whenever a name in it comes or goes. Those on a network can be late with it, or leave it out.
+#[cfg(target_os = "linux")]
+pub fn keeps_times(top: &Path) -> bool {
+    // As in linux/magic.h: ext2 to ext4, XFS, Btrfs, tmpfs, overlayfs, F2FS, and ZFS.
+    const KNOWN: [i128; 7] = [
+        0xef53,
+        0x5846_5342,
+        0x9123_683e,
+        0x0102_1994,
+        0x794c_7630,
+        0xf2f5_2010,
+        0x2fc1_2fc1,
+    ];
+    file_system(top).is_some_and(|found| KNOWN.contains(&i128::from(found.f_type)))
+}
+
+#[cfg(target_os = "macos")]
+pub fn keeps_times(top: &Path) -> bool {
+    file_system(top).is_some_and(|found| {
+        let name = found.f_fstypename.iter().map(|c| *c as u8);
+        let name: Vec<u8> = name.take_while(|c| *c != 0).collect();
+        name == b"apfs" || name == b"hfs"
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn keeps_times(_: &Path) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn file_system(path: &Path) -> Option<libc::statfs> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut found = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the path ends in a zero byte, and what is found is only used if there is some.
+    unsafe { (libc::statfs(path.as_ptr(), found.as_mut_ptr()) == 0).then(|| found.assume_init()) }
+}
+
+/// A directory whose files are looked at by name.
+pub struct Dir {
+    file: File,
+    /// The name with a zero byte, in the same memory each time.
+    name: Vec<u8>,
+}
+
+impl Dir {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            file: File::open(path)?,
+            name: Vec::new(),
+        })
+    }
+
+    /// About the file itself, if it is a link.
+    pub fn facts(&mut self, name: &[u8]) -> io::Result<Facts> {
+        self.name.clear();
+        self.name.extend(name);
+        self.name.push(0);
+        let name = CStr::from_bytes_with_nul(&self.name).map_err(io::Error::other)?;
+        let mut found = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: the directory is open, the name ends in a zero byte, and what is found is only
+        // used if there is some.
+        let found = unsafe {
+            let at = self.file.as_raw_fd();
+            let how = libc::AT_SYMLINK_NOFOLLOW;
+            if libc::fstatat(at, name.as_ptr(), found.as_mut_ptr(), how) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            found.assume_init()
+        };
+        let kind = found.st_mode & libc::S_IFMT;
+        Ok(Facts {
+            file: kind == libc::S_IFREG,
+            link: kind == libc::S_IFLNK,
+            runs: found.st_mode & 0o100 != 0,
+            ctime: (found.st_ctime as i32, found.st_ctime_nsec as u32),
+            mtime: (found.st_mtime as i32, found.st_mtime_nsec as u32),
+            ino: found.st_ino as u32,
+            uid: found.st_uid,
+            gid: found.st_gid,
+            size: found.st_size as u32,
+        })
+    }
 }
 
 /// Whether something failed only because another program has the file open. That stops nobody here.

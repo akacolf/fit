@@ -11,6 +11,7 @@ use crate::filter;
 use crate::git::{Git, SKIP_WORKTREE, index_entry, raw_repo};
 use crate::hooks;
 use crate::index::IndexFile;
+use crate::listings::{self, Listing, Listings, State};
 use crate::names;
 use crate::sparse::Sparse;
 #[cfg(test)]
@@ -18,7 +19,7 @@ use crate::store::ObjectFormat;
 use crate::store::{
     self, Delta, DiffOptions, Index, IndexEntry, IndexTime, ObjectType, Oid, Repository, Tree,
 };
-use crate::sys::{self, MetadataExt, OsStrExt};
+use crate::sys::{self, Facts, MetadataExt, OsStrExt};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, OpenOptions};
@@ -712,6 +713,15 @@ impl<T> Known<'_, T> {
         let found = self.files.binary_search_by(|(other, _)| (*other).cmp(name));
         found.ok().map(|i| &self.files[i].1)
     }
+
+    /// Stands for all the names, and for which of them have to be directories.
+    fn names(&self, noted: impl Fn(&T) -> Noted) -> u64 {
+        let mut dirs: Vec<&[u8]> = self.dirs.iter().copied().collect();
+        dirs.sort_unstable();
+        let files = self.files.iter();
+        let files = files.map(|(name, file)| (*name, noted(file).mode == MODULE));
+        listings::known(files.chain(dirs.into_iter().map(|dir| (dir, true))))
+    }
 }
 
 /// How closely to look at files.
@@ -754,6 +764,8 @@ struct Seen {
     missing: Vec<Vec<u8>>,
     /// There is something here that only libgit2 can judge.
     unclear: bool,
+    /// What to remember of directories that were read.
+    listings: Vec<(Vec<u8>, Listing)>,
 }
 
 /// Compare one directory with what the index has of it, but not what is in others below.
@@ -763,6 +775,7 @@ fn look_at<T>(
     known: &Known<T>,
     noted: &impl Fn(&T) -> Noted,
     how: Look,
+    listings: Option<&Listings>,
     found: &mut Seen,
 ) -> std::io::Result<()> {
     let at = |name: &[u8]| match dir.is_empty() {
@@ -772,7 +785,32 @@ fn look_at<T>(
     let full = top.join(as_path(dir));
     let mut seen = 0;
     // A link to a directory is no directory of ours.
-    let is_dir = fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir());
+    let meta = fs::symlink_metadata(&full).ok().filter(|m| m.is_dir());
+    let is_dir = meta.is_some();
+    // Its times come before its names: if one is new in between, the next look reads them again.
+    let state = listings.zip(meta.as_ref().map(State::of));
+    let state = state.map(|(listings, state)| (listings, state, known.names(noted)));
+    if let Some((listings, state, names)) = state
+        && let Some(listing) = listings.get(dir, state, names)
+    {
+        if let Look::Closely(stamp) = how {
+            let mut here = sys::Dir::open(&full)?;
+            for (name, file) in &known.files {
+                match here.facts(name) {
+                    Ok(facts) if surely_same(&noted(file), &facts, stamp) => {}
+                    Ok(_) => found.changed.push(at(name)),
+                    // Just now.
+                    Err(e) if e.kind() == ErrorKind::NotFound => found.missing.push(at(name)),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        found.new.extend(listing.others.iter().map(|name| at(name)));
+        return Ok(());
+    }
+    // Whether all is there that the index has, and each a directory if it has to be one.
+    let (mut dirs, mut as_known) = (0, true);
+    let mut others = Vec::new();
     if is_dir {
         for child in fs::read_dir(&full)? {
             let child = child?;
@@ -781,25 +819,27 @@ fn look_at<T>(
                 // Somewhere else than at the top, it makes this another repository.
                 found.unclear |= !dir.is_empty();
             } else if known.dirs.contains(name.as_slice()) {
+                dirs += 1;
                 if !child.file_type()?.is_dir() {
                     found.unclear = true;
                 }
             } else if let Some(file) = known.file(&name) {
                 seen += 1;
                 let noted = noted(file);
+                let right = child.file_type()?.is_dir() == (noted.mode == MODULE);
+                as_known &= right;
                 match how {
                     Look::Closely(stamp) => {
-                        if !surely_same(&noted, &child.metadata()?, stamp) {
+                        if !surely_same(&noted, &Facts::of(&child.metadata()?), stamp) {
                             found.changed.push(at(&name));
                         }
                     }
                     // A directory in the place of a file has names of its own.
-                    Look::ForNames => {
-                        found.unclear |= child.file_type()?.is_dir() != (noted.mode == MODULE);
-                    }
+                    Look::ForNames => found.unclear |= !right,
                 }
             } else {
                 found.new.push(at(&name));
+                others.push(name);
             }
         }
     }
@@ -811,18 +851,29 @@ fn look_at<T>(
             }
         }
     }
+    as_known &= seen == known.files.len() && dirs == known.dirs.len() && !found.unclear;
+    if let Some((listings, state, known)) = state
+        && as_known
+        && listings.holds(state)
+    {
+        let listing = Listing {
+            state,
+            known,
+            others,
+        };
+        found.listings.push((dir.to_vec(), listing));
+    }
     Ok(())
 }
 
 /// Whether a file has all that the index noted about it, and was not written so late that it
 /// may have changed since without that showing.
-fn surely_same(noted: &Noted, meta: &fs::Metadata, stamp: (i32, u32)) -> bool {
+fn surely_same(noted: &Noted, now: &Facts, stamp: (i32, u32)) -> bool {
     let kind = match noted.mode {
-        LINK => meta.is_symlink(),
+        LINK => now.link,
         MODULE => false, // libgit2 looks into it
-        mode => meta.is_file() && sys::runs_as(mode == 0o100755, meta),
+        mode => now.file && (cfg!(windows) || now.runs == (mode == 0o100755)),
     };
-    let now = Noted::of(noted.mode, meta);
     kind && now.mtime == noted.mtime
         && now.ctime == noted.ctime
         && now.ino == noted.ino
@@ -846,16 +897,26 @@ pub fn suspects(repo: &Repository, index: &Index) -> Result<Option<Vec<Vec<u8>>>
     let paths = entries.iter().map(|e| (e.path.as_slice(), e));
     let how = Look::Closely(stamp_of(index));
     let ignored = |path: &Path| Ok(repo.is_path_ignored(path)?);
-    Ok(scan(&top_of(repo)?, paths, |e| Noted::in_entry(e), how, ignored)?.map(Suspects::all))
+    let found = scan(
+        &top_of(repo)?,
+        paths,
+        |e| Noted::in_entry(e),
+        how,
+        None,
+        ignored,
+    )?;
+    Ok(found.map(Suspects::all))
 }
 
 /// `suspects`, for a directory and the files that are known in it. `noted` tells what was noted
-/// about one of them, and is asked on all cores.
+/// about one of them, and is asked on all cores. With `listings`, only directories that changed
+/// since are read; for that, no entry may be absent on purpose.
 pub fn scan<'a, T: Sync>(
     top: &Path,
     entries: impl Iterator<Item = (&'a [u8], T)>,
     noted: impl Fn(&T) -> Noted + Sync,
     how: Look,
+    listings: Option<Listings>,
     ignored: impl Fn(&Path) -> Result<bool>,
 ) -> Result<Option<Suspects>> {
     let mut dirs: Vec<(&[u8], Known<T>)> = vec![(b"", Known::new())];
@@ -895,7 +956,11 @@ pub fn scan<'a, T: Sync>(
         }
     }
 
-    let threads = match count < FEW {
+    // To see that nothing changed in some directories is over before another thread runs.
+    let quick = matches!(how, Look::ForNames)
+        && dirs.len() < 4 * FEW
+        && listings.as_ref().is_some_and(|l| l.len() >= dirs.len());
+    let threads = match count < FEW || quick {
         true => 1,
         false => std::thread::available_parallelism().map_or(1, |n| n.get()),
     };
@@ -909,7 +974,7 @@ pub fn scan<'a, T: Sync>(
                 return Ok(found);
             };
             for (dir, known) in part {
-                look_at(top, dir, known, &noted, how, &mut found)?;
+                look_at(top, dir, known, &noted, how, listings.as_ref(), &mut found)?;
             }
         }
     };
@@ -928,7 +993,7 @@ pub fn scan<'a, T: Sync>(
     };
 
     let mut found = Suspects::default();
-    let (mut new, mut missing) = (Vec::new(), Vec::new());
+    let (mut new, mut missing, mut read) = (Vec::new(), Vec::new(), Vec::new());
     for look in looks {
         if look.unclear {
             return Ok(None);
@@ -936,6 +1001,11 @@ pub fn scan<'a, T: Sync>(
         missing.extend(look.missing);
         found.changed.extend(look.changed);
         new.extend(look.new);
+        read.extend(look.listings);
+    }
+    note(format_args!("directories to remember {}", read.len()));
+    if let Some(listings) = listings {
+        listings.add(read, |dir| places.contains_key(dir));
     }
     if found.changed.len() + new.len() + missing.len() > MANY {
         return Ok(None);
@@ -1339,8 +1409,11 @@ mod tests {
         };
         let look = || {
             let repo = Repository::open(dir).unwrap();
-            let [narrow, everywhere] = crate::inspect::tests::both_ways(&repo);
+            let [narrow, remembered, everywhere] = crate::inspect::tests::all_ways(&repo);
             assert_eq!(narrow, everywhere);
+            assert_eq!(remembered, everywhere);
+            // So that what changes next has another time than what was seen now.
+            std::thread::sleep(std::time::Duration::from_millis(15));
             let index = index_of(&repo).unwrap();
             let places = suspects(&repo, &index).unwrap();
             let few = differences(&repo, &index, places.as_deref(), false).unwrap();

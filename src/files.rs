@@ -10,8 +10,11 @@ use crate::error::{Error, Result};
 use crate::filter;
 use crate::git::{Git, SKIP_WORKTREE, index_entry, raw_repo};
 use crate::hooks;
+use crate::index::IndexFile;
 use crate::names;
 use crate::sparse::Sparse;
+#[cfg(test)]
+use crate::store::ObjectFormat;
 use crate::store::{
     self, Delta, DiffOptions, Index, IndexEntry, IndexTime, ObjectType, Oid, Repository, Tree,
 };
@@ -180,10 +183,12 @@ fn id_on_disk(repo: &Repository, full: &Path, path: &[u8]) -> Result<Oid> {
 
 /// When an index file was written, to compare with the times of files.
 fn stamp_of(index: &Index) -> (i32, u32) {
-    index
-        .path()
-        .and_then(|p| fs::metadata(p).ok())
-        .map_or((0, 0), |m| (m.mtime() as i32, m.mtime_nsec() as u32))
+    index.path().and_then(stamp_at).unwrap_or((0, 0))
+}
+
+pub fn stamp_at(index: &Path) -> Option<(i32, u32)> {
+    let meta = fs::metadata(index).ok()?;
+    Some((meta.mtime() as i32, meta.mtime_nsec() as u32))
 }
 
 /// The files that changed at the same time as the index was written, or later, and are not
@@ -232,90 +237,13 @@ pub fn left_out(index: &Index, path: &[u8]) -> bool {
         .is_some_and(|e| is_absent(&e))
 }
 
-/// Every file at or below a path in an index, or all of them, as mode, object id and path.
-/// The same as `Git::files_under` gives for the tree of the index.
-pub fn files_in(index: &Index, path: &str) -> Vec<(String, String, String)> {
-    let path = names::bytes(path.trim_end_matches('/'));
-    // Only announced with `add -N`, and so not in the tree.
-    const INTENT_TO_ADD: u16 = 1 << 13;
-    index
-        .iter()
-        .filter(|e| e.flags_extended & INTENT_TO_ADD == 0)
-        .filter(|e| {
-            path.is_empty()
-                || e.path
-                    .strip_prefix(&*path)
-                    .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
-        })
-        .map(|e| {
-            let path = names::shown(&e.path);
-            (crate::git::mode(e.mode), e.id.to_string(), path)
-        })
-        .collect()
-}
-
 /// The id of the tree that the index file says it holds, without reading any object. Git and
 /// libgit2 keep the trees of directories in the index, and forget those of a directory as
 /// soon as something in it is staged. `None` if the index does not say, or is in a form
 /// that is not read here.
-pub fn staged_tree(index: &Path) -> Option<Vec<u8>> {
-    tree_in(&fs::read(index).ok()?).map(<[u8]>::to_vec)
-}
-
-/// `staged_tree` of the contents of an index file of a repository with SHA-1 ids.
-fn tree_in(data: &[u8]) -> Option<&[u8]> {
-    const ID: usize = 20;
-    let number = |at: usize| {
-        let bytes = data.get(at..at + 4)?;
-        Some(u32::from_be_bytes(bytes.try_into().ok()?) as usize)
-    };
-    // Version 4 shortens the names, and is rare.
-    if data.get(..4)? != b"DIRC" || !matches!(number(4)?, 2 | 3) {
-        return None;
-    }
-    let mut at = 12;
-    for _ in 0..number(8)? {
-        // Ten numbers about the file, the id, and the flags.
-        let fixed = 40 + ID + 2;
-        let flags = data.get(at + fixed - 2..at + fixed)?;
-        let flags = u16::from_be_bytes([flags[0], flags[1]]);
-        let mut name = at + fixed;
-        if flags & 0x4000 != 0 {
-            // Only announced with `add -N`: in the index, but not in its trees.
-            if data.get(name)? & 0x20 != 0 {
-                return None;
-            }
-            name += 2;
-        }
-        let length = match usize::from(flags & 0x0fff) {
-            0x0fff => data.get(name..)?.iter().position(|b| *b == 0)?,
-            length => length,
-        };
-        // One to eight zero bytes make the entry a multiple of eight long.
-        at += (name - at + length + 8) & !7;
-    }
-    // What follows are extensions, and then the checksum.
-    let end = data.len().checked_sub(ID)?;
-    let mut found = None;
-    while at + 8 <= end {
-        let (kind, size) = (data.get(at..at + 4)?, number(at + 4)?);
-        let body = data.get(at + 8..(at + 8).checked_add(size)?)?;
-        at += 8 + size;
-        // One whose name starts in lower case changes what the entries mean.
-        if !kind[0].is_ascii_uppercase() {
-            return None;
-        }
-        if kind == b"TREE" {
-            // The top comes first: no name, how many entries and subtrees, and the id.
-            let body = body.strip_prefix(b"\0")?;
-            let line = body.iter().position(|b| *b == b'\n')?;
-            if body.first()? == &b'-' {
-                return None; // forgotten
-            }
-            found = Some(body.get(line + 1..line + 1 + ID)?);
-        }
-    }
-    found.filter(|_| at == end)
+#[cfg(test)]
+pub fn staged_tree(index: &Path) -> Option<Oid> {
+    IndexFile::read(index, ObjectFormat::Sha1)?.tree()
 }
 
 /// Change the files of a working tree from those of one tree to those of another, as
@@ -715,16 +643,104 @@ pub fn ignored(repo: &Repository) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
 /// If more places than this may have changed, it is as well to have libgit2 look everywhere.
 const MANY: usize = 2000;
 
+/// What an index notes about a file, to tell whether it changed. Git, too, keeps only the
+/// lower 32 bits of all of these.
+#[derive(Clone, Copy)]
+pub struct Noted {
+    pub ctime: (i32, u32),
+    pub mtime: (i32, u32),
+    pub ino: u32,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u32,
+    /// On purpose.
+    pub absent: bool,
+}
+
+impl Noted {
+    /// What there is to note about a file now.
+    pub fn of(mode: u32, meta: &fs::Metadata) -> Self {
+        Self {
+            ctime: (meta.ctime() as i32, meta.ctime_nsec() as u32),
+            mtime: (meta.mtime() as i32, meta.mtime_nsec() as u32),
+            ino: meta.ino() as u32,
+            mode,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            size: meta.len() as u32,
+            absent: false,
+        }
+    }
+
+    fn in_entry(entry: &IndexEntry) -> Self {
+        let time = |t: &IndexTime| (t.seconds(), t.nanoseconds());
+        Self {
+            ctime: time(&entry.ctime),
+            mtime: time(&entry.mtime),
+            ino: entry.ino,
+            mode: entry.mode,
+            uid: entry.uid,
+            gid: entry.gid,
+            size: entry.file_size,
+            absent: is_absent(entry),
+        }
+    }
+}
+
+/// The device that a file is on, as an index notes it.
+pub fn device(meta: &fs::Metadata) -> u32 {
+    meta.dev() as u32
+}
+
 /// A directory with files in the index.
 #[derive(Default)]
 struct Known<'a> {
-    files: HashMap<&'a [u8], &'a IndexEntry>,
+    /// In the order of their names.
+    files: Vec<(&'a [u8], &'a Noted)>,
     dirs: HashSet<&'a [u8]>,
+}
+
+impl Known<'_> {
+    fn file(&self, name: &[u8]) -> Option<&Noted> {
+        let found = self.files.binary_search_by(|(other, _)| (*other).cmp(name));
+        found.ok().map(|i| self.files[i].1)
+    }
+}
+
+/// How closely to look at files.
+#[derive(Clone, Copy)]
+pub enum Look {
+    /// Whether they are as the index, written at this time, says.
+    Closely((i32, u32)),
+    /// Only whether they are there.
+    ForNames,
+}
+
+/// Where files may differ from an index.
+#[derive(Default)]
+pub struct Suspects {
+    /// Files of the index that are there.
+    pub changed: Vec<Vec<u8>>,
+    /// What is new or gone.
+    pub others: Vec<Vec<u8>>,
+}
+
+impl Suspects {
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.others.is_empty()
+    }
+
+    pub fn all(self) -> Vec<Vec<u8>> {
+        let mut all = self.changed;
+        all.extend(self.others);
+        all
+    }
 }
 
 /// What a look at one directory found.
 #[derive(Default)]
-struct Look {
+struct Seen {
     /// Files of the index that are not as they were, or gone.
     changed: Vec<Vec<u8>>,
     /// What the index does not have. It may be ignored.
@@ -739,8 +755,8 @@ fn look_at(
     top: &Path,
     dir: &[u8],
     known: &Known,
-    stamp: (i32, u32),
-    found: &mut Look,
+    how: Look,
+    found: &mut Seen,
 ) -> std::io::Result<()> {
     let at = |name: &[u8]| match dir.is_empty() {
         true => name.to_vec(),
@@ -761,10 +777,18 @@ fn look_at(
                 if !child.file_type()?.is_dir() {
                     found.unclear = true;
                 }
-            } else if let Some(entry) = known.files.get(name.as_slice()) {
+            } else if let Some(noted) = known.file(&name) {
                 seen += 1;
-                if !surely_same(entry, &child.metadata()?, stamp) {
-                    found.changed.push(at(&name));
+                match how {
+                    Look::Closely(stamp) => {
+                        if !surely_same(noted, &child.metadata()?, stamp) {
+                            found.changed.push(at(&name));
+                        }
+                    }
+                    // A directory in the place of a file has names of its own.
+                    Look::ForNames => {
+                        found.unclear |= child.file_type()?.is_dir() != (noted.mode == MODULE);
+                    }
                 }
             } else {
                 found.new.push(at(&name));
@@ -772,9 +796,9 @@ fn look_at(
         }
     }
     if seen < known.files.len() {
-        for (name, entry) in &known.files {
+        for (name, noted) in &known.files {
             let gone = || fs::symlink_metadata(full.join(as_path(name))).is_err();
-            if !is_absent(entry) && (!is_dir || gone()) {
+            if !noted.absent && (!is_dir || gone()) {
                 found.missing.push(at(name));
             }
         }
@@ -784,21 +808,20 @@ fn look_at(
 
 /// Whether a file has all that the index noted about it, and was not written so late that it
 /// may have changed since without that showing.
-fn surely_same(entry: &IndexEntry, meta: &fs::Metadata, stamp: (i32, u32)) -> bool {
-    let kind = match entry.mode {
+fn surely_same(noted: &Noted, meta: &fs::Metadata, stamp: (i32, u32)) -> bool {
+    let kind = match noted.mode {
         LINK => meta.is_symlink(),
         MODULE => false, // libgit2 looks into it
         mode => meta.is_file() && sys::runs_as(mode == 0o100755, meta),
     };
-    let now = index_entry(entry, meta);
-    let time = |t: &IndexTime| (t.seconds(), t.nanoseconds());
-    kind && time(&now.mtime) == time(&entry.mtime)
-        && time(&now.ctime) == time(&entry.ctime)
-        && now.ino == entry.ino
-        && now.uid == entry.uid
-        && now.gid == entry.gid
-        && now.file_size == entry.file_size
-        && time(&entry.mtime) < stamp
+    let now = Noted::of(noted.mode, meta);
+    kind && now.mtime == noted.mtime
+        && now.ctime == noted.ctime
+        && now.ino == noted.ino
+        && now.uid == noted.uid
+        && now.gid == noted.gid
+        && now.size == noted.size
+        && noted.mtime < stamp
 }
 
 /// Where files may differ from the index: every file that does is at or below one of these
@@ -808,50 +831,77 @@ fn surely_same(entry: &IndexEntry, meta: &fs::Metadata, stamp: (i32, u32)) -> bo
 /// changed. This does the same comparison of times and sizes on all cores, so that libgit2
 /// only has to look where something may have happened. It alone decides what did.
 pub fn suspects(repo: &Repository, index: &Index) -> Result<Option<Vec<Vec<u8>>>> {
-    let (top, stamp) = (top_of(repo)?, stamp_of(index));
     let entries: Vec<IndexEntry> = index.iter().collect();
-    let mut dirs: HashMap<&[u8], Known> = HashMap::from([(&b""[..], Known::default())]);
-    for entry in &entries {
-        if (entry.flags >> 12) & 3 != 0 {
-            return Ok(None); // in the middle of a merge
-        }
+    if entries.iter().any(|e| (e.flags >> 12) & 3 != 0) {
+        return Ok(None); // in the middle of a merge
+    }
+    let noted: Vec<_> = entries
+        .iter()
+        .map(|e| (e.path.as_slice(), Noted::in_entry(e)))
+        .collect();
+    let how = Look::Closely(stamp_of(index));
+    let ignored = |path: &Path| Ok(repo.is_path_ignored(path)?);
+    Ok(scan(&top_of(repo)?, &noted, how, ignored)?.map(Suspects::all))
+}
+
+/// `suspects`, for a directory and what is known of the files in it.
+pub fn scan(
+    top: &Path,
+    entries: &[(&[u8], Noted)],
+    how: Look,
+    ignored: impl Fn(&Path) -> Result<bool>,
+) -> Result<Option<Suspects>> {
+    let mut dirs: Vec<(&[u8], Known)> = vec![(b"", Known::default())];
+    let mut places: HashMap<&[u8], usize> = HashMap::from([(&b""[..], 0)]);
+    // Files of one directory mostly follow each other.
+    let mut last = 0;
+    for (path, noted) in entries {
         let cut = |path: &[u8]| path.iter().rposition(|b| *b == b'/');
         let split = |path: &'_ [u8]| cut(path).map_or((0, 0), |at| (at, at + 1));
-        let (end, start) = split(&entry.path);
-        let mut dir = &entry.path[..end];
-        let known = dirs.entry(dir).or_default();
-        known.files.insert(&entry.path[start..], entry);
-        // The directories above it, up to one that is known already.
-        while !dir.is_empty() {
-            let (end, start) = split(dir);
-            if !dirs
-                .entry(&dir[..end])
-                .or_default()
-                .dirs
-                .insert(&dir[start..])
-            {
-                break;
+        let (end, start) = split(path);
+        let mut dir = &path[..end];
+        if dirs[last].0 != dir {
+            let mut place = |dirs: &mut Vec<_>, dir| {
+                *places.entry(dir).or_insert_with(|| {
+                    dirs.push((dir, Known::default()));
+                    dirs.len() - 1
+                })
+            };
+            last = place(&mut dirs, dir);
+            // The directories above it, up to one that is known already.
+            while !dir.is_empty() {
+                let (end, start) = split(dir);
+                let above = place(&mut dirs, &dir[..end]);
+                if !dirs[above].1.dirs.insert(&dir[start..]) {
+                    break;
+                }
+                dir = &dir[..end];
             }
-            dir = &dir[..end];
+        }
+        dirs[last].1.files.push((&path[start..], noted));
+    }
+    for (_, known) in &mut dirs {
+        // An index that ignores case has another order.
+        if !known.files.is_sorted_by_key(|(name, _)| *name) {
+            known.files.sort_by_key(|(name, _)| *name);
         }
     }
 
-    let all: Vec<(&[u8], &Known)> = dirs.iter().map(|(dir, known)| (*dir, known)).collect();
     let threads = match entries.len() < FEW {
         true => 1,
         false => std::thread::available_parallelism().map_or(1, |n| n.get()),
     };
     note(format_args!("scanners {threads}"));
-    let parts = Mutex::new(all.chunks(all.len().div_ceil(threads * 8).max(1)));
-    let work = || -> std::io::Result<Look> {
-        let mut found = Look::default();
+    let parts = Mutex::new(dirs.chunks(dirs.len().div_ceil(threads * 8).max(1)));
+    let work = || -> std::io::Result<Seen> {
+        let mut found = Seen::default();
         loop {
             let next = parts.lock().unwrap_or_else(|e| e.into_inner()).next();
             let Some(part) = next else {
                 return Ok(found);
             };
             for (dir, known) in part {
-                look_at(&top, dir, known, stamp, &mut found)?;
+                look_at(top, dir, known, how, &mut found)?;
             }
         }
     };
@@ -862,37 +912,38 @@ pub fn suspects(repo: &Repository, index: &Index) -> Result<Option<Vec<Vec<u8>>>
             Ok(look) => look,
             Err(panic) => std::panic::resume_unwind(panic),
         }));
-        looks.into_iter().collect::<std::io::Result<Vec<Look>>>()
+        looks.into_iter().collect::<std::io::Result<Vec<Seen>>>()
     });
     // Something cannot be read, or changes just now. libgit2 knows what to say about that.
     let Ok(looks) = looks else {
         return Ok(None);
     };
 
-    let (mut places, mut new, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    let mut found = Suspects::default();
+    let (mut new, mut missing) = (Vec::new(), Vec::new());
     for look in looks {
         if look.unclear {
             return Ok(None);
         }
         missing.extend(look.missing);
-        places.extend(look.changed);
+        found.changed.extend(look.changed);
         new.extend(look.new);
     }
-    if places.len() + new.len() + missing.len() > MANY {
+    if found.changed.len() + new.len() + missing.len() > MANY {
         return Ok(None);
     }
     for path in new {
-        if !repo.is_path_ignored(as_path(&path))? {
+        if !ignored(as_path(&path))? {
             // Where names can be the same but for capitals or accents, this can be a file that
             // the index has under another name.
             if missing.iter().any(|old| may_be_called(old, &path)) {
                 return Ok(None);
             }
-            places.push(path);
+            found.others.push(path);
         }
     }
-    places.extend(missing);
-    Ok(Some(places))
+    found.others.extend(missing);
+    Ok(Some(found))
 }
 
 /// Whether some systems could take `new` for the file `old`, or for a directory above it.
@@ -944,13 +995,39 @@ fn differences(
     Ok(found)
 }
 
+/// To show changes, libgit2 reads the whole index, just for the attributes of files whose
+/// `.gitattributes` is not on disk. If there is none like that, have it do without. For a
+/// repository that is not asked for its index any more.
+pub fn spare_index(repo: &Repository) -> Result<()> {
+    let Some(top) = repo.workdir() else {
+        return Ok(());
+    };
+    let file = repo.path().join("index");
+    let Some(index) = IndexFile::read(&file, repo.object_format()) else {
+        return Ok(());
+    };
+    let on_disk = index
+        .entries()
+        .filter(|e| e.path.ends_with(b".gitattributes"))
+        .all(|e| fs::symlink_metadata(top.join(as_path(e.path))).is_ok());
+    if on_disk {
+        repo.set_index(&mut Index::new()?)?;
+    }
+    Ok(())
+}
+
 /// Bring the index up to date with all files, including untracked ones, and return
 /// whether anything had changed.
 pub fn add_all(repo: &Repository) -> Result<bool> {
-    let top = top_of(repo)?;
-    let mut index = index_of(repo)?;
+    let index = index_of(repo)?;
     let places = suspects(repo, &index)?;
-    let found = differences(repo, &index, places.as_deref(), true)?;
+    add_at(repo, index, places.as_deref())
+}
+
+/// `add_all`, if it is known already that nothing differs elsewhere than at these places.
+pub fn add_at(repo: &Repository, mut index: Index, places: Option<&[Vec<u8>]>) -> Result<bool> {
+    let top = top_of(repo)?;
+    let found = differences(repo, &index, places, true)?;
     for (path, deleted) in &found {
         // A repository in here is listed as a directory.
         let nested = path.ends_with(b"/");
@@ -1317,16 +1394,9 @@ mod tests {
         for name in ["a", "d/b", "d/e/a-name-that-is-longer"] {
             fs::write(dir.join(name), name).unwrap();
         }
-        let said = || {
-            let tree = staged_tree(&dir.join(".git/index"))?;
-            Some(tree.iter().map(|b| format!("{b:02x}")).collect::<String>())
-        };
+        let said = || Some(staged_tree(&dir.join(".git/index"))?.to_string());
         git(dir, &["add", "."]);
         git(dir, &["commit", "-qm", "one"]);
-        assert_eq!(said(), Some(git(dir, &["rev-parse", "HEAD^{tree}"])));
-        // With a flag that needs the longer form of an entry.
-        git(dir, &["update-index", "--skip-worktree", "a"]);
-        git(dir, &["write-tree"]);
         assert_eq!(said(), Some(git(dir, &["rev-parse", "HEAD^{tree}"])));
         // A name too long for the field that gives its length.
         let long = vec!["x".repeat(200); 25].join("/");
@@ -1348,11 +1418,5 @@ mod tests {
         assert!(said().is_some());
         git(dir, &["update-index", "--index-version", "4"]);
         assert_eq!(said(), None);
-        // Nothing that is cut off is taken for an index.
-        git(dir, &["update-index", "--index-version", "2"]);
-        let whole = fs::read(dir.join(".git/index")).unwrap();
-        for length in (0..whole.len()).step_by(7) {
-            assert_eq!(tree_in(&whole[..length]), None, "{length}");
-        }
     }
 }

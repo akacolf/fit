@@ -2,11 +2,12 @@
 
 use crate::commands::{Report, in_parallel, report};
 use crate::error::{Error, Result};
-use crate::files;
-use crate::git::is_binary;
+use crate::git::{is_binary, oid};
 use crate::history::Pattern;
+use crate::index::IndexFile;
 use crate::names;
 use crate::repo::Repo;
+use crate::store::Oid;
 use serde_json::{Value, json};
 use std::fs;
 
@@ -18,8 +19,8 @@ const WIDTH: usize = 400;
 struct Found {
     /// Where the files are on disk, unless they are those of a commit.
     top: Option<std::path::PathBuf>,
-    /// Id and path.
-    files: Vec<(String, String)>,
+    /// Id and path. Of files on disk, the id can be that of an older version.
+    files: Vec<(Oid, String)>,
 }
 
 /// The files at `paths`: those here that are not ignored, or those of a commit.
@@ -38,10 +39,17 @@ fn find(repo: &Repo, at: Option<&str>, paths: &[String]) -> Result<Found> {
             match ws {
                 Some(ws) => {
                     let _lock = repo.lock(&ws.name)?;
-                    let (id, snapshot) = repo.snapshot_index(&ws)?;
-                    index = Some(snapshot);
                     top = Some(repo.cwd_top.clone());
-                    id
+                    // Only their names matter, so look at their times only if there are others.
+                    index = repo.names_in(&ws)?;
+                    match index.as_ref().and_then(IndexFile::tree) {
+                        Some(tree) => tree.to_string(),
+                        None => {
+                            let tree = repo.snapshot(&ws)?;
+                            index = repo.saved_index(&ws);
+                            tree
+                        }
+                    }
                 }
                 None => here.commit_id("HEAD")?,
             }
@@ -59,22 +67,35 @@ fn find(repo: &Repo, at: Option<&str>, paths: &[String]) -> Result<Found> {
             "." => "",
             path => path,
         };
-        let mut below = index
-            .as_ref()
-            .map_or_else(Vec::new, |index| files::files_in(index, path));
+        let before = files.len();
+        if let Some(index) = &index {
+            let wanted = names::bytes(path);
+            let below = |path: &[u8]| {
+                let rest = path.strip_prefix(&*wanted);
+                wanted.is_empty() || rest.is_some_and(|r| r.is_empty() || r[0] == b'/')
+            };
+            for entry in index.entries().filter(|e| below(e.path)) {
+                // What is in a submodule is not here.
+                if entry.mode != 0o160000 {
+                    files.push((entry.id()?, names::shown(entry.path)));
+                }
+            }
+        }
         // Without an index, or if it has nothing there, the tree says what to answer.
-        if below.is_empty() {
-            below = here.files_under(&tree, path)?;
+        if files.len() == before {
+            let below = here.files_under(&tree, path)?;
+            if below.is_empty() && !path.is_empty() {
+                return Err(Error::new(
+                    "unknown_file",
+                    format!("there is nothing at {path}"),
+                ));
+            }
+            for (mode, id, path) in below {
+                if mode != "160000" {
+                    files.push((oid(&id)?, path));
+                }
+            }
         }
-        if below.is_empty() && !path.is_empty() {
-            return Err(Error::new(
-                "unknown_file",
-                format!("there is nothing at {path}"),
-            ));
-        }
-        // What is in a submodule is not here.
-        let below = below.into_iter().filter(|(mode, ..)| mode != "160000");
-        files.extend(below.map(|(_, id, path)| (id, path)));
     }
     files.sort_by(|a, b| a.1.cmp(&b.1));
     files.dedup();
@@ -84,7 +105,8 @@ fn find(repo: &Repo, at: Option<&str>, paths: &[String]) -> Result<Found> {
 pub fn files(repo: &Repo, at: Option<&str>, paths: &[String]) -> Result<Report> {
     let found = find(repo, at, paths)?;
     let names: Vec<String> = found.files.into_iter().map(|(_, path)| path).collect();
-    report(json!({ "files": names }), names.join("\n"))
+    let text = names.join("\n");
+    report(json!({ "files": Value::from(names) }), text)
 }
 
 pub struct Grep {
@@ -160,20 +182,18 @@ pub fn grep(repo: &Repo, args: Grep) -> Result<Report> {
     // Not once for each file, but before any is read: it may be wrong.
     Pattern::extended(&args.pattern, args.ignore_case)?;
     let found = find(repo, args.at.as_deref(), &args.paths)?;
-    let parts: Vec<&[(String, String)]> = found.files.chunks(64).collect();
+    let parts: Vec<&[(Oid, String)]> = found.files.chunks(64).collect();
     let all = in_parallel(&parts, |part| {
         let pattern = Pattern::extended(&args.pattern, args.ignore_case)?;
         let mut all = Vec::new();
         for (id, path) in *part {
             let content = match &found.top {
                 // Absent on purpose, or a link to nowhere: then take what is saved.
-                Some(top) => {
-                    fs::read(top.join(names::path(path))).or_else(|_| repo.git.blob(id))?
-                }
-                None => repo.git.blob(id)?,
+                Some(top) => fs::read(top.join(names::path(path)))
+                    .or_else(|_| repo.git.blob(&id.to_string()))?,
+                None => repo.git.blob(&id.to_string())?,
             };
-            if is_binary(&content) || !Pattern::may_match(&args.pattern, args.ignore_case, &content)
-            {
+            if !pattern.may_match(&content) || is_binary(&content) {
                 continue;
             }
             let hits = hits_in(path, &content, &pattern, &args);

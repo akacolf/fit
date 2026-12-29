@@ -5,9 +5,11 @@
 //! for a workspace's base commit; the state file only holds fixed facts.
 
 use crate::access;
-use crate::crash::step;
+use crate::crash::{note, step};
 use crate::error::{Error, Result};
+use crate::files::Look;
 use crate::git::{By, CHECKPOINT_PREFIX, Expect, Git, Merge, SKIP_WORKTREE, oid, tree_at};
+use crate::index::IndexFile;
 use crate::names;
 use crate::store;
 use crate::sys::OsStrExt;
@@ -761,12 +763,6 @@ impl Repo {
 
     /// Record the workspace's files, including untracked ones, as a git tree.
     pub fn snapshot(&self, ws: &Workspace) -> Result<String> {
-        Ok(self.snapshot_index(ws)?.0)
-    }
-
-    /// `snapshot`, along with the index that holds the files of that tree. Going through it
-    /// is much faster than reading the tree again.
-    pub fn snapshot_index(&self, ws: &Workspace) -> Result<(String, store::Index)> {
         if !ws.path.exists() {
             return Err(Error::new(
                 "workspace_missing",
@@ -778,12 +774,40 @@ impl Repo {
                 ),
             ));
         }
+        let mut places = None;
+        if let Some(mut index) = self.saved_index(ws)
+            && let Some(old) = index.tree()
+        {
+            let look = Look::Closely(index.stamp);
+            places = files::scan(&ws.path, &index.noted(), look, |p| self.ignores(ws, p))?;
+            if let Some(places) = &places {
+                if places.is_empty() {
+                    return Ok(old.to_string());
+                }
+                // Most of the time, someone only edited some files that are known.
+                if places.others.is_empty() {
+                    // Holds the lock, and removes what someone who was killed left behind.
+                    let _lock = self.ws_git(ws)?;
+                    let repo = Git::at(&ws.path).open()?;
+                    if let Some(tree) = index.take_in(&repo, &ws.path, &places.changed)? {
+                        index.write(&self.index_file(&ws.name))?;
+                        fs::write(self.stored_file(&ws.name), self.index_stamp(&ws.name))?;
+                        note("noted edits");
+                        return Ok(tree.to_string());
+                    }
+                }
+            }
+        }
+
         let git = self.ws_git(ws)?;
         if !ws.only.is_empty() {
             self.follow_sparse(ws, &git)?;
         }
         let repo = git.open()?;
-        let changed = files::add_all(&repo)?;
+        let changed = match places {
+            Some(places) => files::add_at(&repo, repo.index()?, Some(&places.all()))?,
+            None => files::add_all(&repo)?,
+        };
         let mut index = repo.index()?;
         let tree = index.write_tree_to(&repo)?;
         // The index then holds the trees of its directories, so that the next save need not
@@ -793,7 +817,38 @@ impl Repo {
             index.write()?;
             fs::write(stored, self.index_stamp(&ws.name))?;
         }
-        Ok((tree.to_string(), index))
+        Ok(tree.to_string())
+    }
+
+    /// The private index as the last snapshot left it, unless there is something about it that
+    /// only libgit2 can read.
+    pub fn saved_index(&self, ws: &Workspace) -> Option<IndexFile> {
+        let saved = fs::read_to_string(self.stored_file(&ws.name)).ok()?;
+        if !ws.only.is_empty() || saved != self.index_stamp(&ws.name) {
+            return None;
+        }
+        let format = self.git.with(|r| Ok(r.object_format())).ok()?;
+        IndexFile::read(&self.index_file(&ws.name), format)
+    }
+
+    fn ignores(&self, ws: &Workspace, path: &Path) -> Result<bool> {
+        let git = if ws.path == self.cwd_top {
+            self.git_here()
+        } else {
+            &Git::at(&ws.path)
+        };
+        git.with(|r| Ok(r.is_path_ignored(path)?))
+    }
+
+    /// An index with the names of all files of a workspace that are not ignored. What it says
+    /// about their contents can be old. `None` if only a snapshot can tell.
+    pub fn names_in(&self, ws: &Workspace) -> Result<Option<IndexFile>> {
+        let Some(index) = self.saved_index(ws) else {
+            return Ok(None);
+        };
+        let ignored = |path: &Path| self.ignores(ws, path);
+        let found = files::scan(&ws.path, &index.noted(), Look::ForNames, ignored)?;
+        Ok(found.is_some_and(|found| found.is_empty()).then_some(index))
     }
 
     /// A copy of the private index, for hooks to look at and change. It holds what the last

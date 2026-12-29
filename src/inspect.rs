@@ -7,6 +7,7 @@ use crate::files;
 use crate::git::{Git, letters, patch};
 use crate::habits::not_a_commit;
 use crate::history;
+use crate::index::IndexFile;
 use crate::limit;
 use crate::names;
 use crate::remote::{branch_or_default, distance};
@@ -182,24 +183,32 @@ fn who_is_here(repo: &Repo) -> Result<(Vec<Value>, String)> {
 
 /// The files that differ from the newest commit, each with a letter for how.
 fn uncommitted(r: &store::Repository) -> Result<Vec<(String, String)>> {
-    let index = files::index_of(r)?;
+    let file = r.path().join("index");
     // To compare the index with the newest commit, libgit2 reads every directory of it. If
     // the index itself says that it holds the very tree of that commit, leave that out.
     let clean_index = || {
-        let tree = r.head().and_then(|head| head.peel_to_tree());
-        tree.is_ok_and(|tree| {
-            files::staged_tree(&r.path().join("index")).is_some_and(|id| id == tree.id().as_bytes())
-        })
+        let tree = r.head().and_then(|head| head.peel_to_tree()).ok()?;
+        let index = IndexFile::read(&file, r.object_format())?;
+        (index.tree() == Some(tree.id())).then_some(index)
     };
-    if clean_index() {
+    if let (Some(index), Some(top)) = (clean_index(), r.workdir()) {
         // Then only the files can differ, and libgit2 has to look at just those that may.
-        let places = files::suspects(r, &index)?;
-        let found = states(r, &index, store::StatusShow::Workdir, places.as_deref())?;
+        let how = files::Look::Closely(index.stamp);
+        let ignored = |path: &Path| Ok(r.is_path_ignored(path)?);
+        let places = files::scan(top, &index.noted(), how, ignored)?.map(files::Suspects::all);
+        let found = match &places {
+            Some(places) if places.is_empty() => Vec::new(),
+            _ => {
+                let index = files::index_of(r)?;
+                states(r, &index, store::StatusShow::Workdir, places.as_deref())?
+            }
+        };
         // Someone may have staged something in the meantime.
-        if clean_index() {
+        if clean_index().is_some() {
             return Ok(found);
         }
     }
+    let index = files::index_of(r)?;
     states(r, &index, store::StatusShow::IndexAndWorkdir, None)
 }
 
@@ -729,6 +738,7 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
         _ => {}
     }
     let ends = (base.as_str(), new.as_str());
+    repo.git.with(files::spare_index)?;
     let files = repo
         .git
         .compare(ends.0, ends.1, &args.paths, false, letters)?;

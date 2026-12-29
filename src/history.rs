@@ -3,6 +3,7 @@
 use crate::error::{Error, Result};
 use crate::git::{oid, pathspecs};
 use crate::names;
+use crate::needles::needles;
 use crate::store::{self, Commit, DiffOptions, Oid, Repository, Tree};
 use crate::sys;
 use std::cmp::Reverse;
@@ -187,7 +188,11 @@ pub fn describe(repo: &Repository, id: &str) -> Result<serde_json::Value> {
 }
 
 /// A regular expression as `grep` and git take them.
-pub struct Pattern(sys::Regex);
+pub struct Pattern {
+    regex: sys::Regex,
+    /// A line has to have one of these to match, unless there are none.
+    needles: Vec<Vec<u8>>,
+}
 
 impl Pattern {
     pub fn new(text: &str) -> Result<Self> {
@@ -196,7 +201,17 @@ impl Pattern {
 
     /// As `grep -E` takes them, where `|`, `+` and `()` need no backslash.
     pub fn extended(text: &str, ignore_case: bool) -> Result<Self> {
-        Self::compile(text, true, ignore_case)
+        let mut pattern = Self::compile(text, true, ignore_case)?;
+        if !ignore_case {
+            pattern.needles = needles(text).unwrap_or_default();
+        }
+        Ok(pattern)
+    }
+
+    /// `extended`, but every line is left to the regular expression.
+    #[cfg(test)]
+    pub fn without_needles(text: &str) -> Result<Self> {
+        Self::compile(text, true, false)
     }
 
     fn compile(text: &str, extended: bool, ignore_case: bool) -> Result<Self> {
@@ -206,23 +221,22 @@ impl Pattern {
         }
         let regex = sys::Regex::new(text, extended, ignore_case);
         regex
-            .map(Self)
+            .map(|regex| Self {
+                regex,
+                needles: Vec::new(),
+            })
             .ok_or_else(|| bad("is not a regular expression"))
     }
 
-    /// Whether `text`, taken as `extended` takes it, finds nothing but itself. No line of a
-    /// file that lacks those bytes can then match, which is much faster to see at once.
-    pub fn may_match(text: &str, ignore_case: bool, file: &[u8]) -> bool {
-        let special = |c: char| r".[]\()*+?{}|^$".contains(c);
-        ignore_case
-            || text.is_empty()
-            || text.contains(special)
-            || sys::contains(file, text.as_bytes())
+    /// `false` only if no line of `text` can match, which is much faster to see at once than
+    /// line by line.
+    pub fn may_match(&self, text: &[u8]) -> bool {
+        self.needles.is_empty() || self.needles.iter().any(|n| sys::contains(text, n))
     }
 
     pub fn matches(&self, line: &[u8]) -> bool {
         // One with a zero byte is binary.
-        !line.contains(&0) && self.0.matches(line)
+        self.may_match(line) && !line.contains(&0) && self.regex.matches(line)
     }
 }
 

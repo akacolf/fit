@@ -4,12 +4,13 @@ name: Benchmark
 # run for limits.
 #   scale: compares fit in a big repository with a released version.
 #   land:  compares fit with git and Jujutsu when many agents land at once.
+#   everyday: compares fit with git, step by step, for a single agent.
 on:
   workflow_dispatch:
     inputs:
       what:
         type: choice
-        options: [scale, land]
+        options: [scale, land, everyday]
         default: scale
       fit:
         description: "land: the released version of fit to measure, or `branch` for this one"
@@ -98,3 +99,28 @@ jobs:
             echo "== this branch, round $round"
             python3 bench/bench.py scale --files "$FILES" --fit target/release/fit
           done
+
+  everyday:
+    if: inputs.what == 'everyday'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        # Each round is a fresh machine.
+        round: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      BENCH_RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      NAME: everyday-${{ matrix.os }}-${{ matrix.round }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: cargo build --release --locked
+      - run: |
+          git --version
+          python3 bench/bench.py everyday --files "$FILES" --json "$NAME.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ env.NAME }}.json

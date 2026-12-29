@@ -6,4 +6,5 @@ setup() {
   git rm -q guide.txt; put b.txt newer; new_commit "Tidy up"; put c.txt c; new_commit "Add c"
 }
 solve() { fit spawn back && cd "$(ws back)" && fit restore guide.txt --from main~2 && fit land -m "Bring back the guide"; }
+solve_git() { git checkout -q main~2 -- guide.txt && git commit -qm "Bring back the guide"; }
 check() { holds main guide.txt last && holds main b.txt newer && holds main c.txt c; }

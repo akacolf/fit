@@ -25,11 +25,46 @@ not fit's. Results are only comparable if the agent, its model and its permissio
 
 On a busy computer, use `--jobs 1`, and `--only <task>` for a few of the tasks.
 
+## With git instead
+
+```sh
+replay/replay.py run --with git --json git.json --agent replay/claude.sh
+replay/replay.py run --json fit.json --agent replay/claude.sh
+replay/replay.py compare git.json fit.json
+```
+
+This has the same agent do the same tasks with git, and `compare` then shows both next to each other:
+what was done, commands, errors, time, and turns and dollars if the agent reports them.
+
+- A workspace is a git worktree with a branch of its own, and a checkpoint is a commit there. The
+  agent is told so, and has no fit. With fit, it has no git.
+- What is asked and what counts as done are the same. `claim` and `land-two` are left out: git has
+  nothing like the first, and the second counts commits in a way that an ordinary merge does not meet.
+- Failed commands are those that end with an error, as with `git diff --quiet` if there are changes.
+- Models know git from countless examples, and fit only from its help. That is part of what is measured.
+  With `GUIDE=1`, `claude.sh` gives the agent what `fit guide` says from the start.
+
+### What came of it
+
+Claude Haiku 5.5 on 2026-12-29, with fit 0.16.1. Each of the 18 tasks was done three times with each:
+
+| | Done | Turns for each | Dollars for all |
+| --- | ---: | ---: | ---: |
+| git | 52 of 54 | 4.6 | 0.10 |
+| fit, known only from its help | 54 of 54 | 7.2 | 0.17 |
+| fit, with its guide from the start | 54 of 54 | 6.1 | 0.12 |
+
+**Agents need more turns with fit.** About half of the difference is gone if they know the guide. Two
+of 54 is too few to say that git gets less done: both times, the agent left work uncommitted that was
+to be on main. The most frequent error with fit was `fit log` with a branch or an option of `git log`.
+Times are left out, as the computer was busy with other things. One small model and small tasks say
+nothing about larger ones, or about several agents at once, which fit is made for.
+
 ## How it judges
 
 - A task is done if the repository is in the right state afterwards. How it got there does not
   matter. The state is looked at with git, not with fit, wherever git can see it.
-- `check` runs in CI. It does every task with the solution that comes with it, and makes sure that
+- `check` runs in CI, with fit and with git. It does every task with the solution that comes with it, and makes sure that
   the task does not count as done before that.
 - Commands and errors are counted from [what fit remembers](../README.md#what-fit-remembers), so
   a fit that keeps no such record shows none.

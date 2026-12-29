@@ -2301,3 +2301,18 @@ fn what_agents_try_first_works() {
     assert_eq!(fit(&s.repo, &["drop", "one"])["dropped"], "one");
     assert!(!ws.exists());
 }
+
+#[test]
+fn fit_alone_shows_what_there_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let mut fit = std::process::Command::new(env!("CARGO_BIN_EXE_fit"));
+        fit.current_dir(dir.path()).args(args).output().unwrap()
+    };
+    let alone = run(&[]);
+    assert_eq!(alone.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&alone.stdout).contains("Usage: fit"));
+    assert!(alone.stderr.is_empty());
+    // A program that wants JSON forgot something.
+    assert_eq!(run(&["--json"]).status.code(), Some(2));
+}

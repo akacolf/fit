@@ -9,4 +9,5 @@ setup() {
   rm "$REPO".fit/*/a.txt.old
 }
 solve() { fit overlaps; echo bee,dog > ../answer; }
+solve_git() { echo bee,dog > ../answer; }
 check() { test "$(answer)" = bee,dog; }

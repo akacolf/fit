@@ -30,8 +30,8 @@ The steps:
   `--merge --drop --author-email`, it stops once the checks have passed.
 - `.github/workflows/auto-merge.yml` merges every pull request of the repository's owner into `main`
   once all its workflows have passed, also without `--merge`. If it is not to be merged yet, open it
-  with `--draft`. It leaves alone the branches of `fit evolve`, and cannot merge changes to
-  `.github/workflows`: use `--merge` for those. It keeps the branch, which `--drop` removes.
+  with `--draft`. It leaves alone the branches of `fit evolve`. It merges as the owner, with
+  the secret `MERGE_TOKEN`, and keeps the branch, which `--drop` removes.
 - If a check fails, nothing is merged and the error shows the end of the log. Fix it in the
   workspace and run the same command again. If something else stopped it, go on with
   `fit deliver --landed` and the same options, but without `-m` and `--verify`.

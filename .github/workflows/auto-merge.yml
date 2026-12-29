@@ -6,6 +6,10 @@ name: Auto-merge
 #
 # This runs the version of this file on main, with rights that pull requests do not get.
 # So it must never check out or run anything of a pull request.
+#
+# It merges with the owner's token, the secret MERGE_TOKEN, so that the merge is the owner's and
+# not one of github-actions[bot], and starts CI on main. That is a fine-grained token for only this
+# repository, which may read and write contents, pull requests and workflows.
 on:
   workflow_run:
     workflows: [CI, Release]
@@ -22,15 +26,17 @@ jobs:
       !startsWith(github.event.workflow_run.head_branch, 'evolve-')
     runs-on: ubuntu-latest
     permissions:
-      actions: write # to start CI on main
-      contents: write
-      pull-requests: write
+      actions: read
+      pull-requests: read
     steps:
       - shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          MERGE_TOKEN: ${{ secrets.MERGE_TOKEN }}
           GH_REPO: ${{ github.repository }}
           OWNER: ${{ github.repository_owner }}
+          # Keeps the owner's private address out of the merge commit.
+          EMAIL: ${{ github.repository_owner_id }}+${{ github.repository_owner }}@users.noreply.github.com
           BRANCH: ${{ github.event.workflow_run.head_branch }}
           COMMIT: ${{ github.event.workflow_run.head_sha }}
         run: |
@@ -60,14 +66,17 @@ jobs:
             exit 0
           fi
 
+          if [ -z "$MERGE_TOKEN" ]; then
+            echo "::error::Not merged: the secret MERGE_TOKEN is missing. The top of auto-merge.yml says what it is."
+            exit 1
+          fi
           for number in $pulls; do
             # Only the commit that was tested.
-            if ! gh pr merge "$number" --merge --match-head-commit "$COMMIT"; then
+            if ! GH_TOKEN=$MERGE_TOKEN gh pr merge "$number" --merge \
+              --match-head-commit "$COMMIT" --author-email "$EMAIL"; then
               # `fit deliver --merge` may have been faster.
               [ "$(gh pr view "$number" --json state --jq .state)" = MERGED ] && continue
-              echo "::error::#$number was not merged. If it has conflicts, repair them. If it changes workflows, merge it by hand: GitHub does not let a workflow do that."
+              echo "::error::#$number was not merged. If it has conflicts, repair them. If the token was refused, MERGE_TOKEN may have expired or lack a permission."
               exit 1
             fi
-            # GitHub starts no workflows for a push made with this token, except when asked to.
-            gh workflow run ci.yml --ref main
           done

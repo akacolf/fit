@@ -4,10 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    # The last one is for auto-merge.yml, which leaves drafts alone.
-    types: [opened, synchronize, reopened, ready_for_review]
-  # auto-merge.yml starts it on main.
-  workflow_dispatch:
 
 permissions:
   contents: read

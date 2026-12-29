@@ -2102,6 +2102,97 @@ fn status_sees_what_is_staged_also_where_the_files_are_as_committed() {
     write(&s.repo, "new.txt", "new\n");
     git(&s.repo, &["add", "-N", "new.txt"]);
     assert_eq!(changes(), one("new.txt", "added"));
+
+    // No commit ever had it, so nothing is deleted.
+    git(&s.repo, &["add", "new.txt"]);
+    fs::remove_file(s.repo.join("new.txt")).unwrap();
+    assert_eq!(changes(), json!([]));
+}
+
+#[test]
+fn a_path_that_is_there_is_no_pattern() {
+    let s = Sandbox::new();
+    for dir in ["app/[id]", "app/i", "x[1]", "xa"] {
+        fs::create_dir_all(s.repo.join(dir)).unwrap();
+    }
+    let files = ["app/[id]/page.tsx", "app/i/page.tsx", "x[1]/f", "xa/f"];
+    for file in files {
+        commit(&s.repo, file, "one\n");
+    }
+    let ws = s.spawn("one");
+    for file in files {
+        write(&ws, file, "two\n");
+    }
+    let differ = |path: &[&str]| fit(&ws, &[&["diff"], path].concat())["files"].clone();
+    assert_eq!(differ(&["--path", files[0]]), json!([files[0]]));
+    assert_eq!(differ(&["--path", "app/[id]"]), json!([files[0]]));
+    assert_eq!(differ(&["--path", "./app/[id]/"]), json!([files[0]]));
+    let two = ["--path", "x[1]", "--path", "app/[id]"];
+    assert_eq!(differ(&two), json!([files[0], files[2]]));
+    // What is not there can still be one.
+    assert_eq!(
+        differ(&["--path", "app/*.tsx"]),
+        json!([files[0], files[1]])
+    );
+    assert_eq!(differ(&["--path", "x?/f"]), json!([files[3]]));
+
+    // Nothing lands that was not asked for.
+    let landed = fit(&ws, &["land", "-m", "a page", "--path", files[0]]);
+    assert_eq!(landed["unlanded_files"], json!(files[1..]));
+    let shown = fit(&s.repo, &["show", "main"]);
+    let changed = json!([{ "path": files[0], "status": "modified" }]);
+    assert_eq!(shown["commit"]["files"], changed);
+    fit(&ws, &["land", "-m", "a directory", "--path", "x[1]"]);
+    let shown = fit(&s.repo, &["show", "main", "--path", "x[1]"]);
+    let changed = json!([{ "path": files[2], "status": "modified" }]);
+    assert_eq!(shown["commit"]["files"], changed);
+
+    let commits = |path: &str| {
+        let found = fit(&s.repo, &["history", "--path", path]);
+        found["commits"].as_array().unwrap().len()
+    };
+    for path in [files[0], "app/[id]", "app/[id]/", "x[1]"] {
+        assert_eq!(commits(path), 2, "{path}");
+    }
+    assert_eq!(commits("app/i"), 1);
+    assert_eq!(commits("app/*.tsx"), 3);
+}
+
+#[test]
+fn a_file_is_found_whatever_the_commit_and_the_file_are_called() {
+    let s = Sandbox::new();
+    commit(&s.repo, "a}b.txt", "braces\n");
+    git(&s.repo, &["commit", "-q", "--allow-empty", "-m", "fix: x"]);
+    for (i, what) in [
+        "HEAD:a}b.txt",
+        "HEAD^{/fix: x}:a}b.txt",
+        "HEAD^{commit}:a}b.txt",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(fit(&s.repo, &["show", what])["content"], "braces\n");
+        let out = s.repo.with_file_name(format!("out{i}"));
+        fit(&s.repo, &["show", what, "--output", out.to_str().unwrap()]);
+        assert_eq!(fs::read_to_string(out).unwrap(), "braces\n");
+    }
+    assert_eq!(
+        fit(&s.repo, &["show", "HEAD^{/fix: x}"])["commit"]["message"],
+        "fix: x"
+    );
+    fit_err(&s.repo, &["show", "HEAD^{/none: x}"], "unknown_revision");
+    fit_err(&s.repo, &["show", ":a}b.txt"], "unknown_revision");
+}
+
+#[test]
+fn arguments_in_any_language_are_refused_without_a_crash() {
+    let s = Sandbox::new();
+    for args in [&["status", "a", "é"][..], &["moves", "main", "é"]] {
+        assert_ne!(raw(&s.repo, args).0, 101, "{args:?}");
+    }
+    for date in ["2026-01-01 1 é", "2026-01-01 1 +é"] {
+        fit_err(&s.repo, &["history", "--since", date], "bad_arguments");
+    }
 }
 
 #[cfg(unix)]

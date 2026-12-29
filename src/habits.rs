@@ -31,10 +31,12 @@ pub fn advice() -> impl Iterator<Item = (&'static str, Vec<&'static str>, &'stat
 fn about(command: &str, arg: &str) -> Option<&'static str> {
     // `--format=x` is about --format, and `-n5` about -n.
     let name = arg.split('=').next().unwrap_or(arg);
-    let count = name.len() > 1 && name[1..].bytes().all(|b| b.is_ascii_digit());
+    let count = name
+        .strip_prefix('-')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     let names = match name {
         _ if name.starts_with("--") => vec![name],
-        _ if name.starts_with('-') && count => vec![COUNT],
+        _ if count => vec![COUNT],
         _ if name.starts_with('-') => vec![name, name.get(..2).unwrap_or(name)],
         _ => vec![name, MORE],
     };

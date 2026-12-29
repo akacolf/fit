@@ -249,6 +249,10 @@ fn states(
             if s == S::WT_DELETED && files::left_out(index, entry.path_bytes()) {
                 return None;
             }
+            // Staged, and gone again: the commit never had it.
+            if s == S::INDEX_NEW | S::WT_DELETED {
+                return None;
+            }
             let letter = if any(S::CONFLICTED) {
                 "U"
             } else if any(S::WT_DELETED | S::INDEX_DELETED) && !any(S::WT_NEW) {
@@ -484,13 +488,25 @@ fn patches(
     })
 }
 
-/// A commit with its changes or, as `<commit>:<path>`, a file or directory in it.
+/// The commit and the path in `<commit>:<path>`. A search such as `HEAD^{/fix: x}` or
+/// `:/text` has a colon of its own, and a path can have braces.
+fn split_file(what: &str) -> Option<(&str, &str)> {
+    let mut from = 0;
+    loop {
+        let colon = from + what[from..].find(':')?;
+        let braces = ["^{", "@{"].iter().filter_map(|b| what[from..].find(b));
+        match braces.min().map(|at| from + at) {
+            Some(open) if open < colon => from = open + what[open..].find('}')? + 1,
+            _ => return (colon > 0).then(|| (&what[..colon], &what[colon + 1..])),
+        }
+    }
+}
+
 /// Write a file as it was in a commit to `output`, whatever it contains.
 pub fn write_file(repo: &Repo, cwd: &Path, what: &str, output: &Path) -> Result<Report> {
     let bad = |why: &str| Error::new("bad_arguments", why);
-    let (rev, path) = what
-        .split_once(':')
-        .filter(|(rev, path)| !rev.is_empty() && !path.is_empty())
+    let (rev, path) = split_file(what)
+        .filter(|(_, path)| !path.is_empty())
         .ok_or_else(|| bad("--output is for one file: fit show <commit>:<path> --output <file>"))?;
     not_an_option(rev)?;
     let git = Git::at(&repo.cwd_top);
@@ -530,6 +546,7 @@ pub struct Part {
     pub all: bool,
 }
 
+/// A commit with its changes or, as `<commit>:<path>`, a file or directory in it.
 pub fn show(repo: &Repo, what: &str, part: Part) -> Result<Report> {
     let Part {
         paths,
@@ -539,13 +556,8 @@ pub fn show(repo: &Repo, what: &str, part: Part) -> Result<Report> {
     } = part;
     let here = repo.git_here();
     not_an_option(what)?;
-    // A search such as `HEAD^{/fix: x}` or `:/text` has a colon of its own.
     if what.contains(':') && here.commit_id(what).is_err() {
-        let braces = what.rfind('}').map_or(0, |end| end + 1);
-        let (rev, path) = what[braces..]
-            .split_once(':')
-            .map(|(rest, path)| (&what[..braces + rest.len()], path))
-            .filter(|(rev, _)| !rev.is_empty())
+        let (rev, path) = split_file(what)
             .ok_or_else(|| Error::new("unknown_revision", format!("no such commit: {what}")))?;
         if stat || name_only || !paths.is_empty() {
             return Err(Error::new(

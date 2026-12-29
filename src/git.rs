@@ -839,10 +839,12 @@ impl Git {
         self.with(|r| {
             let mut options = DiffOptions::new();
             options.include_typechange(true).indent_heuristic(true);
-            for path in pathspecs(paths) {
+            let (mut from, mut to) = (Some(tree_at(r, from)?), Some(tree_at(r, to)?));
+            let trees = [&from, &to];
+            let is_there = |path: &Path| trees.into_iter().flatten().any(|t| has(t, path));
+            for path in pathspecs(paths, is_there) {
                 options.pathspec(path)?;
             }
-            let (mut from, mut to) = (Some(tree_at(r, from)?), Some(tree_at(r, to)?));
             // libgit2 reads every directory of both trees, also those that are the same in
             // both, so name the ones that differ. It then looks no further than these.
             if paths.is_empty()
@@ -1169,32 +1171,45 @@ fn differing(
     Ok(())
 }
 
+/// Whether a tree has a file or directory of exactly this name.
+pub fn has(tree: &Tree, path: &Path) -> bool {
+    tree.get_path(path).is_ok()
+}
+
 /// Paths the way libgit2 wants them. None at all means everything, as `.` does.
-pub fn pathspecs(paths: &[String]) -> Vec<Vec<u8>> {
+///
+/// A path can be a pattern such as `*.rs`, but not if `is_there` knows something of exactly
+/// that name: `app/[id]/page.tsx` must not mean `app/i/page.tsx` too.
+pub fn pathspecs(paths: &[String], is_there: impl Fn(&Path) -> bool) -> Vec<Vec<u8>> {
     if paths.iter().any(|p| matches!(&**p, "." | "./" | "")) {
         return Vec::new();
     }
-    paths
-        .iter()
-        .map(|p| {
-            literal(&names::bytes(
-                p.trim_start_matches("./").trim_end_matches('/'),
-            ))
-        })
-        .collect()
+    let mut all = Vec::new();
+    for given in paths {
+        let given = given.trim_start_matches("./").trim_end_matches('/');
+        let path = names::bytes(given);
+        let is_pattern = path.iter().any(|b| b"*?[".contains(b)) && !is_there(&names::path(given));
+        all.push(escaped(&path, is_pattern));
+        // libgit2 does not find what is in a directory if its name had to be escaped.
+        let mut below = escaped(&path, false);
+        if below != *path {
+            below.extend(b"/*");
+            all.push(below);
+        }
+    }
+    all
 }
 
 /// libgit2 reads these like the lines of a `.gitignore`, where spaces at the ends mean
 /// nothing, and some other characters something else.
-fn literal(path: &[u8]) -> Vec<u8> {
-    let is_pattern = path.iter().any(|b| b"*?[".contains(b));
+fn escaped(path: &[u8], is_pattern: bool) -> Vec<u8> {
     let start = path.len() - path.trim_ascii_start().len();
     let end = path.trim_ascii_end().len();
     let mut out = Vec::with_capacity(path.len());
     for (i, byte) in path.iter().enumerate() {
         let special = match byte {
             b'!' | b'#' => i == 0,
-            b'\\' => !is_pattern,
+            b'\\' | b'*' | b'?' | b'[' => !is_pattern,
             b'\n' | b'\x0b' | b'\x0c' => true,
             _ => i < start || i >= end,
         };

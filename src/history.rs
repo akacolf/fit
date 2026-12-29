@@ -1,13 +1,14 @@
 //! Finding commits: which ones there are, by whom, about what and when.
 
 use crate::error::{Error, Result};
-use crate::git::{oid, pathspecs};
+use crate::git::{has, oid, pathspecs};
 use crate::names;
 use crate::needles::needles;
 use crate::store::{self, Commit, DiffOptions, Oid, Repository, Tree};
 use crate::sys;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
+use std::path::Path;
 
 pub struct Wanted {
     pub limit: usize,
@@ -57,6 +58,19 @@ pub fn find(repo: &Repository, range: &str, wanted: &Wanted) -> Result<Vec<Oid>>
     // Like git, follow only the parent that has the same files, if there is one: the
     // other side of a merge then had no part in what they are now.
     let (tips, hidden) = ends(repo, range)?;
+    // Decided once, or a path would mean something else before it was there.
+    let trees = tips.iter().map(|id| repo.find_commit(*id)?.tree());
+    let trees: Vec<Tree> = trees.collect::<std::result::Result<_, _>>()?;
+    let is_there = |path: &Path| trees.iter().any(|tree| has(tree, path));
+    let is_pattern = |p: &String| {
+        (p.contains(['*', '?', '[']) || p.starts_with(':')) && !is_there(&names::path(plain(p)))
+    };
+    let patterns = match wanted.paths.iter().any(is_pattern) {
+        true => pathspecs(&wanted.paths, is_there),
+        false => Vec::new(),
+    };
+    let touched =
+        |from: Option<&Tree>, to: &Tree| touched(repo, from, to, &wanted.paths, &patterns);
     let hidden: HashSet<Oid> = if hidden.is_empty() {
         HashSet::new()
     } else {
@@ -86,7 +100,7 @@ pub fn find(repo: &Repository, range: &str, wanted: &Wanted) -> Result<Vec<Oid>>
         let parents: Vec<Commit> = commit.parents().collect();
         let mut same = None;
         for parent in &parents {
-            if !touched(repo, Some(&parent.tree()?), &tree, &wanted.paths)? {
+            if !touched(Some(&parent.tree()?), &tree)? {
                 same = Some(parent.id());
                 break;
             }
@@ -98,7 +112,7 @@ pub fn find(repo: &Repository, range: &str, wanted: &Wanted) -> Result<Vec<Oid>>
         for parent in &parents {
             add(parent.id(), &mut next)?;
         }
-        if (!parents.is_empty() || touched(repo, None, &tree, &wanted.paths)?) && fits(&commit) {
+        if (!parents.is_empty() || touched(None, &tree)?) && fits(&commit) {
             found.push(id);
             if found.len() == wanted.limit {
                 break;
@@ -108,20 +122,30 @@ pub fn find(repo: &Repository, range: &str, wanted: &Wanted) -> Result<Vec<Oid>>
     Ok(found)
 }
 
+/// A path without what does not matter around it.
+fn plain(path: &str) -> &str {
+    path.trim_start_matches("./").trim_end_matches('/')
+}
+
 /// Whether anything at `paths` differs. Comparing the ids of just these is much faster
-/// than comparing all files.
-fn touched(repo: &Repository, from: Option<&Tree>, to: &Tree, paths: &[String]) -> Result<bool> {
-    let pattern = |p: &String| p.contains(['*', '?', '[']) || p.starts_with(':');
-    if paths.iter().any(pattern) {
+/// than comparing all files. That needs `patterns`, if some of the paths are any.
+fn touched(
+    repo: &Repository,
+    from: Option<&Tree>,
+    to: &Tree,
+    paths: &[String],
+    patterns: &[Vec<u8>],
+) -> Result<bool> {
+    if !patterns.is_empty() {
         let mut options = DiffOptions::new();
-        for path in pathspecs(paths) {
-            options.pathspec(path)?;
+        for path in patterns {
+            options.pathspec(path.as_slice())?;
         }
         let diff = repo.diff_tree_to_tree(from, Some(to), Some(&mut options))?;
         return Ok(diff.deltas().len() > 0);
     }
     let at = |tree: &Tree, path: &str| {
-        let path = path.trim_start_matches("./").trim_end_matches('/');
+        let path = plain(path);
         if path.is_empty() || path == "." {
             return Some((tree.id(), 0));
         }
@@ -296,7 +320,7 @@ fn age(text: &str, now: i64) -> Option<i64> {
             let months = if unit.starts_with('m') {
                 count
             } else {
-                count * 12
+                count.checked_mul(12)?
             };
             then.tm_mon -= i32::try_from(months).ok()?;
             return Some(local(then, None));
@@ -332,10 +356,13 @@ fn absolute(text: &str) -> Option<i64> {
     let shift = match zone {
         "Z" => 0,
         zone => {
-            let digits: String = zone[1..].chars().filter(|c| *c != ':').collect();
+            let (sign, digits) = match zone.strip_prefix('-') {
+                Some(digits) => (-1, digits),
+                None => (1, zone.strip_prefix('+')?),
+            };
+            let digits: String = digits.chars().filter(|c| *c != ':').collect();
             let n: i64 = digits.parse().ok().filter(|_| digits.len() == 4)?;
-            let shift = (n / 100 * 60 + n % 100) * 60;
-            if zone.starts_with('-') { -shift } else { shift }
+            sign * (n / 100 * 60 + n % 100) * 60
         }
     };
     Some(sys::from_utc(&mut parts) - shift)
@@ -386,6 +413,10 @@ mod tests {
             "2026-13-01",
             "weeks",
             "2026-01-01T1x",
+            "2026-01-01 1 é",
+            "2026-01-01T10:00:00 x0200",
+            "2026-01-01T10:00:00 +é200",
+            "9223372036854775807 years ago",
         ] {
             assert_eq!(read(text), None, "{text}");
         }

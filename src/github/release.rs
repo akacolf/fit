@@ -298,7 +298,7 @@ pub fn run(repo: Option<&Repo>, cwd: &Path, args: Release) -> Result<Report> {
                 // off could be taken for the real one, and be in the way next time.
                 let part = dir.join(format!(".{name}.{}.part", std::process::id()));
                 hub.download(str_of(&asset["url"]), &part)?;
-                std::fs::rename(&part, &path)?;
+                crate::sys::replace(&part, &path)?;
                 saved.push(path);
             }
             let text = format!("saved {} files in {}", saved.len(), dir.display());

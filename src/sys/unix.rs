@@ -42,6 +42,11 @@ pub fn symlink(target: &[u8], link: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(OsStr::from_bytes(target), link)
 }
 
+/// Whether something failed only because another program has the file open. That stops nobody here.
+pub fn in_use(_: &io::Error) -> bool {
+    false
+}
+
 /// Remove a file or a link.
 pub fn remove(path: &Path, _: &Metadata) -> io::Result<()> {
     fs::remove_file(path)

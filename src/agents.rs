@@ -455,7 +455,7 @@ fn replace(path: &Path, text: &str) -> Result<()> {
             Ok(old) => fs::set_permissions(&staged, old.permissions()),
             Err(_) => Ok(()),
         })
-        .and_then(|()| fs::rename(&staged, path))
+        .and_then(|()| crate::sys::replace(&staged, path))
         .map_err(|e| {
             let _ = fs::remove_file(&staged);
             failed(e)

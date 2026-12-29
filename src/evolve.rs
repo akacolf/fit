@@ -99,7 +99,7 @@ fn file(repo: &Repo) -> PathBuf {
 }
 
 fn all(repo: &Repo) -> Result<Vec<Change>> {
-    match fs::read(file(repo)) {
+    match crate::sys::read(file(repo)) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.into()),
@@ -110,7 +110,7 @@ fn all(repo: &Repo) -> Result<Vec<Change>> {
 fn save(repo: &Repo, changes: &[Change]) -> Result<()> {
     let tmp = repo.state.join("evolve.tmp");
     fs::write(&tmp, serde_json::to_vec_pretty(changes)?)?;
-    Ok(fs::rename(tmp, file(repo))?)
+    Ok(crate::sys::replace(tmp, file(repo))?)
 }
 
 /// The change that a workspace was made for. One that landed and whose workspace was dropped

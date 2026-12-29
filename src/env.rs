@@ -75,7 +75,7 @@ pub fn now() -> u64 {
 type Blocks = BTreeMap<u16, String>;
 
 fn blocks(repo: &Repo) -> Result<Blocks> {
-    match fs::read(repo.state.join("ports.json")) {
+    match crate::sys::read(repo.state.join("ports.json")) {
         // They can be given out again, which nobody has to be asked for.
         Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Blocks::new()),

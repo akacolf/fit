@@ -13,7 +13,6 @@ use crate::tune;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::fs;
 use std::io::ErrorKind;
 
 const LOCK: &str = "_claims";
@@ -29,7 +28,7 @@ pub struct Claim {
 /// The claims of all workspaces that are still there.
 pub fn all(repo: &Repo) -> Result<Vec<Claim>> {
     let file = repo.state.join("claims.json");
-    let mut all: Vec<Claim> = match fs::read(&file) {
+    let mut all: Vec<Claim> = match crate::sys::read(&file) {
         Ok(bytes) => {
             let advice = "to begin with no claims, remove it, and have everyone claim again";
             read_state(&file, &bytes, advice)?

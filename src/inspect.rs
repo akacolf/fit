@@ -195,7 +195,7 @@ fn uncommitted(r: &store::Repository) -> Result<Vec<(String, String)>> {
         // Then only the files can differ, and libgit2 has to look at just those that may.
         let how = files::Look::Closely(index.stamp);
         let ignored = |path: &Path| Ok(r.is_path_ignored(path)?);
-        let places = files::scan(top, &index.noted(), how, ignored)?.map(files::Suspects::all);
+        let places = index.scan(top, how, ignored)?.map(files::Suspects::all);
         let found = match &places {
             Some(places) if places.is_empty() => Vec::new(),
             _ => {

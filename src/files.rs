@@ -694,17 +694,23 @@ pub fn device(meta: &fs::Metadata) -> u32 {
 }
 
 /// A directory with files in the index.
-#[derive(Default)]
-struct Known<'a> {
-    /// In the order of their names.
-    files: Vec<(&'a [u8], &'a Noted)>,
+struct Known<'a, T> {
+    /// In the order of their names, each with what tells what was noted about it.
+    files: Vec<(&'a [u8], T)>,
     dirs: HashSet<&'a [u8]>,
 }
 
-impl Known<'_> {
-    fn file(&self, name: &[u8]) -> Option<&Noted> {
+impl<T> Known<'_, T> {
+    fn new() -> Self {
+        Self {
+            files: Vec::new(),
+            dirs: HashSet::new(),
+        }
+    }
+
+    fn file(&self, name: &[u8]) -> Option<&T> {
         let found = self.files.binary_search_by(|(other, _)| (*other).cmp(name));
-        found.ok().map(|i| self.files[i].1)
+        found.ok().map(|i| &self.files[i].1)
     }
 }
 
@@ -751,10 +757,11 @@ struct Seen {
 }
 
 /// Compare one directory with what the index has of it, but not what is in others below.
-fn look_at(
+fn look_at<T>(
     top: &Path,
     dir: &[u8],
-    known: &Known,
+    known: &Known<T>,
+    noted: &impl Fn(&T) -> Noted,
     how: Look,
     found: &mut Seen,
 ) -> std::io::Result<()> {
@@ -777,11 +784,12 @@ fn look_at(
                 if !child.file_type()?.is_dir() {
                     found.unclear = true;
                 }
-            } else if let Some(noted) = known.file(&name) {
+            } else if let Some(file) = known.file(&name) {
                 seen += 1;
+                let noted = noted(file);
                 match how {
                     Look::Closely(stamp) => {
-                        if !surely_same(noted, &child.metadata()?, stamp) {
+                        if !surely_same(&noted, &child.metadata()?, stamp) {
                             found.changed.push(at(&name));
                         }
                     }
@@ -796,9 +804,9 @@ fn look_at(
         }
     }
     if seen < known.files.len() {
-        for (name, noted) in &known.files {
+        for (name, file) in &known.files {
             let gone = || fs::symlink_metadata(full.join(as_path(name))).is_err();
-            if !noted.absent && (!is_dir || gone()) {
+            if !noted(file).absent && (!is_dir || gone()) {
                 found.missing.push(at(name));
             }
         }
@@ -835,27 +843,27 @@ pub fn suspects(repo: &Repository, index: &Index) -> Result<Option<Vec<Vec<u8>>>
     if entries.iter().any(|e| (e.flags >> 12) & 3 != 0) {
         return Ok(None); // in the middle of a merge
     }
-    let noted: Vec<_> = entries
-        .iter()
-        .map(|e| (e.path.as_slice(), Noted::in_entry(e)))
-        .collect();
+    let paths = entries.iter().map(|e| (e.path.as_slice(), e));
     let how = Look::Closely(stamp_of(index));
     let ignored = |path: &Path| Ok(repo.is_path_ignored(path)?);
-    Ok(scan(&top_of(repo)?, &noted, how, ignored)?.map(Suspects::all))
+    Ok(scan(&top_of(repo)?, paths, |e| Noted::in_entry(e), how, ignored)?.map(Suspects::all))
 }
 
-/// `suspects`, for a directory and what is known of the files in it.
-pub fn scan(
+/// `suspects`, for a directory and the files that are known in it. `noted` tells what was noted
+/// about one of them, and is asked on all cores.
+pub fn scan<'a, T: Sync>(
     top: &Path,
-    entries: &[(&[u8], Noted)],
+    entries: impl Iterator<Item = (&'a [u8], T)>,
+    noted: impl Fn(&T) -> Noted + Sync,
     how: Look,
     ignored: impl Fn(&Path) -> Result<bool>,
 ) -> Result<Option<Suspects>> {
-    let mut dirs: Vec<(&[u8], Known)> = vec![(b"", Known::default())];
+    let mut dirs: Vec<(&[u8], Known<T>)> = vec![(b"", Known::new())];
     let mut places: HashMap<&[u8], usize> = HashMap::from([(&b""[..], 0)]);
     // Files of one directory mostly follow each other.
-    let mut last = 0;
-    for (path, noted) in entries {
+    let (mut last, mut count) = (0, 0);
+    for (path, file) in entries {
+        count += 1;
         let cut = |path: &[u8]| path.iter().rposition(|b| *b == b'/');
         let split = |path: &'_ [u8]| cut(path).map_or((0, 0), |at| (at, at + 1));
         let (end, start) = split(path);
@@ -863,7 +871,7 @@ pub fn scan(
         if dirs[last].0 != dir {
             let mut place = |dirs: &mut Vec<_>, dir| {
                 *places.entry(dir).or_insert_with(|| {
-                    dirs.push((dir, Known::default()));
+                    dirs.push((dir, Known::new()));
                     dirs.len() - 1
                 })
             };
@@ -878,7 +886,7 @@ pub fn scan(
                 dir = &dir[..end];
             }
         }
-        dirs[last].1.files.push((&path[start..], noted));
+        dirs[last].1.files.push((&path[start..], file));
     }
     for (_, known) in &mut dirs {
         // An index that ignores case has another order.
@@ -887,7 +895,7 @@ pub fn scan(
         }
     }
 
-    let threads = match entries.len() < FEW {
+    let threads = match count < FEW {
         true => 1,
         false => std::thread::available_parallelism().map_or(1, |n| n.get()),
     };
@@ -901,7 +909,7 @@ pub fn scan(
                 return Ok(found);
             };
             for (dir, known) in part {
-                look_at(top, dir, known, how, &mut found)?;
+                look_at(top, dir, known, &noted, how, &mut found)?;
             }
         }
     };

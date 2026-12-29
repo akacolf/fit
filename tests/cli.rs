@@ -4547,6 +4547,8 @@ fn quick_looks_find_what_git_finds() {
             assert!(out.status.success(), "{args:?} {out:?}");
             String::from_utf8(out.stdout).unwrap().trim().to_string()
         };
+        // Windows does not tell from the files which can be run and which are links.
+        run(&["read-tree", "HEAD"]);
         run(&["add", "-A"]);
         (run(&["write-tree"]), run(&["ls-files"]))
     };
@@ -4587,7 +4589,8 @@ fn quick_looks_find_what_git_finds() {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         let saved = git(&s.repo, &["rev-parse", "refs/fit/ws/one^{tree}"]);
-        assert_eq!(saved, tree, "round {round}");
+        let differ = git(&s.repo, &["diff-tree", "-r", &tree, &saved]);
+        assert_eq!(differ, "", "round {round}");
         assert_eq!(fit(&ws, &["status"])["unsaved"], false, "round {round}");
     }
     let trace = fs::read_to_string(&trace).unwrap();

@@ -779,7 +779,7 @@ impl Repo {
             && let Some(old) = index.tree()
         {
             let look = Look::Closely(index.stamp);
-            places = files::scan(&ws.path, &index.noted(), look, |p| self.ignores(ws, p))?;
+            places = index.scan(&ws.path, look, |p| self.ignores(ws, p))?;
             if let Some(places) = &places {
                 if places.is_empty() {
                     return Ok(old.to_string());
@@ -850,7 +850,7 @@ impl Repo {
             return Ok(None);
         };
         let ignored = |path: &Path| self.ignores(ws, path);
-        let found = files::scan(&ws.path, &index.noted(), Look::ForNames, ignored)?;
+        let found = index.scan(&ws.path, Look::ForNames, ignored)?;
         Ok(found.is_some_and(|found| found.is_empty()).then_some(index))
     }
 

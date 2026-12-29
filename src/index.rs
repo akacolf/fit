@@ -9,7 +9,7 @@
 //! index, a merge that is not finished, files that are absent on purpose.
 
 use crate::error::Result;
-use crate::files::{self, Noted};
+use crate::files::{self, Look, Noted, Suspects};
 use crate::git::SKIP_WORKTREE;
 use crate::store::{ObjectFormat, Oid, Repository, Tree};
 use crate::sys::{self, OsStrExt};
@@ -30,8 +30,8 @@ const PROGRAM: u32 = 0o100755;
 
 pub struct IndexFile {
     data: Vec<u8>,
-    /// Where each entry begins, and where its path is.
-    entries: Vec<(usize, Range<usize>)>,
+    /// Where each entry begins.
+    entries: Vec<u32>,
     /// Where the trees of the directories are, if they are there.
     trees: Option<Range<usize>>,
     /// When it was written.
@@ -55,6 +55,18 @@ impl Entry<'_> {
 fn number(data: &[u8], at: usize) -> Option<u32> {
     let bytes = data.get(at..at.checked_add(4)?)?;
     Some(u32::from_be_bytes(bytes.try_into().ok()?))
+}
+
+/// The path of the entry that begins here.
+fn path_at(data: &[u8], entry: usize) -> Option<&[u8]> {
+    let name = entry + FIXED;
+    let flags = data.get(name - 2..name)?;
+    let length = match usize::from(u16::from_be_bytes([flags[0], flags[1]]) & 0x0fff) {
+        // It does not fit in there.
+        0x0fff => data.get(name..)?.iter().position(|b| *b == 0)?,
+        length => length,
+    };
+    data.get(name..name + length)
 }
 
 /// The tree of one directory, as the index keeps it.
@@ -90,15 +102,10 @@ impl IndexFile {
             if flags & 0x7000 != 0 {
                 return None;
             }
-            let name = at + FIXED;
-            let length = match usize::from(flags & 0x0fff) {
-                0x0fff => data.get(name..)?.iter().position(|b| *b == 0)?,
-                length => length,
-            };
-            data.get(name..name + length)?;
-            entries.push((at, name..name + length));
+            let name = path_at(&data, at)?;
+            entries.push(u32::try_from(at).ok()?);
             // One to eight zero bytes make the entry a multiple of eight long.
-            at += (FIXED + length + 8) & !7;
+            at += (FIXED + name.len() + 8) & !7;
         }
         // What follows are extensions, and then the checksum.
         let end = data.len().checked_sub(ID)?;
@@ -125,30 +132,46 @@ impl IndexFile {
     }
 
     pub fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
-        self.entries.iter().map(|(at, name)| Entry {
-            path: &self.data[name.clone()],
+        self.paths().map(|(path, at)| Entry {
+            path,
             mode: self.number(at + 24),
             id: &self.data[at + 40..at + 40 + ID],
         })
     }
 
-    /// The paths with what was noted about the files.
-    pub fn noted(&self) -> Vec<(&[u8], Noted)> {
-        let one = |(at, name): &(usize, Range<usize>)| {
-            let n = |i: usize| self.number(at + 4 * i);
-            let noted = Noted {
-                ctime: (n(0) as i32, n(1)),
-                mtime: (n(2) as i32, n(3)),
-                ino: n(5),
-                mode: n(6),
-                uid: n(7),
-                gid: n(8),
-                size: n(9),
-                absent: false,
-            };
-            (&self.data[name.clone()], noted)
-        };
-        self.entries.iter().map(one).collect()
+    fn path(&self, entry: usize) -> &[u8] {
+        path_at(&self.data, entry).unwrap_or_default()
+    }
+
+    /// Every path, and what to ask `noted` for.
+    fn paths(&self) -> impl Iterator<Item = (&[u8], usize)> {
+        let one = |at: &u32| (self.path(*at as usize), *at as usize);
+        self.entries.iter().map(one)
+    }
+
+    /// What was noted about a file.
+    fn noted(&self, entry: usize) -> Noted {
+        let n = |i: usize| self.number(entry + 4 * i);
+        Noted {
+            ctime: (n(0) as i32, n(1)),
+            mtime: (n(2) as i32, n(3)),
+            ino: n(5),
+            mode: n(6),
+            uid: n(7),
+            gid: n(8),
+            size: n(9),
+            absent: false,
+        }
+    }
+
+    /// `files::scan`, for the files that are in here.
+    pub fn scan(
+        &self,
+        top: &Path,
+        how: Look,
+        ignored: impl Fn(&Path) -> Result<bool>,
+    ) -> Result<Option<Suspects>> {
+        files::scan(top, self.paths(), |entry| self.noted(*entry), how, ignored)
     }
 
     /// `parse` has checked that all entries are there.
@@ -225,11 +248,11 @@ impl IndexFile {
         let mut edits: Vec<(usize, [u32; 10], Oid)> = Vec::new();
         let mut changed: Vec<(&[u8], Oid)> = Vec::new();
         for path in paths {
-            let found = |i: &(usize, Range<usize>)| self.data[i.1.clone()].cmp(path);
+            let found = |at: &u32| self.path(*at as usize).cmp(path);
             let Ok(i) = self.entries.binary_search_by(found) else {
                 return Ok(None);
             };
-            let at = self.entries[i].0;
+            let at = self.entries[i] as usize;
             let mode = self.number(at + 24);
             let full = top.join(Path::new(OsStr::from_bytes(path)));
             // First what the file is, then what is in it: if it changes in between, the times
@@ -490,7 +513,7 @@ mod tests {
                 index.tree();
                 index.places();
                 index.entries().count();
-                index.noted();
+                index.paths().for_each(|(_, at)| drop(index.noted(at)));
             }
         }
     }

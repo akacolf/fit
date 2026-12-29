@@ -38,9 +38,23 @@ short. The more changes fail their tests, the smaller the gain: with 2 of 20 fai
 and git under a lock 27.6 s.
 [How this was measured, and the raw data](bench/README.md).
 
-**When you do not need fit:** for one agent making one small change, git does the job. Single
-commands take [about as long as git's](bench/README.md#everyday-steps): on Linux, `status`, `grep` and
-saving are faster, while `diff` and `files` are some milliseconds slower.
+**When you do not need fit:** for one agent making one small change, git does the job.
+
+## Single commands are quick too
+
+In a repository with 10,000 files, on Linux:
+
+| | git | Jujutsu | fit |
+| --- | ---: | ---: | ---: |
+| Search in all files | 43 ms | - | **26 ms** |
+| Save one changed file | 28 ms | 71 ms | **13 ms** |
+| Status, nothing changed | 14 ms | 32 ms | **10 ms** |
+| Diff, one file changed | **8 ms** | 50 ms | 12 ms |
+| List the files | **3 ms** | 65 ms | 7 ms |
+
+These are medians of three machines, with the version after 0.16.1. `fit diff` and `fit files` also look
+for new files, which git's do not.
+[All steps, also on macOS, and the raw data](bench/README.md#everyday-steps).
 
 ## Install
 

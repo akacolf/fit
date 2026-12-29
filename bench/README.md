@@ -3,6 +3,7 @@
 ```sh
 cargo build --release
 bench/bench.py land --agents 1 5 20    # throughput and test runs
+bench/bench.py land --suite compute    # the same, with tests that keep a core busy
 bench/bench.py break                   # does the branch ever break?
 bench/bench.py lose                    # what survives a wiped working tree?
 bench/bench.py kill                    # what survives kill -9 during a landing?
@@ -13,56 +14,86 @@ bench/bench.py everyday --files 10000  # the same everyday steps, with git and w
 This needs Python 3 and git. Jujutsu is included if `jj` is installed, or with
 `--jj <path>`. The agents are scripts, not AI, so runs are cheap and repeatable.
 
-"Landing at once" was measured with fit 0.9.0 on GitHub's runners. The sections "Breaking
+"Landing at once" was measured with fit 0.16.1 on GitHub's runners. The sections "Breaking
 the branch", "Losing work" and "Being killed" are older: fit 0.3.0-dev, git 2.50.1, jj 0.48.0,
 on an old dual-core Mac where starting a process takes about 80 ms, with `break` a single run.
 
 ## Landing at once
 
-All agents finish at the same moment. The repository has 200 files and the test
-suite sleeps for one second, so parallel test runs do not slow each other down,
-which favours the retry strategy.
+All agents finish at the same moment. The repository has 200 files. The released fit 0.16.1,
+git 2.56.1 and jj 0.48.0, on 2026-12-29. Five fresh machines for each column and table; on each, all
+strategies ran one after another. Shown are medians, with the least and the most in brackets.
 
-The released fit 0.9.0, git 2.56.1 and jj 0.48.0, on 2026-12-27. Five fresh machines for each
-column and table; on each, all strategies ran one after another. Shown are medians, with the
-least and the most in brackets.
+### Tests that compute
+
+20 unit tests that parse, sort, compress and hash (`--suite compute`). Alone they take about a second.
+Runs next to each other compete for the cores, so trying again costs the others time too:
 
 | Strategy | Agents | Linux | Test runs | macOS | Test runs |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| git: rebase, test, retry if main moved | 1 | 1.0 s (1.0-1.0) | 1 | 1.1 s (1.1-1.2) | 1 |
-| git: one at a time under a lock | 1 | 1.0 s (1.0-1.1) | 1 | 1.1 s (1.1-1.2) | 1 |
-| jj: one at a time under a lock | 1 | 1.1 s (1.0-1.1) | 1 | 1.1 s (1.1-1.2) | 1 |
-| **fit land --verify** | 1 | 1.1 s (1.1-1.3) | 1 | 1.3 s (1.2-1.4) | 1 |
-| git: rebase, test, retry if main moved | 20 | 20.8 s (20.6-21.7) | 210 | 25.4 s (25.0-26.6) | 203 (202-210) |
-| git: one at a time under a lock | 20 | 20.7 s (20.4-21.0) | 20 | 23.7 s (22.5-24.0) | 20 |
-| jj: one at a time under a lock | 20 | 21.6 s (21.3-22.1) | 20 | 24.5 s (22.9-25.8) | 20 |
-| **fit land --verify** | 20 | 2.3 s (2.3-2.3) | 2 | 3.2 s (2.9-3.5) | 2 |
+| git: rebase, test, retry if main moved | 1 | 1.1 s (1.0-1.5) | 1 | 1.9 s (1.3-2.2) | 1 |
+| git: one at a time under a lock | 1 | 1.1 s (1.0-1.4) | 1 | 1.6 s (1.2-2.0) | 1 |
+| jj: one at a time under a lock | 1 | 1.2 s (1.0-1.4) | 1 | 1.9 s (1.1-2.3) | 1 |
+| **fit land --verify** | 1 | 1.2 s (1.1-1.5) | 1 | 1.9 s (1.3-2.3) | 1 |
+| git: rebase, test, retry if main moved | 20 | 91.8 s (73.2-123.0) | 206 (195-210) | 127.0 s (95.4-140.7) | 210 |
+| git: one at a time under a lock | 20 | 22.9 s (19.9-28.1) | 20 | 32.8 s (27.2-38.8) | 20 |
+| jj: one at a time under a lock | 20 | 24.3 s (20.5-29.1) | 20 | 30.7 s (25.2-43.3) | 20 |
+| **fit land --verify** | 20 | 2.6 s (2.2-3.1) | 2 | 4.3 s (3.0-5.2) | 2 |
 
 With 2 of 20 changes failing the tests. Every strategy landed the other 18:
 
 | Strategy | Agents | Linux | Test runs | macOS | Test runs |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| git: rebase, test, retry if main moved | 20 | 18.8 s (18.4-19.7) | 173 | 22.8 s (22.0-23.8) | 173 |
-| git: one at a time under a lock | 20 | 20.8 s (20.3-21.2) | 20 | 23.3 s (22.9-23.7) | 20 |
-| jj: one at a time under a lock | 20 | 21.5 s (20.8-22.6) | 20 | 24.1 s (23.2-24.8) | 20 |
-| **fit land --verify** | 20 | 13.0 s (10.9-14.0) | 12 (10-13) | 18.2 s (12.8-19.1) | 13 (10-15) |
+| git: rebase, test, retry if main moved | 20 | 98.3 s (74.1-102.0) | 173 (166-173) | 93.3 s (91.9-104.3) | 173 |
+| git: one at a time under a lock | 20 | 27.6 s (22.3-28.3) | 20 | 30.4 s (27.8-35.7) | 20 |
+| jj: one at a time under a lock | 20 | 28.6 s (23.2-29.9) | 20 | 31.6 s (28.2-37.9) | 20 |
+| **fit land --verify** | 20 | 13.6 s (12.5-20.4) | 11 (9-14) | 17.9 s (11.9-21.9) | 9 (7-13) |
 
-**Check it yourself.** The numbers come from
-[this public run](https://github.com/akacolf/fit/actions/runs/52178854651), and every
-measurement is in [`results/0.9.0`](results/0.9.0), with the versions and the checksum of the
-`fit` binary. This recomputes the medians:
+### Tests that wait
+
+A test suite that sleeps for one second, so parallel test runs do not slow each other down,
+which favours the retry strategy:
+
+| Strategy | Agents | Linux | Test runs | macOS | Test runs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| git: rebase, test, retry if main moved | 1 | 1.0 s (1.0-1.0) | 1 | 1.1 s (1.1-1.2) | 1 |
+| git: one at a time under a lock | 1 | 1.0 s (1.0-1.2) | 1 | 1.2 s (1.1-1.2) | 1 |
+| jj: one at a time under a lock | 1 | 1.0 s (1.0-1.1) | 1 | 1.1 s (1.1-1.1) | 1 |
+| **fit land --verify** | 1 | 1.1 s (1.1-1.1) | 1 | 1.3 s (1.2-1.3) | 1 |
+| git: rebase, test, retry if main moved | 20 | 20.7 s (20.4-20.8) | 210 | 25.6 s (25.3-28.0) | 210 (203-210) |
+| git: one at a time under a lock | 20 | 20.8 s (20.3-21.1) | 20 | 23.7 s (23.1-24.3) | 20 |
+| jj: one at a time under a lock | 20 | 21.5 s (20.9-21.6) | 20 | 25.5 s (24.9-27.1) | 20 |
+| **fit land --verify** | 20 | 2.3 s (2.2-2.4) | 2 | 3.5 s (3.1-3.7) | 2 |
+
+With 2 of 20 changes failing:
+
+| Strategy | Agents | Linux | Test runs | macOS | Test runs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| git: rebase, test, retry if main moved | 20 | 18.7 s (18.4-19.0) | 173 | 23.5 s (22.8-23.9) | 173 (166-173) |
+| git: one at a time under a lock | 20 | 20.6 s (20.3-21.0) | 20 | 23.7 s (22.9-24.7) | 20 |
+| jj: one at a time under a lock | 20 | 21.5 s (20.9-23.9) | 20 | 24.8 s (23.4-25.7) | 20 |
+| **fit land --verify** | 20 | 14.0 s (9.7-16.2) | 12 (9-15) | 15.9 s (12.5-16.6) | 13 (9-13) |
+
+Release 0.9.0 gave about the same with this suite: 2.3 s on Linux with none failing, and 13.0 s with 2.
+
+### Check it yourself
+
+The numbers come from these public runs, [with tests that compute](https://github.com/akacolf/fit/actions/runs/52554627224)
+and [with tests that wait](https://github.com/akacolf/fit/actions/runs/52554618699). Every
+measurement is in [`results/0.16.1`](results/0.16.1), with the versions and the checksum of the
+`fit` binary, and those of 0.9.0 are in [`results/0.9.0`](results/0.9.0). This recomputes the medians:
 
 ```sh
-bench/bench.py summary bench/results/0.9.0/*.json
+bench/bench.py summary bench/results/0.16.1/*.json
 ```
 
 To measure again, start the workflow `bench.yml` with `what` set to `land`, in a fork if you
 like. Linux is `ubuntu-latest` with 4 CPUs, macOS is `macos-latest` with 3. The macOS runners
-reported a load average above 100 when the benchmark started, the Linux ones 1.2 at most, so
-trust the Linux column more.
+reported a load average above 80 when the benchmark started, the Linux ones 2.3 at most, so
+trust the Linux columns more.
 
-**What this does not show:** the agents are scripts, the test suite only sleeps, and merge
-queues such as GitHub's, which can also test changes together, were not measured.
+**What this does not show:** the agents are scripts, both test suites are short and need no
+build or installed packages, and merge queues such as GitHub's, which can also test changes together, were not measured.
 
 **Where fit is slower:** a single agent, by 0.1 to 0.2 seconds here, because fit makes a clean
 checkout for the tests while the others test in the agent's own directory. Every failing change also
@@ -174,4 +205,4 @@ Saving still looks at every file, so it takes longer the more files there are.
 ## Not measured
 
 - GitButler, and real agents on real tasks, for example with CooperBench.
-- Repositories with more than 10,000 files, and real test suites.
+- Repositories with more than 10,000 files, and the test suites of real projects.

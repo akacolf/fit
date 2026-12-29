@@ -1,0 +1,55 @@
+{
+  "about": {
+    "fit": "fit 0.16.1",
+    "fit_sha256": "257f967bd46eed057d089f38257d3f734133b821d90e52832fd3efc154a88c59",
+    "git": "git version 2.56.1",
+    "jj": "jj 0.48.0-7c41378fabc3603d72c4b77fc3ab77cc0aab1412",
+    "system": "macOS-26.7.3-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpus": 3,
+    "load": 114.2,
+    "started": "2026-12-29T15:46:58Z",
+    "suite": "compute",
+    "bad": 2,
+    "work": 8,
+    "run": "https://github.com/akacolf/fit/actions/runs/52554627224"
+  },
+  "rows": [
+    {
+      "strategy": "git: rebase, test, retry if main moved",
+      "agents": 20,
+      "landed": 18,
+      "seconds": 104.3,
+      "test_runs": 173,
+      "main_states": 18,
+      "broken_states": 0
+    },
+    {
+      "strategy": "git: one at a time under a lock",
+      "agents": 20,
+      "landed": 18,
+      "seconds": 32.0,
+      "test_runs": 20,
+      "main_states": 18,
+      "broken_states": 0
+    },
+    {
+      "strategy": "jj: one at a time under a lock",
+      "agents": 20,
+      "landed": 18,
+      "seconds": 34.3,
+      "test_runs": 20,
+      "main_states": 18,
+      "broken_states": 0
+    },
+    {
+      "strategy": "fit land --verify",
+      "agents": 20,
+      "landed": 18,
+      "seconds": 11.9,
+      "test_runs": 7,
+      "main_states": 5,
+      "broken_states": 0
+    }
+  ]
+}

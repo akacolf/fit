@@ -89,7 +89,7 @@ which every step ran 9 times with each tool, and the last one 5 times.
 **fit is slower than git at most of these.** Whenever fit looks at a workspace, it also saves it, and
 it looks at one file after the other, while git uses several threads. Creating a workspace is faster
 on macOS, where files can be cloned. What fit gains comes from
-[landing at once](#landing-at-once) and from needing fewer commands, which this does not show.
+[landing at once](#landing-at-once), which this does not show.
 
 The numbers come from
 [this public run](https://github.com/akacolf/fit/actions/runs/52374376357), and every measurement is in

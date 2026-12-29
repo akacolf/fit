@@ -4,6 +4,7 @@
 
 use crate::store::{ObjectFormat, ObjectType, Oid};
 use crate::sys::{Mapped, OsStrExt};
+use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::fs;
 use std::hash::Hash;
@@ -113,8 +114,8 @@ impl Objects {
             Err(Missing) if self.find_packs() => self.look(id)?,
             other => other?,
         };
-        match Oid::hash_object_ext(found.0, &found.1, self.format) {
-            Ok(real) if real == id => {
+        match self.is(id, found.0, &found.1) {
+            true => {
                 if found.0 != ObjectType::Blob && found.1.len() <= SMALL {
                     lock(&self.small).add(id, found.clone());
                 }
@@ -122,6 +123,19 @@ impl Objects {
             }
             _ => Err(Damaged("the content does not match the id")),
         }
+    }
+
+    /// Whether the content is not damaged. libgit2 also looks for contents that were made to
+    /// have the id of another, which takes several times as long. It does so when objects come
+    /// in, and what is here already only has to be what came in.
+    fn is(&self, id: Oid, kind: ObjectType, content: &[u8]) -> bool {
+        if self.format != ObjectFormat::Sha1 {
+            return Oid::hash_object_ext(kind, content, self.format).is_ok_and(|real| real == id);
+        }
+        let mut hash = Sha1::new();
+        hash.update(format!("{} {}\0", kind.str(), content.len()));
+        hash.update(content);
+        hash.finalize()[..] == *id.as_bytes()
     }
 
     fn look(&self, id: Oid) -> Read<Object> {

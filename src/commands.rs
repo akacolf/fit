@@ -11,7 +11,9 @@ use crate::hooks;
 use crate::known::Known;
 use crate::queue::{self, Answer, Request};
 use crate::remote;
-use crate::repo::{Checkpoint, Kind, Lock, Meta, Repo, Verify, Workspace, validate_name};
+use crate::repo::{
+    Checkpoint, Kind, Lock, Meta, Prepared, Repo, Verify, Workspace, prepare_state, validate_name,
+};
 use crate::signoff::SignOff;
 use crate::store::Index;
 use crate::verify::{run_logged, run_shown};
@@ -187,20 +189,46 @@ fn spawn_locked(repo: &Repo, cwd: &Path, args: Spawn, ws_lock: Lock, lock: Lock)
         Some(p) => cwd.join(p),
         None => repo.make_home()?.join(&args.name),
     };
-    if let Some(parent) = path.parent() {
+    let mut place = path.clone();
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
         fs::create_dir_all(parent)?;
+        place = crate::sys::canonicalize(parent)?.join(name);
     }
-    worktree::add(&repo.git, &path, &base, &repo.root, &only, lock)?;
-
-    let ws = Workspace {
+    let mut ws = Workspace {
         name: args.name,
-        path: crate::sys::canonicalize(&path)?,
+        path: place,
         target,
         agent: args.agent,
         warm: args.warm,
         only,
     };
-    let created = populate(repo, &ws, &base, origin.as_ref());
+    // What has to reach the disk goes first, while there is little to write.
+    let port = env::port(repo, &ws.name)?;
+    let mut ready = match origin {
+        None => Some(repo.announce(&ws, &base)?),
+        Some(_) => None,
+    };
+    step("announced");
+    let made = worktree::add(&repo.git, &path, &base, &repo.root, &ws.only, lock)
+        .and_then(|_| Ok(crate::sys::canonicalize(&path)?));
+    match made {
+        Ok(real) if real == ws.path => {}
+        // A link leads there, so what was prepared is wrong.
+        Ok(real) => {
+            ws.path = real;
+            if let Some((_, file)) = &mut ready {
+                *file = prepare_state(&repo.state_file(&ws.name), &ws)?;
+            }
+        }
+        Err(e) => {
+            if ready.is_some() {
+                let _ = repo.git.delete_ref(&Repo::ws_ref(&ws.name), None);
+                let _ = repo.forget(&ws.name);
+            }
+            return Err(e);
+        }
+    }
+    let created = populate(repo, &ws, &base, origin.as_ref(), ready);
     let head = match created {
         Ok(head) => head,
         Err(e) => {
@@ -212,7 +240,6 @@ fn spawn_locked(repo: &Repo, cwd: &Path, args: Spawn, ws_lock: Lock, lock: Lock)
         }
     };
 
-    let port = env::port(repo, &ws.name)?;
     drop(ws_lock);
     if let Some(command) = &args.setup
         && let Err(e) = env::set_up(repo, &ws, command)
@@ -251,6 +278,7 @@ fn populate(
     ws: &Workspace,
     base: &str,
     origin: Option<&Checkpoint>,
+    ready: Option<(Checkpoint, Prepared)>,
 ) -> Result<Checkpoint> {
     repo.init_index(ws, base)?;
     let base_tree = repo.git.tree_of(base)?;
@@ -274,6 +302,11 @@ fn populate(
             "unknown_branch",
             format!("branch '{}' was deleted meanwhile", ws.target),
         ));
+    }
+    if let Some((head, file)) = ready {
+        repo.reveal(ws, &head)?;
+        file.put()?;
+        return Ok(head);
     }
     let head = repo.write(ws, &tree, &[parent], None, Meta::new(ws, Kind::Spawn, base))?;
     repo.reveal(ws, &head)?;

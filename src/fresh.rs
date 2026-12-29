@@ -18,6 +18,7 @@ use crate::git::Git;
 use crate::objects::{self, Objects};
 use crate::store::{self, ConfigLevel, IndexEntry, ObjectFormat, ObjectType, Oid, Repository};
 use crate::sys::{self, Dir, MetadataExt, OsStrExt};
+use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, Metadata, OpenOptions};
@@ -517,7 +518,8 @@ pub fn fill(
             data[at + 4 * i..at + 4 * i + 4].copy_from_slice(&number.to_be_bytes());
         }
     }
-    data.extend(store::sha1(&data)?);
+    let sum = Sha1::digest(&data);
+    data.extend_from_slice(&sum);
     put(&index, &data)
 }
 

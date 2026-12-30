@@ -8,6 +8,8 @@ license = "MIT"
 repository = "https://github.com/akacolf/fit"
 keywords = ["git", "vcs", "agents", "worktree", "cli"]
 categories = ["command-line-utilities", "development-tools"]
+# What crates.io gets: only what it takes to build fit. `fit update` has the install scripts in it.
+include = ["/src", "/install.sh", "/install.ps1", "/README.md", "/LICENSE"]
 
 [[bin]]
 name = "fit"

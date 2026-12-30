@@ -109,11 +109,11 @@ fn managed(exe: &Path, latest: &str) -> Option<(&'static str, String)> {
         let command = format!("sudo dnf install {files}/fit-vcs-{latest}-1.{arch}.rpm");
         return Some(("dnf", command));
     }
-    if installed_by_cargo(exe.parent()?) {
-        let command = format!("cargo install --git {REPO} --tag v{latest} fit-vcs");
-        return Some(("cargo", command));
-    }
-    None
+    let command = match installed_by_cargo(exe.parent()?)? {
+        Source::Registry => format!("cargo install --locked fit-vcs --version {latest}"),
+        Source::Repository => format!("cargo install --git {REPO} --tag v{latest} fit-vcs"),
+    };
+    Some(("cargo", command))
 }
 
 #[cfg(unix)]
@@ -215,11 +215,22 @@ pub fn is_newer(version: &str, than: &str) -> Option<bool> {
     Some(new > old || (new == old && pre))
 }
 
-/// Cargo keeps a list of what it installed next to its `bin` directory.
-fn installed_by_cargo(dir: &Path) -> bool {
-    dir.parent()
-        .and_then(|root| fs::read_to_string(root.join(".crates.toml")).ok())
-        .is_some_and(|list| list.contains("\"fit-vcs "))
+/// Where cargo got fit from.
+enum Source {
+    /// crates.io
+    Registry,
+    Repository,
+}
+
+/// Cargo keeps a list of what it installed next to its `bin` directory, with lines such as
+/// `"fit-vcs 0.17.1 (registry+https://github.com/rust-lang/crates.io-index)" = ["fit"]`.
+fn installed_by_cargo(dir: &Path) -> Option<Source> {
+    let list = fs::read_to_string(dir.parent()?.join(".crates.toml")).ok()?;
+    let ours = list.lines().find(|line| line.starts_with("\"fit-vcs "))?;
+    Some(match ours.contains("(registry+") {
+        true => Source::Registry,
+        false => Source::Repository,
+    })
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ use crate::files::Look;
 use crate::git::{By, CHECKPOINT_PREFIX, Expect, Git, Merge, SKIP_WORKTREE, oid, tree_at};
 use crate::index::IndexFile;
 use crate::listings::Listings;
+use crate::lockfile::{self, LockFile};
 use crate::names;
 use crate::store;
 use crate::sys::OsStrExt;
@@ -172,49 +173,30 @@ pub struct SharedIndex {
     pub repo: store::Repository,
     index: PathBuf,
     copy: PathBuf,
-    lock: PathBuf,
+    _lock: LockFile,
 }
 
 impl SharedIndex {
     pub fn take(dir: &Path) -> Result<Self> {
         let repo = Git::at(dir).open()?;
         let file = |name: &str| repo.path().join(name);
-        let (index, lock) = (file("index"), file("index.lock"));
-        let mut tries = 0;
-        loop {
-            match File::options().write(true).create_new(true).open(&lock) {
-                Ok(mut file) => {
-                    if let Err(e) = write!(file, "fit {}", std::process::id()) {
-                        drop(file); // Windows keeps what is open
-                        let _ = fs::remove_file(&lock);
-                        return Err(e.into());
-                    }
-                    break;
-                }
-                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
-                Err(_) if abandoned(&lock) => drop(fs::remove_file(&lock)),
-                // Most programs only take a moment.
-                Err(_) if tries < 200 => {
-                    tries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(_) => {
-                    return Err(Error::new(
-                        "target_busy",
-                        format!(
-                            "another program is changing {}; if none is running, remove {}",
-                            dir.display(),
-                            lock.display()
-                        ),
-                    ));
-                }
-            }
-        }
+        let lock = file("index.lock");
+        let Some(held) = LockFile::take(lock.clone(), lockfile::PATIENCE)? else {
+            return Err(Error::new(
+                "target_busy",
+                format!(
+                    "another program is changing {}; if none is running, remove {}",
+                    dir.display(),
+                    lock.display()
+                ),
+            ));
+        };
+        let index = file("index");
         let shared = Self {
             copy: file("index.fit"),
             repo,
             index,
-            lock,
+            _lock: held,
         };
         match access::copy_file(&shared.index, &shared.copy) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -235,7 +217,6 @@ impl SharedIndex {
 impl Drop for SharedIndex {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.copy);
-        let _ = fs::remove_file(&self.lock);
     }
 }
 
@@ -246,15 +227,6 @@ fn read_workspace(file: &Path, bytes: &[u8]) -> Result<Workspace> {
          spawn <new name> --from refs/fit/ws/{name}"
     );
     read_state(file, bytes, &advice)
-}
-
-/// Whether a lock was left by a fit that was killed.
-fn abandoned(lock: &Path) -> bool {
-    let owner = fs::read_to_string(lock).unwrap_or_default();
-    owner
-        .strip_prefix("fit ")
-        .and_then(|pid| pid.parse().ok())
-        .is_some_and(|pid| !sys::is_running(pid))
 }
 
 /// Held for as long as the value lives; the OS releases it if fit dies.
@@ -741,7 +713,7 @@ impl Repo {
                 }
                 drop((from, to));
                 shared.finish()?;
-                hooks::tell(&Git::at(&dir).open()?, "post-merge", &["0"], "");
+                hooks::tell_later(&dir, "post-merge", &["0"]);
                 Ok(())
             }
             None => {
@@ -774,8 +746,7 @@ impl Repo {
         }
         drop((from, to));
         shared.finish()?;
-        let there = Git::at(dir).open()?;
-        hooks::tell(&there, "post-checkout", &[&old, commit, "1"], "");
+        hooks::tell_later(dir, "post-checkout", &[&old, commit, "1"]);
         Ok(())
     }
 
@@ -1085,7 +1056,13 @@ impl Repo {
                 id: base,
             });
         }
-        self.checkpoint(&name)
+        self.checkpoint(&name).map_err(|e| {
+            if ws.is_main() || self.has_workspace(&ws.name) {
+                return e;
+            }
+            // By another command, while this one waited for the lock.
+            dropped_meanwhile(&ws.name)
+        })
     }
 
     /// Give the workspace new files and the newer base they belong to.
@@ -1315,6 +1292,13 @@ impl Repo {
         }
         self.git.merge(tip, &self.as_change(tree, base)?)
     }
+}
+
+pub fn dropped_meanwhile(name: &str) -> Error {
+    Error::new(
+        "unknown_workspace",
+        format!("workspace '{name}' was dropped meanwhile"),
+    )
 }
 
 /// The commit message that stores a checkpoint's facts.

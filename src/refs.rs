@@ -3,15 +3,19 @@
 //! Only sure answers are given. For all else, such as `main@{1}` or a damaged file, the
 //! answer is `None`, and the caller asks libgit2.
 
+use crate::error::{Error, Result};
+use crate::lockfile::{self, LockFile};
 use crate::objects::{Object, first_id, ids};
 use crate::rules::is_ref_name;
 use crate::store::{ObjectFormat, ObjectType, Oid};
-use crate::sys::Mapped;
-use crate::sys::MetadataExt;
-use std::fs;
+use crate::sys::{self, Mapped, MetadataExt};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
 use std::io::ErrorKind::{IsADirectory, NotADirectory, NotFound};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// How many symbolic refs can lead from one to the next, as in libgit2.
 const LONGEST_CHAIN: usize = 5;
@@ -303,6 +307,162 @@ impl Refs {
     }
 }
 
+// Changing the file with many refs. libgit2 does not do so here: it reads the file before it
+// takes the lock on it, and writes what it read. Refs that git, or another fit, has put there in
+// between would be lost, as their own files are gone by then, and deleted ones would be back.
+impl Refs {
+    fn lock_pack(&self) -> Result<LockFile> {
+        let lock = self.common.join("packed-refs.lock");
+        LockFile::take(lock.clone(), lockfile::PATIENCE)?.ok_or_else(|| {
+            let why = "another program is changing packed-refs; if none is running, remove";
+            Error::new("git_failed", format!("{why} {}", lock.display()))
+        })
+    }
+
+    /// The caller has the lock, which stays: git would replace the file with the lock itself.
+    fn write_pack(&self, content: &[u8]) -> Result<()> {
+        let new = self.common.join("packed-refs.fit");
+        let mut file = File::create(&new)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file); // Windows does not rename what is open
+        // It would have to be closed there.
+        *self.pack.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        sys::replace(new, self.common.join("packed-refs"))?;
+        Ok(sys::flush(&self.common)?)
+    }
+
+    /// Take a ref out of the file with many refs, so that libgit2 can delete or rename it
+    /// without changing that file, and nobody can put it back there while the result lives.
+    /// Says whether the ref may be gone with that, which is only so if it need not be kept.
+    /// Refuses if it is no longer at `old`.
+    pub fn take_out(&self, name: &str, old: &str, keep: bool) -> Result<(LockFile, bool)> {
+        let lock = self.lock_pack()?;
+        let unclear = || Error::new("git_failed", "packed-refs cannot be read");
+        let Ref::Id(id) = self.packed(name).ok_or_else(unclear)? else {
+            return Ok((lock, false));
+        };
+        let own = self.common.join(name);
+        let alone = !own.is_file();
+        if alone && id.to_string() != old {
+            return Err(Error::new("git_failed", format!("{name} has moved")));
+        }
+        if alone && keep {
+            fs::create_dir_all(own.parent().unwrap_or(&self.common))?;
+            let held = self.common.join(format!("{name}.lock"));
+            let busy = || Error::new("git_failed", format!("another program is changing {name}"));
+            let _held = LockFile::take(held, lockfile::PATIENCE)?.ok_or_else(busy)?;
+            if !own.is_file() {
+                let new = self.common.join("packed-refs.fit");
+                let mut file = File::create(&new)?;
+                file.write_all(format!("{id}\n").as_bytes())?;
+                file.sync_all()?;
+                drop(file);
+                sys::replace(new, &own)?;
+            }
+        }
+        let pack = self.pack().flatten().ok_or_else(unclear)?;
+        let mut rest = Vec::with_capacity(pack.len());
+        let mut out = false;
+        for line in pack.split_inclusive(|b| *b == b'\n') {
+            // Where a tag leads goes with it.
+            if line[0] != b'^' {
+                let found = self.line(line.strip_suffix(b"\n").unwrap_or(line));
+                out = found.is_some_and(|(_, found)| found == name.as_bytes());
+            }
+            if !out {
+                rest.extend(line);
+            }
+        }
+        drop(pack);
+        self.write_pack(&rest)?;
+        Ok((lock, !keep))
+    }
+
+    /// Put all refs into one file, and remove their own. Says whether that could be done.
+    pub fn pack_all(&self, read: &dyn Fn(Oid) -> Option<Object>) -> Result<bool> {
+        let _lock = self.lock_pack()?;
+        // To each name, its id and where that leads if it is a tag.
+        let mut all: BTreeMap<Vec<u8>, (Oid, Option<Oid>)> = BTreeMap::new();
+        let end = |id: Oid| {
+            let object = read(id).filter(|o| o.0 == ObjectType::Tag)?;
+            Some(peel(id, object, None, read)?.0)
+        };
+        let Some(pack) = self.pack() else {
+            return Ok(false);
+        };
+        if let Some(pack) = pack {
+            let Some((_, lines)) = body(&pack) else {
+                return Ok(false);
+            };
+            // Without this word, tags may be there that nobody has followed.
+            let head = &pack[..pack.len() - lines.len()];
+            let mut words = head.split(|b| b.is_ascii_whitespace());
+            let followed = words.any(|word| word == b"fully-peeled");
+            let mut last = None;
+            for line in lines.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+                if let Some(to) = line.strip_prefix(b"^") {
+                    let found = last.as_ref().and_then(|name| all.get_mut(name));
+                    let (Some(found), Some(to)) = (found, self.id(to.trim_ascii_end())) else {
+                        return Ok(false);
+                    };
+                    found.1 = Some(to);
+                    continue;
+                }
+                let Some((id, name)) = self.line(line) else {
+                    return Ok(false);
+                };
+                let to = if followed { None } else { end(id) };
+                all.insert(name.to_vec(), (id, to));
+                last = Some(name.to_vec());
+            }
+        }
+        let mut names = Vec::new();
+        if names_in(&self.common.join("refs"), "refs/", &mut names).is_none() {
+            return Ok(false);
+        }
+        let mut packed = Vec::new();
+        for name in names {
+            let file = self.common.join(&name);
+            // Those that lead to another ref, or to nothing, stay.
+            if is_shared(&name)
+                && is_ref_name(&name)
+                && fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file())
+                && let Ok(content) = fs::read(&file)
+                && let Some(Ref::Id(id)) = self.parse(&content)
+                && read(id).is_some()
+            {
+                all.insert(name.clone().into_bytes(), (id, end(id)));
+                packed.push((name, id));
+            }
+        }
+        if packed.is_empty() {
+            return Ok(true);
+        }
+        let mut content = b"# pack-refs with: peeled fully-peeled sorted \n".to_vec();
+        for (name, (id, to)) in &all {
+            content.extend(format!("{id} ").as_bytes());
+            content.extend(name);
+            content.push(b'\n');
+            if let Some(to) = to {
+                content.extend(format!("^{to}\n").as_bytes());
+            }
+        }
+        self.write_pack(&content)?;
+        for (name, id) in packed {
+            let file = self.common.join(&name);
+            // Whoever is changing it leaves a file that counts.
+            let held = self.common.join(format!("{name}.lock"));
+            if let Ok(Some(_held)) = LockFile::take(held, Duration::ZERO)
+                && fs::read(&file).is_ok_and(|now| self.parse(&now) == Some(Ref::Id(id)))
+            {
+                let _ = fs::remove_file(&file);
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// Follow tags to what is wanted, or to anything that is no tag.
 pub fn peel(
     mut id: Oid,
@@ -401,10 +561,11 @@ impl<'a> Iterator for Lines<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::{Git, text};
     use crate::objects::Objects;
     use crate::store::Repository;
     use std::process::Command;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
@@ -552,6 +713,103 @@ mod tests {
         "main~99999999999",
         ":/side",
     ];
+
+    #[test]
+    fn refs_are_packed_as_git_does_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = tmp.path();
+        git(at, &["init", "-q", "-b", "main"]);
+        git(at, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(at, &["tag", "-a", "v1", "-m", "v1"]);
+        git(at, &["tag", "-a", "v1-again", "v1", "-m", "a tag of a tag"]);
+        git(at, &["branch", "side/a"]);
+        // Some are packed already, and one of these has changed.
+        git(at, &["pack-refs", "--all"]);
+        git(at, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        git(at, &["tag", "plain"]);
+        git(at, &["tag", "-a", "v2", "-m", "v2"]);
+        git(
+            at,
+            &["symbolic-ref", "refs/remotes/o/HEAD", "refs/heads/main"],
+        );
+        let shown = git(at, &["show-ref", "-d"]);
+        let all = Git::at(at);
+        assert!(all.pack_refs().unwrap());
+        assert_eq!(git(at, &["show-ref", "-d"]), shown);
+        assert!(!at.join(".git/refs/heads/main").exists());
+        let ours = fs::read(at.join(".git/packed-refs")).unwrap();
+        // It writes the file again if a ref is new to it.
+        git(at, &["tag", "zzz"]);
+        git(at, &["pack-refs", "--all"]);
+        git(at, &["tag", "-d", "zzz"]);
+        let theirs = fs::read(at.join(".git/packed-refs")).unwrap();
+        assert_eq!(text(&ours), text(&theirs));
+        compare(at, &["main~1", "v1^{}"]);
+
+        // Nothing is deleted that someone has changed since.
+        let refs = Git::at(at).open().unwrap();
+        let refs = Refs::at(refs.path(), refs.commondir(), refs.object_format()).unwrap();
+        assert!(
+            refs.take_out("refs/tags/v2", &"0".repeat(40), false)
+                .is_err()
+        );
+
+        // What was deleted or renamed is not in there any more, nor back.
+        all.delete_branch("side/a").unwrap();
+        all.delete_ref("refs/tags/v1-again", None).unwrap();
+        all.rename_branch("main", "trunk").unwrap();
+        let rest = git(at, &["for-each-ref", "--format=%(refname)"]);
+        let wanted = "refs/heads/trunk\nrefs/tags/plain\nrefs/tags/v1\nrefs/tags/v2";
+        assert_eq!(rest, wanted);
+        // It led to the branch that has another name now, which fsck would call an error.
+        git(at, &["symbolic-ref", "-d", "refs/remotes/o/HEAD"]);
+        git(at, &["fsck"]);
+    }
+
+    #[test]
+    fn no_ref_is_lost_or_back_while_others_are_deleted_and_packed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = tmp.path();
+        git(at, &["init", "-q", "-b", "main"]);
+        git(at, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let id = git(at, &["rev-parse", "HEAD"]);
+        let name = |who: &str, i: usize| format!("refs/fit/{who}/{i}");
+        const COUNT: usize = 60;
+        std::thread::scope(|scope| {
+            let workers = ["a", "b"].map(|who| {
+                let (id, name) = (&id, &name);
+                scope.spawn(move || {
+                    let mine = Git::at(at);
+                    for i in 0..COUNT {
+                        let expect = crate::git::Expect::Missing;
+                        mine.update_ref(&name(who, i), id, expect).unwrap();
+                        if i % 2 == 0 {
+                            mine.delete_ref(&name(who, i), Some(id)).unwrap();
+                        }
+                    }
+                })
+            });
+            let busy = || !workers.iter().all(|w| w.is_finished());
+            std::thread::scope(|packers| {
+                packers.spawn(|| {
+                    while busy() {
+                        Git::at(at).pack_refs().unwrap();
+                    }
+                });
+                while busy() {
+                    git(at, &["pack-refs", "--all"]);
+                }
+            });
+        });
+        let mut wanted = vec!["refs/heads/main".to_string()];
+        for who in ["a", "b"] {
+            wanted.extend((1..COUNT).step_by(2).map(|i| name(who, i)));
+        }
+        wanted.sort();
+        let there = git(at, &["for-each-ref", "--format=%(refname)"]);
+        let there: Vec<&str> = there.lines().collect();
+        assert_eq!(there, wanted);
+    }
 
     #[test]
     fn revisions_mean_what_libgit2_takes_them_for() {

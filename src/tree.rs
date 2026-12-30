@@ -105,7 +105,7 @@ pub fn commit(repo: &Repo, message: &str, signoff: SignOff, allow_secrets: bool)
     let id = here.commit_tree(&tree, &parents, &message, By::User)?;
     let expected = tip.as_deref().map_or(Expect::Missing, Expect::Id);
     here.update_ref(&format!("refs/heads/{branch}"), &id, expected)?;
-    hooks::tell(&r, "post-commit", &[], "");
+    hooks::tell_later(dir, "post-commit", &[]);
     let names: Vec<String> = here
         .changes(&before, &id)?
         .into_iter()

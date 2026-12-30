@@ -1,13 +1,14 @@
 //! The hooks that people have set up for git, run the way git runs them.
 
 use crate::error::{Error, Result};
-use crate::git::text;
+use crate::git::{Git, text};
 use crate::store::Repository;
 use crate::{names, sys};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 
 /// The file of a hook, if there is one that can run.
 pub fn find(repo: &Repository, name: &str) -> Option<PathBuf> {
@@ -48,6 +49,31 @@ pub fn run(repo: &Repository, name: &str, args: &[&str], input: &str) -> Result<
 pub fn tell(repo: &Repository, name: &str, args: &[&str], input: &str) {
     if let Err(e) = run(repo, name, args, input) {
         eprintln!("warning: {}", e.message);
+    }
+}
+
+/// A hook that is only told what was done: where it runs, its name, and its arguments.
+type Told = (PathBuf, &'static str, Vec<String>);
+static LATER: Mutex<Vec<Told>> = Mutex::new(Vec::new());
+
+/// `tell`, once this command has let go of its locks. Like those of git, such a hook can take
+/// long, as when it installs something, and can use fit itself. With the lock on the
+/// repository, everyone else would wait for the first, and the second would never end.
+pub fn tell_later(dir: &Path, name: &'static str, args: &[&str]) {
+    let args = args.iter().map(|arg| arg.to_string()).collect();
+    let mut later = LATER.lock().unwrap_or_else(|e| e.into_inner());
+    later.push((dir.to_path_buf(), name, args));
+}
+
+/// Tell the hooks that wait for it. The caller holds no lock.
+pub fn tell_now() {
+    let all = std::mem::take(&mut *LATER.lock().unwrap_or_else(|e| e.into_inner()));
+    for (dir, name, args) in all {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match Git::at(&dir).open() {
+            Ok(repo) => tell(&repo, name, &args, ""),
+            Err(e) => eprintln!("warning: {}", e.message),
+        }
     }
 }
 

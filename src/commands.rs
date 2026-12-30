@@ -913,13 +913,16 @@ pub fn land(repo: &Repo, ws: &Workspace, args: Land) -> Result<Report> {
         }
     }
     let checked = checked.as_deref();
-    let mut landed = match args.verify {
+    let landed = match args.verify {
         Some(command) => {
             let limits = (args.timeout_secs, args.reruns, args.jobs);
             land_tested(repo, ws, message, command, limits, (&args.paths, checked))
         }
         None => land_now(repo, ws, &message, args.verified, (&args.paths, checked)),
-    }?;
+    };
+    // Now, and not at the end of a `deliver`, which waits for checks first.
+    hooks::tell_now();
+    let mut landed = landed?;
     if !args.paths.is_empty() {
         tell_rest(repo, ws, &mut landed);
     }
@@ -1003,6 +1006,8 @@ fn ask_hooks(
     if !any.has_hooks(&here) {
         return Ok(None);
     }
+    // The hooks get the changes and the message in files that all landings from here use.
+    let _alone = repo.lock(&format!("_hooks-{}", ws.name))?;
     let mut before = None;
     // One that formats files changes them the first time, and agrees the second time.
     for _ in 0..2 {
@@ -1467,8 +1472,7 @@ fn drop_if(repo: &Repo, ws: &Workspace, teardown: bool, only_landed: bool) -> Re
     repo.git
         .delete_ref(&Repo::ws_ref(&ws.name), Some(&head.id))?;
     // A later workspace of the same name is about something else.
-    claims::release(repo, ws, &[])?;
-    repo.forget(&ws.name)?;
+    claims::forget_with(repo, &ws.name, || repo.forget(&ws.name))?;
     if repo.workspaces()?.is_empty() {
         queue::tidy(repo);
     }

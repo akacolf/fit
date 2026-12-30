@@ -6,8 +6,9 @@
     bench/bench.py lose    # what survives a wiped working tree?
     bench/bench.py kill    # what survives kill -9 during a landing?
     bench/bench.py scale   # how long do commands take in a big repository?
-    bench/bench.py everyday  # the same everyday steps, with git and with fit
-    bench/bench.py summary results/*.json   # medians of several runs of land
+    bench/bench.py everyday  # the same everyday steps, with git, jj and fit
+    bench/bench.py agents  # everyday steps by many agents at the same moment
+    bench/bench.py summary results/*.json   # medians of several runs of land, everyday or agents
 
 Needs only Python 3, git and fit; Jujutsu is included if there is a `jj`.
 No AI is involved: the agents are scripts, so anyone can repeat this.
@@ -15,6 +16,7 @@ No AI is involved: the agents are scripts, so anyone can repeat this.
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import platform
@@ -439,6 +441,20 @@ def bench_kill(opts):
     return rows
 
 
+def used():
+    """CPU seconds of all programs that were started and are over."""
+    now = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return now.ru_utime + now.ru_stime
+
+
+def timed(cwd, commands):
+    """Seconds and CPU seconds that the commands take together, and what the last one printed."""
+    start, before = time.monotonic(), used()
+    for command in commands:
+        output = run(cwd, *command).stdout
+    return time.monotonic() - start, used() - before, output
+
+
 def big_repo(home, files, lines=170):
     """100 files to a directory, of 2 KB unless told otherwise, made by fast-import."""
     repo = home / "proj"
@@ -522,10 +538,6 @@ def bench_space(opts):
     files are of 20 KB, as some file systems keep small ones elsewhere."""
     home = Path(tempfile.mkdtemp(prefix="fit-bench-")).resolve()
 
-    def used():
-        now = resource.getrusage(resource.RUSAGE_CHILDREN)
-        return now.ru_utime + now.ru_stime
-
     def free():
         os.sync()
         disk = os.statvfs(home)
@@ -566,16 +578,6 @@ def bench_everyday(opts):
     home = Path(tempfile.mkdtemp(prefix="fit-bench-")).resolve()
     count = iter(range(10**6))
     rows = []
-
-    def used():
-        now = resource.getrusage(resource.RUSAGE_CHILDREN)
-        return now.ru_utime + now.ru_stime
-
-    def timed(cwd, commands):
-        start, before = time.monotonic(), used()
-        for command in commands:
-            run(cwd, *command)
-        return time.monotonic() - start, used() - before
 
     try:
         repo, fit = big_repo(home, opts.files), opts.fit
@@ -669,9 +671,466 @@ def bench_everyday(opts):
             wanted = (ws / "p0/m0/0.txt").read_text().strip()
             if git(repo, "show", f"{commit}:p0/m0/0.txt") != wanted:
                 raise RuntimeError(f"{commit} does not have the last edit")
+        shutil.rmtree(home / "proj.fit")
+        for tree in (by_git, by_jj):
+            shutil.rmtree(tree, ignore_errors=True)
+        git(repo, "worktree", "prune")
+        return rows + wide_steps(opts, home, repo)
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+# How each tool does a step. What stands in braces is filled in for each run.
+WAYS = {
+    "git": {
+        "clone": [["clone", "-q", "{remote}", "{to}"]],
+        "commit": [["commit", "-qam", "{message}"]],
+        "push": [["push", "-q"]],
+        "fetch": [["fetch", "-q"]],
+        "pull": [["pull", "-q", "--ff-only"]],
+        "switch": [["switch", "-q", "{branch}"]],
+        "merge": [["merge", "-q", "--no-edit", "{branch}"]],
+        "start": [["switch", "-qc", "work", "main"]],
+        "workspace": [["worktree", "add", "-q", "-b", "{name}", "{to}", "main"]],
+        # If the first attempt failed, it may have left the branch behind.
+        "workspace again": [["worktree", "add", "-q", "-B", "{name}", "{to}", "main"]],
+        "status": [["status"]],
+        "save": [["add", "-A"], ["commit", "-qm", "{message}"]],
+        "undo": [["reset", "-q", "--hard", "HEAD~1"]],
+        "why": [["blame", "-L", "{line},{line}", "{file}"]],
+        "compare": [["diff", "{old}", "{new}"]],
+    },
+    "fit": {
+        "clone": [["clone", "{remote}", "{to}"]],
+        "commit": [["commit", "-m", "{message}"]],
+        "push": [["push"]],
+        "fetch": [["fetch"]],
+        "pull": [["pull"]],
+        "switch": [["switch", "{branch}"]],
+        "merge": [["merge", "{branch}"]],
+        "start": [["start", "work", "--from", "main"]],
+        "workspace": [["start", "{name}", "--from", "main"]],
+        "status": [["status"]],
+        "save": [["checkpoint", "-m", "{message}"]],
+        "undo": [["undo"]],
+        "why": [["why", "{file}:{line}"]],
+        # Without --all, it would leave out long files.
+        "compare": [["diff", "--all", "{old}", "{new}"]],
+    },
+    "jj": {
+        "clone": [["git", "clone", "{remote}", "{to}"]],
+        "commit": [["commit", "-m", "{message}"], ["bookmark", "set", "main", "-r", "@-"]],
+        "push": [["git", "push", "-b", "main"]],
+        "fetch": [["git", "fetch"]],
+        "pull": [["git", "fetch"], ["new", "main"]],
+        "switch": [["new", "{branch}"]],
+        "merge": [["new", "-m", "merge", "@-", "{branch}"]],
+        "start": [["new", "main"]],
+        "workspace": [["workspace", "add", "-r", "main", "{to}"]],
+        "status": [["status"]],
+        "save": [["commit", "-m", "{message}"]],
+        # `jj undo` would leave the edits in the files.
+        "undo": [["abandon", "@-"]],
+        # It has no way to ask for one line.
+        "why": [["file", "annotate", "{file}"]],
+        "compare": [["diff", "--git", "--from", "{old}", "--to", "{new}"]],
+    },
+}
+
+
+class Tool:
+    """git, fit or jj, with a clone and a remote of its own, made by itself."""
+
+    def __init__(self, name, program, home, remote):
+        self.name, self.program, self.remote = name, program, remote
+        self.repo = self.work = home / name / "proj"
+        self.repo.parent.mkdir()
+        if name == "jj":
+            config = home / "jj.toml"
+            config.write_text('[user]\nname = "Bench"\nemail = "bench@example.com"\n')
+            os.environ["JJ_CONFIG"] = str(config)
+        self.do("clone", at=home, remote=remote, to=self.repo)
+        for key, value in {
+            "user.name": "Bench", "user.email": "bench@example.com",
+            "commit.gpgsign": "false", "gc.auto": "0",
+        }.items():
+            git(self.repo, "config", key, value)
+
+    def commands(self, step, **values):
+        return [[self.program, *(word.format(**values) for word in command)]
+                for command in WAYS[self.name][step]]
+
+    def do(self, step, at=None, **values):
+        return timed(at or self.work, self.commands(step, **values))
+
+    def saved(self):
+        """The commit that holds the last save. HEAD of jj is the parent of its working copy."""
+        ref = "refs/fit/ws/work" if self.name == "fit" else "HEAD"
+        return git(self.repo, "rev-parse", ref)
+
+
+def add_commits(repo, branch, changes, start=None):
+    """A commit for each dict of files and texts, without touching a working tree."""
+    p = subprocess.Popen(["git", "fast-import", "--quiet"], cwd=repo, stdin=subprocess.PIPE)
+    for i, (message, files) in enumerate(changes):
+        p.stdin.write(f"commit refs/heads/{branch}\ncommitter Bench <bench@example.com> "
+                      f"{1000000000 + i} +0000\ndata {len(message)}\n{message}\n".encode())
+        if i == 0:
+            p.stdin.write(f"from refs/heads/{start or branch}^0\n".encode())
+        for path, text in files.items():
+            p.stdin.write(f"M 100644 inline {path}\ndata {len(text)}\n{text}\n".encode())
+    p.stdin.close()
+    if p.wait():
+        raise RuntimeError("git fast-import failed")
+
+
+def spread(files, count, offset):
+    """`count` files of a big_repo with their texts, in as many directories as there are."""
+    numbers = [(k * (files // count) + offset) % files for k in range(count)]
+    return {f"p{i // 5000}/m{i // 100 % 50}/{i}.txt": f"value {i}\n" * 170 for i in numbers}
+
+
+def must(fine, what):
+    if not fine:
+        raise RuntimeError(what)
+
+
+def wide_steps(opts, home, seed):
+    """The steps with a remote, with other branches, and with files that come and go. Each tool has
+    a clone and a remote of its own. After every step, not timed, git says if it did its work."""
+    count, rows = itertools.count(), []
+    story, story_lines = "p0/m0/story.txt", [f"line {n}" for n in range(200)]
+
+    def history():
+        """1000 commits, of which every fifth changes one line of the same file."""
+        for k in range(1000):
+            if k % 5 == 0:
+                story_lines[k // 5] = f"line {k // 5}, change {k}"
+                yield f"change {k}", {story: "\n".join(story_lines) + "\n"}
+            else:
+                yield f"change {k}", {"p0/m0/0.txt": f"change {k}\n"}
+
+    origin = home / "origin.git"
+    git(home, "clone", "-q", "--bare", seed, origin)
+    for branch in git(origin, "for-each-ref", "--format=%(refname:short)", "refs/heads").split():
+        if branch != "main":
+            git(origin, "branch", "-qD", branch)
+    add_commits(origin, "main", history())
+    git(origin, "repack", "-adq")
+    changed_by = dict(reversed(line.split(" ", 1)) for line in
+                      git(origin, "log", "--format=%H %s", "main").splitlines())
+    tools = []
+    for name, program in (("git", "git"), ("fit", opts.fit), ("jj", opts.jj)):
+        if program:
+            remote = home / f"{name}.git"
+            git(home, "clone", "-q", "--bare", origin, remote)
+            tools.append(Tool(name, program, home, remote))
+
+    def measure(what, step, before, check, rounds=opts.rounds):
+        """`before` prepares, and returns what fills the braces; `check` gets that and the output."""
+        orders = list(itertools.permutations(tools))
+        took = {t.name: [] for t in tools}
+        for i in range(rounds):
+            for tool in orders[i % len(orders)]:
+                values = before(tool, i) or {}
+                row = tool.do(step, **values)
+                took[tool.name].append(row)
+                check(tool, i, row[2], **values)
+        rows.append(everyday_row(what, opts, took))
+        show(rows[-1:], False)
+
+    def write(tree, texts):
+        for path, text in texts.items():
+            (tree / path).write_text(text)
+
+    def has(tree, texts):
+        return all((tree / path).read_text() == text for path, text in texts.items())
+
+    def edits(files, offset):
+        """The files, with a new line at the top."""
+        n = next(count)
+        return {p: f"edit {n}\n{t}" for p, t in spread(opts.files, files, offset).items()}
+
+    # --- with a remote
+
+    def clone_check(tool, i, _, to, remote):
+        must(git(to, "rev-parse", "HEAD") == git(remote, "rev-parse", "main"), "cloned another commit")
+        must(len(list(to.glob("p*/m*/*.txt"))) == opts.files + 1, "the clone lacks files")
+        shutil.rmtree(to)
+
+    measure("clone", "clone", lambda t, i: {"to": home / f"clone-{t.name}-{i}", "remote": t.remote},
+            clone_check, min(opts.rounds, 5))
+
+    def at_remote(tool):
+        return git(tool.remote, "rev-parse", "main")
+
+    def push_before(tool, i):
+        write(tool.repo, edits(10, 1))
+        tool.do("commit", message="mine")
+        must(git(tool.repo, "rev-parse", "main") != at_remote(tool), "nothing to push")
+
+    measure("push 1 commit", "push", push_before, lambda t, *_: must(
+        git(t.repo, "rev-parse", "main") == at_remote(t), f"{t.name} did not push"))
+
+    def others_push(tool):
+        texts = edits(10, 2)
+        add_commits(tool.remote, "main", [("theirs", texts)])
+        return texts
+
+    def fetch_before(tool, i):
+        others_push(tool)
+
+    measure("fetch 1 commit", "fetch", fetch_before, lambda t, *_: must(
+        git(t.repo, "rev-parse", "origin/main") == at_remote(t), f"{t.name} did not fetch"))
+
+    theirs = {}
+
+    def pull_before(tool, i):
+        tool.do("pull")
+        theirs[tool.name] = others_push(tool)
+
+    measure("pull 1 commit", "pull", pull_before, lambda t, *_: must(
+        git(t.repo, "rev-parse", "main") == at_remote(t) and has(t.repo, theirs[t.name]),
+        f"{t.name} did not pull"))
+
+    # --- with other branches
+
+    sides = {side: {p: f"{side} side\n{t}" for p, t in spread(opts.files, 50, 3).items()}
+             for side in ("left", "right")}
+    for tool in tools:
+        for side, texts in sides.items():
+            add_commits(tool.repo, side, [(side, texts)], "main")
+        tool.do("switch", branch="left")
+
+    def switch_check(tool, i, _, branch):
+        must(has(tool.repo, sides[branch]), f"{tool.name} did not switch the files")
+        must(git(tool.repo, "rev-parse", "HEAD") == git(tool.repo, "rev-parse", branch),
+             f"{tool.name} is not on {branch}")
+
+    measure("switch branch, 50 files differ", "switch",
+            lambda t, i: {"branch": ("right", "left")[i % 2]}, switch_check)
+
+    # Each side changes 10 files of its own, and 10 that both change, at other ends.
+    both = spread(opts.files, 10, 6)
+    ours = {p: "ours\n" + t for p, t in {**spread(opts.files, 10, 4), **both}.items()}
+    others = {p: t + "theirs\n" for p, t in {**spread(opts.files, 10, 5), **both}.items()}
+    merged = {**ours, **others, **{p: "ours\n" + t + "theirs\n" for p, t in both.items()}}
+
+    def merge_before(tool, i):
+        for name, texts in (("ours", ours), ("theirs", others)):
+            add_commits(tool.repo, f"{name}-{i}", [(f"{name} {i}", texts)], "main")
+        tool.do("switch", branch=f"ours-{i}")
+        tool.do("status")
+        return {"branch": f"theirs-{i}"}
+
+    def merge_check(tool, i, _, branch):
+        must(has(tool.repo, merged), f"{tool.name} did not merge the files")
+        if tool.name == "jj":
+            parents = run(tool.repo, tool.program, "log", "--no-graph", "-r", "@-", "-T",
+                          'commit_id ++ "\n"').stdout.split()
+        else:
+            parents = git(tool.repo, "rev-parse", "HEAD^1", "HEAD^2").split()
+        wanted = git(tool.repo, "rev-parse", f"ours-{i}" + ("" if tool.name == "jj" else "^1"), branch)
+        must(sorted(parents) == sorted(wanted.split()), f"{tool.name} made no merge commit")
+
+    measure("merge 2 branches, 20 files each", "merge", merge_before, merge_check)
+
+    # --- with files that come and go, where an agent works: fit has a workspace for that
+
+    for tool in tools:
+        tool.do("switch", branch="main")
+        tool.do("start")
+        if tool.name == "fit":
+            tool.work = tool.repo.parent / "proj.fit/work"
+    time.sleep(1.3)  # no tool trusts files as new as its records
+
+    batch = {t.name: itertools.count(10) for t in tools}
+    now = {}  # what each tool has to notice: files that are gone, and new ones
+
+    def add(tool):
+        texts = {p.replace(".txt", f"-new{next(count)}.txt"): t
+                 for p, t in spread(opts.files, 10, 7).items()}
+        write(tool.work, texts)
+        now[tool.name] = [], list(texts)
+
+    def delete(tool):
+        gone = list(spread(opts.files, 10, next(batch[tool.name])))
+        for path in gone:
+            (tool.work / path).unlink()
+        now[tool.name] = gone, []
+
+    def rename(tool):
+        gone = list(spread(opts.files, 10, next(batch[tool.name])))
+        for path in gone:
+            (tool.work / path).rename(tool.work / path.replace(".txt", "-moved.txt"))
+        now[tool.name] = gone, [p.replace(".txt", "-moved.txt") for p in gone]
+
+    def seen(tool, i, output):
+        gone, came = now[tool.name]
+        for path in came or gone:
+            must(Path(path).name in output, f"status of {tool.name} lacks {path}:\n{output}")
+        # Back to how it was, which the tool may look at before the next round.
+        for path in came:
+            (tool.work / path).unlink()
+        write(tool.work, {p: f"value {Path(p).stem}\n" * 170 for p in gone})
+        tool.do("status")
+
+    def saved(tool, i, _, message):
+        gone, came = now[tool.name]
+        files = set(git(tool.repo, "ls-tree", "-r", "--name-only", tool.saved()).splitlines())
+        must(files.issuperset(came) and not files.intersection(gone),
+             f"{tool.name} did not save all changes")
+
+    kinds = (("10 new files", add), ("10 deleted files", delete), ("10 renamed files", rename))
+    for what, change in kinds:
+        measure(f"status, {what}", "status", lambda t, i: change(t), seen)
+    batch = {t.name: itertools.count(10) for t in tools}
+    for what, change in kinds:
+        measure(f"save {what}", "save", lambda t, i: change(t) or {"message": "x"}, saved)
+
+    earlier = {}
+
+    def undo_before(tool, i):
+        for _ in range(2):
+            earlier[tool.name] = earlier.get(tool.name, [])[-1:] + [edits(10, 1)]
+            write(tool.work, earlier[tool.name][-1])
+            tool.do("save", message="x")
+
+    measure("undo a save of 10 files", "undo", undo_before, lambda t, *_: must(
+        has(t.work, earlier[t.name][0]), f"{t.name} did not undo"))
+
+    def compare_check(tool, i, output, **_):
+        must(output.count("\n+right side") == 50, f"{tool.name} does not show all differences")
+
+    measure("diff of 2 commits, 50 files", "compare",
+            lambda t, i: {"old": "left", "new": "right"}, compare_check)
+
+    def why_check(tool, i, output, line, **_):
+        text = story_lines[line - 1]
+        commit = changed_by[f"change {(line - 1) * 5}"]
+        if tool.name == "jj":
+            commit = run(tool.repo, tool.program, "log", "--no-graph", "-r", commit, "-T",
+                         "change_id").stdout
+        shown = [row for row in output.splitlines() if row.endswith(text)]
+        must(len(shown) == 1 and commit[:7] in output, f"{tool.name} blames another commit:\n{output}")
+
+    measure("who changed a line, 1000 commits", "why",
+            lambda t, i: {"file": story, "line": 60 + i}, why_check)
+    return rows
+
+
+# --- many agents at the same moment
+
+
+def bench_agents(opts):
+    """Every agent makes a workspace, and once all are there, each edits, looks and saves in turns.
+    A command that fails is counted and tried again, as an agent would."""
+    home = Path(tempfile.mkdtemp(prefix="fit-bench-")).resolve()
+    names = [n for n, program in (("git", 1), ("fit", 1), ("jj", opts.jj)) if program]
+    orders, rows = list(itertools.permutations(names)), []
+    try:
+        seed = big_repo(home, opts.files)
+        for agents in opts.agents:
+            for i in range(opts.rounds):
+                for name in orders[i % len(orders)]:
+                    rows.append(crowd(opts, home, seed, name, agents))
+                    show(rows[-1:], len(rows) == 1)
         return rows
     finally:
         shutil.rmtree(home, ignore_errors=True)
+
+
+def crowd(opts, home, seed, name, agents):
+    tool = Tool(name, {"git": "git", "fit": opts.fit, "jj": opts.jj}[name], home, seed)
+    marks, failures, blind, made = [], [], [], set()
+    took = {"workspace": [], "status": [], "save": []}
+    # Reads the clocks at the moment when all agents have got there.
+    barrier = threading.Barrier(agents, timeout=900,
+                                action=lambda: marks.append((time.monotonic(), used())))
+
+    def place(i):
+        return tool.repo.parent / (f"proj.fit/a{i}" if name == "fit" else f"a{i}")
+
+    def attempt(step, at, **values):
+        """What the step printed, or None if it kept failing."""
+        start = time.monotonic()
+        again = step + " again" if step + " again" in WAYS[name] else step
+        for first, later in zip(tool.commands(step, **values), tool.commands(again, **values)):
+            for command in [first] + [later] * 4:
+                p = run(at, *command, ok=False)
+                if p.returncode == 0:
+                    break
+                failures.append(f"{' '.join(command[1:3])}: {p.stdout.strip()[:300]}")
+                time.sleep(0.1)
+            else:
+                return None
+        took[step].append(time.monotonic() - start)
+        return p.stdout
+
+    def agent(i):
+        barrier.wait()
+        there = attempt("workspace", tool.repo, name=f"a{i}", to=place(i)) is not None
+        barrier.wait()
+        for k in range(opts.saves if there else 0):
+            (place(i) / "p0/m0/0.txt").write_text(f"agent {i} save {k}\n")
+            (place(i) / f"p0/m1/note-{i}-{k}.txt").write_text(f"note {k}\n")
+            if f"note-{i}-{k}.txt" not in (attempt("status", place(i)) or ""):
+                blind.append((i, k))
+            if attempt("save", place(i), message=f"save {k}") is not None:
+                made.add((i, k))
+        barrier.wait()
+
+    try:
+        with ThreadPoolExecutor(agents) as pool:
+            list(pool.map(agent, range(agents)))
+        lost, problems = after_crowd(tool, agents, opts.saves, place, made)
+        ms = lambda step, pick: round(pick(took[step]) * 1000) if took[step] else None
+        (t0, c0), (t1, c1), (t2, c2) = marks
+        return {
+            "tool": name, "agents": agents, "files": opts.files, "saves": agents * opts.saves,
+            "workspaces_seconds": round(t1 - t0, 2), "workspaces_cpu": round(c1 - c0, 2),
+            "loop_seconds": round(t2 - t1, 2), "loop_cpu": round(c2 - c1, 2),
+            "status_ms": ms("status", statistics.median), "status_worst_ms": ms("status", max),
+            "save_ms": ms("save", statistics.median), "save_worst_ms": ms("save", max),
+            "failed_commands": len(failures), "first_failure": failures[0] if failures else None,
+            "wrong_status": len(blind), "failed_saves": agents * opts.saves - len(made),
+            "lost_saves": lost, "problems": problems,
+        }
+    finally:
+        shutil.rmtree(tool.repo.parent)
+
+
+def after_crowd(tool, agents, saves, place, made):
+    """How many saves in `made`, which the tool said it did, cannot be found, and what else is wrong."""
+    lost, problems = 0, []
+    for i in range(agents):
+        if tool.name == "jj":
+            log = [tool.program, "log", "--no-graph", "-r", f"main..a{i}@", "-T", 'commit_id ++ "\n"']
+        else:
+            tip = f"refs/fit/ws/a{i}" if tool.name == "fit" else f"refs/heads/a{i}"
+            log = ["git", "log", "--format=%H", f"main..{tip}"]
+        # Only the ids, as jj may also say that it brought concurrent changes together.
+        commits = re.findall("^[0-9a-f]{40}$", run(tool.repo, *log, ok=False).stdout, re.M)
+        # A save is there if one commit has both the edit and the new file of that turn.
+        found = set()
+        for commit in commits:
+            text = git(tool.repo, "show", f"{commit}:p0/m0/0.txt")
+            note = f"{commit}:p0/m1/note-{i}-{text.split()[-1]}.txt"
+            if run(tool.repo, "git", "cat-file", "-e", note, ok=False).returncode == 0:
+                found.add(text)
+        lost += sum(f"agent {i} save {k}" not in found for k in range(saves) if (i, k) in made)
+        if not place(i).exists():
+            problems.append(f"no workspace {i}")
+            continue
+        if (place(i) / "p0/m0/0.txt").read_text() != f"agent {i} save {saves - 1}\n":
+            problems.append(f"files of agent {i} changed")
+        p = run(place(i), *tool.commands("status")[0], ok=False)
+        clean = {"git": "nothing to commit", "jj": "The working copy has no changes"}.get(tool.name)
+        if p.returncode or "unsaved" in p.stdout or (clean and clean not in p.stdout):
+            problems.append(f"status of agent {i}: {p.stdout.strip()[:300]}")
+    if (fsck := run(tool.repo, "git", "fsck", "--strict", ok=False)).returncode:
+        problems.append(f"fsck: {fsck.stdout.strip()[:300]}")
+    return lost, problems
 
 
 def everyday_row(what, opts, took):
@@ -704,7 +1163,12 @@ def about(opts):
 
 
 def summary(files):
-    """Medians and ranges of `land`, by system, over all result files."""
+    """Medians and ranges, by system, over all result files, which are all of the same kind."""
+    first = json.loads(Path(files[0]).read_text())["rows"][0]
+    if "step" in first:
+        return summary_everyday(files)
+    if "loop_seconds" in first:
+        return summary_agents(files)
     groups = {}
     for file in files:
         data = json.loads(Path(file).read_text())
@@ -726,6 +1190,69 @@ def summary(files):
                   f"| {min(runs)}-{max(runs)} | {sum(r['broken_states'] for r in rows)} |")
 
 
+def table(head, rows):
+    print("| " + " | ".join(head) + " |\n| --- |" + " ---: |" * (len(head) - 1))
+    for row in rows:
+        print("| " + " | ".join(map(str, row)) + " |")
+
+
+def by_system(files):
+    """The rows of result files, for each system and size."""
+    groups = {}
+    for file in files:
+        data = json.loads(Path(file).read_text())
+        for row in data["rows"]:
+            key = (data["about"]["system"].split("-")[0], row["files"])
+            groups.setdefault(key, []).append((file, row))
+    return sorted(groups.items())
+
+
+def summary_everyday(files):
+    """Medians over the machines, with the steps first at which fit does worst. `Behind` says on how
+    many machines git or jj was faster."""
+    for (system, size), all_ in by_system(files):
+        steps = {}
+        for _, row in all_:
+            steps.setdefault(row["step"], []).append(row)
+        rows = []
+        for step, runs in steps.items():
+            ms = {t: statistics.median(r[f"{t}_ms"] for r in runs) if runs[0][f"{t}_ms"] else None
+                  for t in ("git", "jj", "fit")}
+            ratios = [min(r[f"{t}_ms"] for t in ("git", "jj") if r[f"{t}_ms"]) / max(r["fit_ms"], 0.1)
+                      for r in runs]
+            rows.append((statistics.median(ratios), [
+                step, *(f"{ms[t]:.1f} ms" if ms[t] else "-" for t in ("git", "jj", "fit")),
+                f"{statistics.median(ratios):.2f} ({min(ratios):.2f}-{max(ratios):.2f})",
+                f"{sum(r < 1 for r in ratios)} of {len(ratios)}"]))
+        print(f"\n{system}, {size} files\n")
+        table(["Step", "git", "jj", "fit", "Best other / fit", "Behind"],
+              [row for _, row in sorted(rows, key=lambda r: r[0])])
+
+
+def summary_agents(files):
+    for (system, size), all_ in by_system(files):
+        print(f"\n{system}, {size} files\n")
+        ways = {}
+        for _, row in all_:
+            ways.setdefault((row["agents"], ("git", "jj", "fit").index(row["tool"])), []).append(row)
+        rows = []
+        for (agents, _), runs in sorted(ways.items()):
+            def of(key):
+                values = [r[key] for r in runs if r[key] is not None]
+                return f"{round(statistics.median(values), 2):g} ({min(values):g}-{max(values):g})" if values else "-"
+
+            total = lambda key: sum(r[key] for r in runs)
+            rows.append([
+                runs[0]["tool"], agents, of("workspaces_seconds"), of("workspaces_cpu"),
+                of("loop_seconds"), of("loop_cpu"), of("status_ms"), of("save_ms"), of("save_worst_ms"),
+                total("failed_commands"), total("failed_saves"),
+                f"{total('lost_saves')} of {total('saves')}",
+                sum(bool(r["problems"]) for r in runs)])
+        table(["Tool", "Agents", "Workspaces, s", "CPU, s", "Loop, s", "CPU, s", "One status, ms",
+               "One save, ms", "Slowest save, ms", "Failed commands", "Saves given up", "Lost saves",
+               "Unsound"], rows)
+
+
 def show(rows, header):
     if header:
         print("| " + " | ".join(k.replace("_", " ") for k in rows[0]) + " |")
@@ -737,7 +1264,8 @@ def show(rows, header):
 def main():
     os.environ["FIT_NO_UPDATE_NOTICE"] = "1"  # so that no run looks for updates meanwhile
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    p.add_argument("what", choices=["land", "break", "lose", "kill", "scale", "everyday", "space", "summary"])
+    p.add_argument("what", choices=["land", "break", "lose", "kill", "scale", "everyday", "agents",
+                                    "space", "summary"])
     p.add_argument("results", nargs="*", help="files written with --json (summary)")
     p.add_argument("--fit", default=str(ROOT / "target/release/fit"))
     p.add_argument("--jj", default=shutil.which("jj"))
@@ -750,8 +1278,10 @@ def main():
                    help="tests that only wait, or that keep a core busy (land)")
     p.add_argument("--work", type=int, default=8, help="how much each test of `compute` does")
     p.add_argument("--trials", type=int, default=12)
-    p.add_argument("--files", type=int, default=20000, help="size of the repository (scale, everyday, space)")
-    p.add_argument("--rounds", type=int, default=9, help="runs of each step (everyday)")
+    p.add_argument("--files", type=int, default=20000,
+                   help="size of the repository (scale, everyday, agents, space)")
+    p.add_argument("--rounds", type=int, default=9, help="runs of each step (everyday, agents)")
+    p.add_argument("--saves", type=int, default=10, help="how often each agent saves (agents)")
     p.add_argument("--json", help="also write the results to this file")
     opts = p.parse_args()
     if opts.what == "summary":

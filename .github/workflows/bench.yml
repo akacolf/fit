@@ -5,13 +5,14 @@ name: Benchmark
 #   scale: compares fit in a big repository with a released version.
 #   land:  compares fit with git and Jujutsu when many agents land at once.
 #   everyday: compares fit with git and Jujutsu, step by step, for a single agent.
+#   agents: the same for many agents that work at the same moment.
 #   profile: where commands spend their time, function by function.
 on:
   workflow_dispatch:
     inputs:
       what:
         type: choice
-        options: [scale, land, everyday, profile]
+        options: [scale, land, everyday, agents, profile]
         default: scale
       fit:
         description: "land: the released version of fit to measure, or `branch` for this one"
@@ -21,6 +22,11 @@ on:
         type: choice
         options: [sleep, compute]
         default: sleep
+      files:
+        description: "everyday, agents, profile: size of the repository; 100000 is measured on Linux only"
+        type: choice
+        options: ["10000", "100000"]
+        default: "10000"
       only:
         description: "profile: only these commands, such as `start files`"
         default: ""
@@ -30,7 +36,7 @@ permissions:
 
 env:
   BEFORE: v0.4.0
-  FILES: "10000"
+  FILES: ${{ inputs.files }}
 
 jobs:
   land:
@@ -91,6 +97,8 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      FILES: "10000"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -111,37 +119,38 @@ jobs:
           done
 
   everyday:
-    if: inputs.what == 'everyday'
+    if: inputs.what == 'everyday' || inputs.what == 'agents'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(inputs.files == '10000' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
         # Each round is a fresh machine.
         round: [1, 2, 3]
-        include:
-          - os: ubuntu-latest
-            jj: x86_64-unknown-linux-musl
-            sha256: 8b9f6a597d9c06a6e12cc4462438ce0b19c8bf493344423f8d66a099601ffd2e
-          - os: macos-latest
-            jj: aarch64-apple-darwin
-            sha256: b07c08bb399066b4997322f368a2b55c0cac904e20027a2cd8ba0dbbcca65ede
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: ${{ inputs.files == '10000' && 45 || 90 }}
     env:
       BENCH_RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      NAME: everyday-${{ matrix.os }}-${{ matrix.round }}
+      WHAT: ${{ inputs.what }}
+      NAME: ${{ inputs.what }}-${{ inputs.files }}-${{ matrix.os }}-${{ matrix.round }}
+      JJ: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin' || 'x86_64-unknown-linux-musl' }}
+      JJ_SHA256: ${{ matrix.os == 'macos-latest' && 'b07c08bb399066b4997322f368a2b55c0cac904e20027a2cd8ba0dbbcca65ede' || '8b9f6a597d9c06a6e12cc4462438ce0b19c8bf493344423f8d66a099601ffd2e' }}
+      # Twenty working trees of 100,000 files would fill the disk.
+      SIZES: ${{ inputs.what == 'agents' && (inputs.files == '10000' && '--rounds 3 --agents 1 5 20' || '--rounds 2 --agents 1 5') || '' }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable && rustup default stable
       - run: cargo build --release --locked
       - name: Install Jujutsu
         run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/jj.tar.gz" "https://github.com/jj-vcs/jj/releases/download/v0.48.0/jj-v0.48.0-${{ matrix.jj }}.tar.gz"
-          echo "${{ matrix.sha256 }}  $RUNNER_TEMP/jj.tar.gz" | shasum -a 256 -c -
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/jj.tar.gz" "https://github.com/jj-vcs/jj/releases/download/v0.48.0/jj-v0.48.0-$JJ.tar.gz"
+          echo "$JJ_SHA256  $RUNNER_TEMP/jj.tar.gz" | shasum -a 256 -c -
           mkdir "$RUNNER_TEMP/jj" && tar -xzf "$RUNNER_TEMP/jj.tar.gz" -C "$RUNNER_TEMP/jj"
       - run: |
           git --version
-          python3 bench/bench.py everyday --files "$FILES" --jj "$RUNNER_TEMP/jj/jj" --json "$NAME.json"
+          df -h .
+          python3 bench/bench.py "$WHAT" --files "$FILES" $SIZES --jj "$RUNNER_TEMP/jj/jj" --json "$NAME.json"
+          python3 bench/bench.py summary "$NAME.json"
+          cat "$NAME.json"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.NAME }}

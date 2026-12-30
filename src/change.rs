@@ -7,6 +7,7 @@ use crate::commands::{Report, report, short};
 use crate::conflicts::{Choice, INCOMING, WORKSPACE, settle, versions};
 use crate::error::{Error, Result};
 use crate::git::{By, Git};
+use crate::history;
 use crate::limit;
 use crate::names;
 use crate::repo::{Kind, Meta, Repo, Workspace};
@@ -62,7 +63,7 @@ pub fn transfer(
             Ok(tree) => tree,
             Err(open) => {
                 let (mut files, _) =
-                    versions(repo, (&ours, WORKSPACE), (&theirs, INCOMING), &open)?;
+                    versions(repo, None, (&ours, WORKSPACE), (&theirs, INCOMING), &open)?;
                 let omitted = limit::versions(&mut files, [WORKSPACE, INCOMING]);
                 let mut details = json!({ "commit": id, "files": open, "versions": files });
                 limit::note(
@@ -170,14 +171,20 @@ pub fn restore(
         let old = repo.git.files_under(&head.tree, path)?;
         let new = repo.git.files_under(&source, path)?;
         if old.is_empty() && new.is_empty() {
-            return Err(Error::new(
-                "unknown_file",
-                format!(
-                    "nothing was changed: {path} is neither in the workspace nor in {} (give \
-                     paths from the top of the workspace)",
-                    short(&source)
-                ),
-            ));
+            let last = repo.git.with(|r| history::last_with(r, &source, path));
+            let last = last.ok().flatten();
+            let how = match &last {
+                Some(commit) => {
+                    let commit = short(commit);
+                    format!("; the last commit with it: fit restore {path} --from {commit}")
+                }
+                None => " (give paths from the top of the workspace)".into(),
+            };
+            let why = format!(
+                "nothing was changed: {path} is neither in the workspace nor in {}{how}",
+                short(&source)
+            );
+            return Err(Error::new("unknown_file", why).with(json!({ "last_commit": last })));
         }
         let none = "0".repeat(source.len());
         for (_, _, file) in &old {

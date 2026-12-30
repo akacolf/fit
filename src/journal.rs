@@ -162,9 +162,13 @@ impl Running {
         }
     }
 
-    /// `unknown` is what clap could not read, if that was the trouble.
-    pub fn misread(mut self, unknown: Option<&str>, error: &Error) {
-        self.unknown = self.unknown.or(unknown.map(option));
+    /// `unknown` is what clap could not read, if that was the trouble, and `word` a command of
+    /// another program that fit knows.
+    pub fn misread(mut self, unknown: Option<&str>, word: Option<&str>, error: &Error) {
+        self.unknown = self
+            .unknown
+            .or(unknown.map(option))
+            .or(word.map(String::from));
         self.over(Err(error));
     }
 

@@ -43,7 +43,7 @@ fit drop                              # remove the workspace, keep its history
 | `sync` | Bring newly landed work into a workspace. |
 | `pick`, `revert` | Make the changes of a commit again, or take them back, in a workspace. |
 | `restore <path>...` | Give files back the contents they had, in the base or `--from` any commit or checkpoint. |
-| `conflicts` | Show the base, both sides and a marked-up merge of every conflicting file. |
+| `conflicts` | Show the base, both sides and a marked-up merge of every conflicting file. `sync`, `land` and `merge` show this with their error, unless it is long. |
 | `resolve` | Sync, keeping your version of the files you merged by hand. |
 | `only [<dir>...]` | Bring more directories into a workspace made with `--only`; also `--remove` and `--all`. |
 | `land` | Squash the workspace into one commit. `--verify` tests the merged result first; `--verified` accepts an earlier passing `checkpoint --verify` on the same files. |
@@ -65,7 +65,7 @@ fit drop                              # remove the workspace, keep its history
 | `init`, `clone <url>` | Start a repository, or copy one. |
 | `gc` | Pack the repository, which makes it smaller and faster. Deletes nothing. |
 | `pr`, `issue`, `release`, `run`, `repo`, `api` | Work with [GitHub](guide.md#github). |
-| `drop` | Remove a workspace. Its checkpoints stay available. `--landed` removes all that are done and idle. |
+| `drop [<name>...]` | Remove one workspace or several. Their checkpoints stay available. `--delete-branch` also deletes a branch that was merged. `--landed` removes all that are done and idle. |
 | `guide [<topic>]` | Print [what an agent has to know](agents.md#for-agents): the handbook, all `commands`, what to use instead of `git`, or rules for `permissions`. |
 | `agents` | Show which coding agents are here and whether they know fit; `add`, `refresh` or `remove` what teaches them. |
 | `update` | Replace fit with the latest release. `--check` only looks. |

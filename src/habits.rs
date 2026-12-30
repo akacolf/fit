@@ -5,9 +5,14 @@
 
 use crate::access::READING;
 use crate::error::Error;
+use crate::names;
+use crate::repo::Repo;
 use crate::tree::{Known, instead_of};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use serde_json::json;
+
+/// Commands that people know from GitHub's `gh`, and not from git.
+pub const OF_GH: [&str; 6] = ["api", "issue", "pr", "release", "repo", "run"];
 
 /// Any argument that is not an option, where a command takes no more of them.
 const MORE: &str = "<more>";
@@ -112,6 +117,19 @@ pub fn unknown(error: &clap::Error) -> Option<&str> {
     }
 }
 
+/// What was typed where a command such as `fit run` takes another word, if there is advice about
+/// it. Anything else could be a value, which is nobody's business.
+pub fn known_word(args: &[String], error: &clap::Error) -> Option<&'static str> {
+    let command = args.iter().find(|arg| !arg.starts_with('-'))?;
+    let Some(ContextValue::String(typed)) = error.get(ContextKind::InvalidSubcommand) else {
+        return None;
+    };
+    let (_, words, _) = advice().find(|(of, words, _)| {
+        OF_GH.contains(of) && of == command && words.contains(&typed.as_str())
+    })?;
+    words.into_iter().find(|word| word == typed)
+}
+
 /// Explain a command line that fit could not read, if it is one that git could.
 pub fn explain(args: &[String], error: &clap::Error) -> Option<Error> {
     let at = args.iter().position(|arg| !arg.starts_with('-'))?;
@@ -123,6 +141,11 @@ pub fn explain(args: &[String], error: &clap::Error) -> Option<Error> {
     let unknown = match error.kind() {
         ErrorKind::InvalidSubcommand => culprit(ContextKind::InvalidSubcommand)?,
         ErrorKind::UnknownArgument => culprit(ContextKind::InvalidArg)?,
+        ErrorKind::MissingRequiredArgument if command == "resolve" => {
+            let why = "name the files, and with --at the target commit whose version you merged; \
+                       fit conflicts shows both sides, and the command with that commit";
+            return Some(usage(why.into()).with(json!({ "use": "fit conflicts" })));
+        }
         ErrorKind::MissingRequiredArgument if command == "show" => {
             let why = "say which commit: fit show HEAD, or fit show <commit>:<path> for a file";
             return Some(usage(why.into()).with(json!({ "use": "fit show HEAD" })));
@@ -130,7 +153,15 @@ pub fn explain(args: &[String], error: &clap::Error) -> Option<Error> {
         _ => return None,
     };
     if unknown != command || error.kind() != ErrorKind::InvalidSubcommand {
-        let advice = about(command, unknown)?;
+        let Some(advice) = about(command, unknown) else {
+            if error.kind() != ErrorKind::InvalidSubcommand {
+                return None;
+            }
+            let all = commands_of(command)?;
+            return Some(usage(format!(
+                "fit {command} has no '{unknown}', but: {all}"
+            )));
+        };
         let why = format!("fit {command} does not take '{unknown}': {advice}");
         return Some(Error::new("unknown_option", why).with(json!({ "use": advice })));
     }
@@ -170,16 +201,76 @@ pub fn usage(why: String) -> Error {
     Error::new("bad_usage", why)
 }
 
-/// What to add to the message if what was given is not a commit but a range of them.
-pub fn not_a_commit(mut error: Error, given: &str) -> Error {
-    if error.code == "unknown_revision"
-        && let Some((from, to)) = given.split_once("...").or(given.split_once(".."))
-    {
-        let or_head = |rev: &str| if rev.is_empty() { "HEAD" } else { rev }.to_string();
-        let (from, to) = (or_head(from), or_head(to));
-        error.message += &format!("; to compare two: fit diff {from} {to}");
+/// What to add to the message if what was given is not a commit but a range of them, a branch
+/// that only a remote has, a workspace or a file.
+pub fn not_a_commit(repo: &Repo, mut error: Error, given: &str) -> Error {
+    if error.code != "unknown_revision" {
+        return error;
     }
+    let there = |remote: &String| {
+        let name = format!("refs/remotes/{remote}/{given}");
+        repo.git.commit_id(&name).is_ok()
+    };
+    let remotes = repo.git.remotes().unwrap_or_default();
+    error.message += &if let Some((from, to)) = given.split_once("...").or(given.split_once("..")) {
+        let or_head = |rev: &str| if rev.is_empty() { "HEAD" } else { rev }.to_string();
+        format!(
+            "; to compare two: fit diff {} {}",
+            or_head(from),
+            or_head(to)
+        )
+    } else if let Some(remote) = remotes.iter().find(|remote| there(remote)) {
+        format!("; only {remote} has that branch: write {remote}/{given}")
+    } else if repo.instead_of_commit(given).is_ok_and(|ws| ws.is_some()) {
+        format!("; it is a workspace: fit diff -w {given}, or for its checkpoints: fit log {given}")
+    } else if repo.cwd_top.join(names::path(given)).is_file() {
+        format!("; for that file: fit show HEAD:{given}, or fit history --path {given}")
+    } else {
+        String::new()
+    };
     error
+}
+
+/// Commands of which to see a list if nothing comes after them.
+const LISTED: [&str; 4] = ["pr", "issue", "run", "release"];
+
+/// `fit pr` lists, and `fit pr 12` shows: neither could ask for anything else. Returns the
+/// arguments with that word, if it was what fit could not read.
+pub fn with_look(args: &[String], error: &clap::Error) -> Option<Vec<String>> {
+    let at = args.iter().position(|arg| !arg.starts_with('-'))?;
+    if !LISTED.contains(&args[at].as_str()) {
+        return None;
+    }
+    let word = match error.kind() {
+        ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+            "list"
+        }
+        ErrorKind::InvalidSubcommand if args[at] != "release" => {
+            let next = args.get(at + 1)?;
+            let is_number = !next.is_empty() && next.bytes().all(|b| b.is_ascii_digit());
+            is_number.then_some("show")?
+        }
+        _ => return None,
+    };
+    let mut all = args.to_vec();
+    all.insert(at + 1, word.into());
+    Some(all)
+}
+
+/// The commands that belong to one such as `fit run`.
+fn commands_of(command: &str) -> Option<String> {
+    let all = <crate::Cli as clap::CommandFactory>::command();
+    let mut command = all.find_subcommand(command)?.clone();
+    command.build();
+    let names = command.get_subcommands().filter(|c| !c.is_hide_set());
+    let names: Vec<&str> = names.map(|c| c.get_name()).collect();
+    Some(
+        names
+            .into_iter()
+            .filter(|n| *n != "help")
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
 }
 
 /// Write a count such as `-5` out, where it can only be how many commits to list.
@@ -249,6 +340,9 @@ mod tests {
                     assert!(says.contains(&words[0]), "{text}");
                     continue;
                 };
+                // As in "fit pr open".
+                let inner = words.get(1).and_then(|word| command.find_subcommand(word));
+                let command = inner.unwrap_or(command);
                 seen += 1;
                 for option in words.iter().filter(|w| w.starts_with('-')) {
                     assert!(has_option(command, option), "{option} in: {text}");

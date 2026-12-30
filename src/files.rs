@@ -8,7 +8,7 @@ use crate::clone::Shared;
 use crate::crash::note;
 use crate::error::{Error, Result};
 use crate::filter;
-use crate::git::{Git, SKIP_WORKTREE, index_entry, raw_repo};
+use crate::git::{self, Change, Git, SKIP_WORKTREE, index_entry, raw_repo};
 use crate::hooks;
 use crate::index::IndexFile;
 use crate::listings::{self, Listing, Listings, State};
@@ -25,22 +25,13 @@ use std::ffi::{CString, OsStr};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const LINK: u32 = 0o120000;
 const MODULE: u32 = 0o160000;
 
 /// Below this many files, more threads cost more than they save.
 const FEW: usize = 64;
-
-/// One version of a file: its id and mode.
-type Version = Option<(Oid, u32)>;
-
-struct Change {
-    path: Vec<u8>,
-    old: Version,
-    new: Version,
-}
 
 /// An entry of which only the contents are known, not what is on disk.
 pub fn new_entry(path: Vec<u8>, id: Oid, mode: u32) -> IndexEntry {
@@ -79,6 +70,12 @@ fn top_of(repo: &Repository) -> Result<PathBuf> {
 }
 
 fn changes(repo: &Repository, from: &Tree, to: &Tree) -> Result<Vec<Change>> {
+    // libgit2 would read all directories, also those that are the same in both.
+    let odb = repo.odb()?;
+    let read = |id| Ok(Arc::new(odb.read(id)?.data().to_vec()));
+    if let Some(found) = git::differing(&read, from.id(), to.id())? {
+        return Ok(found);
+    }
     let mut options = DiffOptions::new();
     options.include_typechange(true);
     let diff = repo.diff_tree_to_tree(Some(from), Some(to), Some(&mut options))?;

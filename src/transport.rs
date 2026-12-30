@@ -14,7 +14,7 @@ use std::io::{Error as IoError, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, MutexGuard, Once, Weak};
 
 type Stream = Box<dyn SmartSubtransportStream>;
 type GitResult<T> = std::result::Result<T, store::Error>;
@@ -49,6 +49,76 @@ pub fn register() {
 
 thread_local! {
     static DIR: std::cell::RefCell<PathBuf> = std::cell::RefCell::default();
+    /// The server this thread last asked what it has, to fetch from there.
+    static LISTED: std::cell::RefCell<Option<Listed>> = const { std::cell::RefCell::new(None) };
+}
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Only as long as libgit2 keeps the connection.
+enum Listed {
+    Http(Weak<Site>),
+    Ssh(Weak<Mutex<Session>>),
+}
+
+/// The server that this thread listed last, over the connection it has open.
+pub enum Server {
+    Http(Arc<Site>),
+    Ssh(Arc<Mutex<Session>>),
+}
+
+/// `None` if there is none, or the connection was closed.
+pub fn server() -> Option<Server> {
+    LISTED.with(|l| match &*l.borrow() {
+        Some(Listed::Http(site)) => site.upgrade().map(Server::Http),
+        Some(Listed::Ssh(session)) => session.upgrade().map(Server::Ssh),
+        None => None,
+    })
+}
+
+impl Server {
+    /// What the server said it can do, along with its list.
+    pub fn abilities(&self) -> Vec<String> {
+        let words = |list: &[u8]| {
+            // After the first ref, behind a zero byte.
+            let from = list.iter().position(|b| *b == 0)?;
+            let line = list[from + 1..].split(|b| *b == b'\n').next()?;
+            let line = String::from_utf8_lossy(line).into_owned();
+            Some(line.split_whitespace().map(String::from).collect())
+        };
+        let found = match self {
+            Self::Http(site) => words(&lock(&site.start_of_list)),
+            Self::Ssh(session) => words(&lock(session).start),
+        };
+        found.unwrap_or_default()
+    }
+
+    /// Send the only request for a pack, and return what there is to read. libgit2 cannot
+    /// use the connection afterwards.
+    pub fn ask(self, request: Vec<u8>) -> std::io::Result<Box<dyn Read>> {
+        match self {
+            Self::Http(site) => {
+                let mut exchange = Exchange {
+                    url: String::new(), // the one that was found for the list is used
+                    site,
+                    name: "git-upload-pack",
+                    body: Some(Spool::new()?),
+                    running: None,
+                };
+                exchange.write_all(&request)?;
+                Ok(Box::new(exchange))
+            }
+            Self::Ssh(session) => {
+                let to = lock(&session).to.take();
+                let mut to = to.ok_or_else(|| IoError::other("the connection was closed"))?;
+                // The server may answer before it has read all, and both would wait.
+                std::thread::spawn(move || drop(to.write_all(&request)));
+                Ok(Box::new(Shared(session)))
+            }
+        }
+    }
 }
 
 /// Use the settings of the repository in `dir` for what this thread does next.
@@ -60,8 +130,10 @@ pub fn use_settings_of(dir: &std::path::Path) {
 
 struct Http(Arc<Site>);
 
-struct Site {
+pub struct Site {
     git: Git,
+    /// As much of the list as says what the server can do.
+    start_of_list: Mutex<Vec<u8>>,
     /// Where the repository turned out to be, and with which login.
     found: Mutex<Option<(String, Option<Login>)>>,
 }
@@ -70,6 +142,7 @@ impl Http {
     fn new(dir: PathBuf) -> Self {
         Self(Arc::new(Site {
             git: Git::at(dir),
+            start_of_list: Mutex::default(),
             found: Mutex::new(None),
         }))
     }
@@ -85,6 +158,8 @@ impl SmartSubtransport for Http {
         };
         if listing {
             let answer = self.0.list(url, name)?;
+            *lock(&self.0.start_of_list) = answer[..answer.len().min(START)].to_vec();
+            LISTED.with(|l| *l.borrow_mut() = Some(Listed::Http(Arc::downgrade(&self.0))));
             return Ok(Box::new(std::io::Cursor::new(answer)));
         }
         Ok(Box::new(Exchange {
@@ -100,6 +175,9 @@ impl SmartSubtransport for Http {
         Ok(())
     }
 }
+
+/// More than any server needs to say what it can do.
+const START: usize = 16 << 10;
 
 /// Quote a value for a file of settings for curl.
 fn quoted(value: &str) -> String {
@@ -262,7 +340,7 @@ impl Site {
             let host = |url: &str| Address::parse(url).map(|a| (a.protocol, a.host));
             let same = host(&real) == host(&base);
             let known = (real, login.filter(|_| same));
-            *self.found.lock().unwrap_or_else(|e| e.into_inner()) = Some(known);
+            *lock(&self.found) = Some(known);
             return Ok(body);
         }
     }
@@ -316,7 +394,7 @@ impl Write for Exchange {
 impl Read for Exchange {
     fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
         if let Some(body) = self.body.take() {
-            let found = self.site.found.lock().unwrap_or_else(|e| e.into_inner());
+            let found = lock(&self.site.found);
             let (base, login) = match &*found {
                 Some((base, login)) => (base.clone(), login.clone()),
                 None => (self.url.clone(), None),
@@ -478,13 +556,15 @@ impl SmartSubtransport for Ssh {
             let _ = stderr.read_to_end(&mut all);
             all
         });
-        Ok(Box::new(Session {
+        let session = Arc::new(Mutex::new(Session {
             to: child.stdin.take(),
             from: child.stdout.take().expect("stdout is piped"),
             child,
             said: Some(said),
-            heard: false,
-        }))
+            start: Vec::new(),
+        }));
+        LISTED.with(|l| *l.borrow_mut() = Some(Listed::Ssh(Arc::downgrade(&session))));
+        Ok(Box::new(Shared(session)))
     }
 
     fn close(&self) -> GitResult<()> {
@@ -492,29 +572,45 @@ impl SmartSubtransport for Ssh {
     }
 }
 
-struct Session {
+pub struct Session {
     child: Child,
+    /// `None` once `ask` has sent all that there is to send.
     to: Option<ChildStdin>,
     from: ChildStdout,
     said: Option<std::thread::JoinHandle<Vec<u8>>>,
-    heard: bool,
+    /// The first of what the server sent, which says what it can do.
+    start: Vec<u8>,
 }
 
-impl Write for Session {
+/// The same session for libgit2 and for `ask`.
+struct Shared(Arc<Mutex<Session>>);
+
+impl Write for Shared {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.to.as_mut().map_or(Ok(0), |to| to.write(data))
+        // libgit2 says goodbye at the end, which nobody waits for after `ask`.
+        lock(&self.0)
+            .to
+            .as_mut()
+            .map_or(Ok(data.len()), |to| to.write(data))
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.to.as_mut().map_or(Ok(()), Write::flush)
+        lock(&self.0).to.as_mut().map_or(Ok(()), Write::flush)
+    }
+}
+
+impl Read for Shared {
+    fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+        lock(&self.0).read(data)
     }
 }
 
 impl Read for Session {
     fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
         let n = self.from.read(data)?;
-        self.heard |= n > 0;
-        if n == 0 && !self.heard {
+        let more = n.min(START - self.start.len());
+        self.start.extend_from_slice(&data[..more]);
+        if n == 0 && !data.is_empty() && self.start.is_empty() {
             // Not a word: ssh itself or the server says why on the side.
             self.to = None;
             let _ = self.child.wait();

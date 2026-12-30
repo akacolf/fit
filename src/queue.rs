@@ -21,6 +21,7 @@ use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::git::{By, Git, oid, renew_file};
 use crate::repo::{Lock, Repo, Verify, Workspace};
+use crate::rewritten::Start;
 use crate::store;
 use crate::verify::{Outcome, run_logged};
 use crate::{deps, files, journal, worktree};
@@ -392,7 +393,9 @@ impl Round<'_> {
         let mut at_tree = repo.git.tree_of(tip)?;
         let (mut chosen, mut later) = (Vec::new(), Vec::new());
         for w in list {
-            let merge = repo.merge_change(&at, &w.request.tree, &w.request.base)?;
+            let r = &w.request;
+            let start = Start::of(repo, &r.ws.target, (&r.head, &r.base), tip)?;
+            let merge = repo.merge_change(&at, &r.tree, &start.from)?;
             if merge.conflicts.is_empty() && merge.tree != at_tree {
                 at = repo.as_change(&merge.tree, &at)?;
                 at_tree = merge.tree.clone();

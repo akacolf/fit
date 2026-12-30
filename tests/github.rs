@@ -839,16 +839,170 @@ fn api_says_what_it_did_not_find() {
     assert!(message.contains("at repos/x/y/nothing"), "{message}");
     assert_eq!(meant, Value::Null);
     for (typed, right) in [
-        ("pulls/7", "repos/{owner}/{repo}/pulls/7"),
-        ("/labels?page=2", "repos/{owner}/{repo}/labels?page=2"),
+        ("pulls/7", "repos/o/n/pulls/7"),
+        ("issues/7", "repos/o/n/issues/7"),
+        ("/labels?page=2", "repos/o/n/labels?page=2"),
         ("o/n/labels", "repos/o/n/labels"),
         ("{owner}/{repo}", "repos/o/n"),
     ] {
-        let (message, meant) = said(typed);
-        assert_eq!(meant, right);
-        let way = format!("fit api GET {right}");
-        assert!(message.contains(&way), "{message}");
+        // To look, what was left out is filled in.
+        let (message, _) = said(typed);
+        assert!(message.contains(&format!("at {right}")), "{message}");
+        s.answer(&format!("GET {right}"), 200, json!({ "found": typed }));
+        let out = s.fit(&["api", typed]);
+        assert_eq!(out["response"]["found"], typed);
+        assert_eq!(out["path"], right);
+        // To change something, it has to be written out.
+        let e = s.err(&["api", "DELETE", typed], "not_found")["error"].clone();
+        assert_eq!(e["details"]["use"], right);
+        let way = format!("fit api DELETE {right}");
+        assert!(e["message"].as_str().unwrap().contains(&way), "{e}");
     }
+    // These are something of their own.
+    s.answer("GET issues", 200, json!([]));
+    assert_eq!(s.fit(&["api", "issues"])["path"], "issues");
+}
+
+#[test]
+fn what_people_know_from_gh_is_accepted_or_answered() {
+    let s = Sandbox::new();
+    s.answer("DELETE repos/o/n/labels/x", 204, Value::Null);
+    s.fit(&["api", "-X", "DELETE", "repos/o/n/labels/x"]);
+    s.fit(&["api", "--method=DELETE", "repos/o/n/labels/x"]);
+    assert_eq!(s.sent().len(), 2);
+    let both = s.raw(&["api", "-X", "DELETE", "GET", "repos/o/n/labels/x"]);
+    assert_eq!(both.0, 2);
+
+    // A list if nothing is said, and one of them by its number.
+    s.list(
+        "repos/o/n/actions/runs",
+        json!({ "workflow_runs": [{ "id": 3 }] }),
+    );
+    assert_eq!(s.fit(&["run"])["runs"][0]["id"], 3);
+    s.list(
+        "repos/x/y/actions/runs",
+        json!({ "workflow_runs": [{ "id": 4 }] }),
+    );
+    assert_eq!(s.fit(&["run", "-R", "x/y"])["runs"][0]["id"], 4);
+    s.answer("GET repos/o/n/actions/runs/3", 200, json!({ "id": 3 }));
+    s.list("repos/o/n/actions/runs/3/jobs", json!({ "jobs": [] }));
+    assert_eq!(s.fit(&["run", "3"])["run"]["id"], 3);
+
+    for (typed, way) in [
+        (&["run", "download", "3"][..], "fit run show <run>"),
+        (&["run", "trigger", "bench"], "fit run start <workflow>"),
+        (&["run", "frobnicate"], "list, show, watch, start"),
+        (&["pr", "create"], "fit pr open"),
+        (&["workflow", "run", "x"], "fit run start <workflow>"),
+        (&["api", "x", "--jq", ".a"], "| jq '<filter>'"),
+        (&["api", "x", "-f", "a=b"], "--data"),
+    ] {
+        let (code, json) = s.raw(typed);
+        assert_eq!(code, 2, "{typed:?}: {json}");
+        let said = json["error"]["message"].as_str().unwrap();
+        assert!(said.contains(way), "{typed:?}: {said}");
+    }
+    assert_eq!(s.sent().len(), 2);
+    // What fit knows is written down, and what could be a value is not.
+    let journal = fs::read_to_string(s.repo.join(".git/fit/journal.jsonl")).unwrap_or_default();
+    assert!(!journal.contains("frobnicate"), "{journal}");
+}
+
+#[test]
+fn a_run_can_be_named_by_what_it_ran_on() {
+    let s = Sandbox::new();
+    let commit = "b".repeat(40);
+    let of = format!("repos/o/n/actions/runs?head_sha={commit}");
+    s.answer("GET repos/o/n/commits/v1", 200, json!({ "sha": commit }));
+    let run = |id: u64, branch: &str| json!({ "id": id, "head_branch": branch, "name": "CI" });
+    // Those of another branch at the same commit do not count, so it waits for its own.
+    s.list(&of, json!({ "workflow_runs": [run(3, "main")] }));
+    s.err(&["run", "show", "v1"], "not_found");
+    let page = format!("GET {of}&per_page=100&page=1");
+    let both = json!({ "workflow_runs": [run(3, "main"), run(4, "v1")] });
+    s.later(&page, 3, 200, both);
+    s.answer(
+        "GET repos/o/n/actions/runs/4",
+        200,
+        json!({ "id": 4, "status": "completed", "conclusion": "success" }),
+    );
+    s.list("repos/o/n/actions/runs/4/jobs", json!({ "jobs": [] }));
+    let made = json!([
+        { "id": 9, "name": "$(evil)", "size_in_bytes": 5, "expired": false },
+        { "id": 8, "name": "old", "size_in_bytes": 5, "expired": true },
+    ]);
+    s.list(
+        "repos/o/n/actions/runs/4/artifacts",
+        json!({ "artifacts": made }),
+    );
+    let out = s.fit(&["run", "watch", "v1"]);
+    assert_eq!(out["run"]["id"], 4);
+    let files = out["run"]["artifacts"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["path"], "repos/o/n/actions/artifacts/9/zip");
+
+    // Which of several is not for fit to guess.
+    s.answer(
+        &format!("GET repos/o/n/commits/{}", &commit[..8]),
+        200,
+        json!({ "sha": commit }),
+    );
+    let json = s.err(&["run", "watch", &commit[..8]], "bad_arguments");
+    let said = json["error"]["message"].as_str().unwrap();
+    assert!(said.contains("\n3  ") && said.contains("\n4  "), "{said}");
+
+    // Without a name, it is about the branch one is on.
+    s.answer("GET repos/o/n/commits/main", 200, json!({ "sha": commit }));
+    s.answer("GET repos/o/n/actions/runs/3", 200, json!({ "id": 3 }));
+    s.list("repos/o/n/actions/runs/3/jobs", json!({ "jobs": [] }));
+    assert_eq!(s.fit(&["run", "show"])["run"]["id"], 3);
+}
+
+#[test]
+fn waiting_goes_on_after_an_outage() {
+    let s = Sandbox::new();
+    let at = "GET repos/o/n/actions/runs/3";
+    let run = |status: &str| json!({ "id": 3, "status": status, "conclusion": "success" });
+    s.answer(at, 200, run("in_progress"));
+    // More often than one request is tried.
+    for time in 2..=5 {
+        s.later(at, time, 502, json!({ "message": "busy" }));
+    }
+    s.later(at, 6, 200, run("completed"));
+    s.list("repos/o/n/actions/runs/3/jobs", json!({ "jobs": [] }));
+    assert_eq!(
+        s.fit(&["run", "watch", "3"])["run"]["conclusion"],
+        "success"
+    );
+
+    // The same for the checks of a pull request.
+    s.answer("GET repos/o/n/pulls/7", 200, pull(7, "x"));
+    let commit = "a".repeat(40);
+    s.checked(&commit, "success");
+    let checks = format!("GET repos/o/n/commits/{commit}/check-runs?per_page=100&page=1");
+    let passed = fs::read(s.fake.join(checks.replace('/', "_"))).unwrap();
+    for time in 1..=4 {
+        s.later(&checks, time, 502, json!({ "message": "busy" }));
+    }
+    s.answer(&checks, 502, json!({ "message": "busy" }));
+    fs::write(
+        s.fake.join(format!("{}.5", checks.replace('/', "_"))),
+        passed,
+    )
+    .unwrap();
+    s.err(&["pr", "checks", "7"], "github_failed");
+    fs::remove_file(s.fake.join("log")).unwrap();
+    assert_eq!(s.fit(&["pr", "checks", "7", "--watch"])["state"], "passed");
+
+    // But not if there never was an answer, nor after the time to wait is over.
+    s.answer(
+        "GET repos/o/n/actions/runs/5",
+        502,
+        json!({ "message": "busy" }),
+    );
+    s.err(&["run", "watch", "5"], "github_failed");
+    fs::remove_file(s.fake.join("log")).unwrap();
+    s.err(&["run", "watch", "3", "--timeout", "0"], "run_pending");
 }
 
 #[test]

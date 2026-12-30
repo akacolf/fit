@@ -14,6 +14,7 @@ use crate::remote;
 use crate::repo::{
     Checkpoint, Kind, Lock, Meta, Prepared, Repo, Verify, Workspace, prepare_state, validate_name,
 };
+use crate::rewritten::Start;
 use crate::signoff::SignOff;
 use crate::store::Index;
 use crate::verify::{run_logged, run_shown};
@@ -378,7 +379,11 @@ pub fn list(repo: &Repo) -> Result<Report> {
         } else {
             repo.snapshot(ws)?
         };
-        let changed = repo.git.changed_files(base, &tree)?;
+        // The others can be listed even if nobody knows this about one of them.
+        let changed = match Start::now(repo, ws, &head) {
+            Err(e) if e.code == "base_missing" => None,
+            start => Some(repo.git.changed_files(&start?.from, &tree)?),
+        };
         let behind = repo
             .branch_tip(&ws.target)
             .and_then(|tip| repo.git.count_ahead(base, &tip))
@@ -391,7 +396,7 @@ pub fn list(repo: &Repo) -> Result<Report> {
         let mut text = format!(
             "{}  {} changed, {} behind {}{}\n  {}\n",
             ws.name,
-            changed.len(),
+            changed.as_ref().map_or("?".into(), |c| c.len().to_string()),
             behind.map_or("?".into(), |n| n.to_string()),
             ws.target,
             if missing { "  (directory missing)" } else { "" },
@@ -732,6 +737,8 @@ pub fn overlaps(repo: &Repo) -> Result<Report> {
         change: String,
         base: String,
         tree: String,
+        /// The conflicts with the target, if it was rewritten.
+        clash: Option<Vec<String>>,
     }
     let mut skipped = Vec::new();
     let mut live = Vec::new();
@@ -743,13 +750,31 @@ pub fn overlaps(repo: &Repo) -> Result<Report> {
         if !ws.path.exists() {
             return Ok(Some(Err(ws.name.clone())));
         }
-        let base = repo.head(ws)?.meta.base;
-        let tree = repo.snapshot(ws)?;
+        let head = repo.head(ws)?;
+        let mut tree = repo.snapshot(ws)?;
+        let start = match Start::now(repo, ws, &head) {
+            Err(e) if e.code == "base_missing" => return Ok(Some(Err(ws.name.clone()))),
+            start => start?,
+        };
+        let mut base = head.meta.base;
+        let files = repo.git.changed_files(&start.from, &tree)?;
+        let mut clash = None;
+        if start.is_rewritten() {
+            // What the target lost is not a change of this workspace, so put its own changes on
+            // the target, if they fit there.
+            let tip = repo.branch_tip(&ws.target)?;
+            let merge = repo.merge_change(&tip, &tree, &start.from)?;
+            if merge.conflicts.is_empty() {
+                (base, tree) = (tip, merge.tree);
+            }
+            clash = Some(merge.conflicts);
+        }
         Ok(Some(Ok(Live {
-            files: repo.git.changed_files(&base, &tree)?,
+            files,
             change: repo.as_change(&tree, &base)?,
             base,
             tree,
+            clash,
             ws: ws.clone(),
         })))
     })?;
@@ -777,6 +802,9 @@ pub fn overlaps(repo: &Repo) -> Result<Report> {
         let Ok(tip) = repo.branch_tip(&l.ws.target) else {
             return Ok(None);
         };
+        if l.clash.is_some() {
+            return Ok(l.clash.clone());
+        }
         if tip == l.base {
             return Ok(Some(Vec::new()));
         }
@@ -843,20 +871,26 @@ pub fn sync(repo: &Repo, ws: &Workspace) -> Result<Report> {
     let (head, _) = repo.autosave(ws)?;
     if tip == head.meta.base {
         return report(
-            json!({ "synced": false, "base": tip }),
+            json!({ "synced": false, "base": tip, "rewritten": null }),
             format!("already up to date with {}", ws.target),
         );
     }
-    let merge = repo.merge_change(&tip, &head.tree, &head.meta.base)?;
+    let start = Start::now(repo, ws, &head)?;
+    let merge = repo.merge_change(&tip, &head.tree, &start.from)?;
     if !merge.conflicts.is_empty() {
         let what = format!("nothing was changed: syncing with {}", ws.target);
         let found = conflict(&what, merge.conflicts, &tip);
-        return Err(see_conflicts(repo, ws, found));
+        return Err(start.explain(see_conflicts(repo, ws, found)));
     }
     let new = move_to(repo, ws, &head, &merge.tree, &tip)?;
     report(
-        json!({ "synced": true, "base": tip, "head": new.id }),
-        format!("synced with {} at {}", ws.target, short(&tip)),
+        json!({ "synced": true, "base": tip, "head": new.id, "rewritten": start.json() }),
+        format!(
+            "synced with {} at {}{}",
+            ws.target,
+            short(&tip),
+            start.text()
+        ),
     )
 }
 
@@ -887,10 +921,10 @@ pub struct Land {
     pub tuned: Vec<String>,
 }
 
-fn nothing_to_land(ws: &Workspace) -> Result<Report> {
+fn nothing_to_land(ws: &Workspace, start: &Start) -> Result<Report> {
     report(
-        json!({ "landed": false, "target": ws.target }),
-        "nothing to land",
+        json!({ "landed": false, "target": ws.target, "rewritten": start.json() }),
+        format!("nothing to land{}", start.text()),
     )
 }
 
@@ -913,13 +947,16 @@ pub fn land(repo: &Repo, ws: &Workspace, args: Land) -> Result<Report> {
         }
     }
     let checked = checked.as_deref();
-    let mut landed = match args.verify {
+    let landed = match args.verify {
         Some(command) => {
             let limits = (args.timeout_secs, args.reruns, args.jobs);
             land_tested(repo, ws, message, command, limits, (&args.paths, checked))
         }
         None => land_now(repo, ws, &message, args.verified, (&args.paths, checked)),
-    }?;
+    };
+    // Now, and not at the end of a `deliver`, which waits for checks first.
+    hooks::tell_now();
+    let mut landed = landed?;
     if !args.paths.is_empty() {
         tell_rest(repo, ws, &mut landed);
     }
@@ -932,18 +969,23 @@ pub fn land(repo: &Repo, ws: &Workspace, args: Land) -> Result<Report> {
     Ok(landed)
 }
 
-/// The files of a workspace as if only what is at `paths` had changed since its base. All of
-/// them without any paths.
-fn part_of(repo: &Repo, ws: &Workspace, head: &Checkpoint, paths: &[String]) -> Result<String> {
+/// The files of a workspace as if only what is at `paths` had changed since `base`. All of
+/// them without any paths. What changed is what differs from `from`.
+fn part_of(
+    repo: &Repo,
+    ws: &Workspace,
+    head: &Checkpoint,
+    paths: &[String],
+    (from, base): (&str, &str),
+) -> Result<String> {
     if paths.is_empty() {
         return Ok(head.tree.clone());
     }
-    let base = &head.meta.base;
     let (mut gone, mut there) = (Vec::new(), Vec::new());
     for given in paths {
         let path = from_top(ws, given)?;
         let only: Vec<String> = Some(path).filter(|p| !p.is_empty()).into_iter().collect();
-        let changed = repo.git.compare(base, &head.tree, &only, false, letters)?;
+        let changed = repo.git.compare(from, &head.tree, &only, false, letters)?;
         if changed.is_empty() {
             return Err(Error::new(
                 "unknown_file",
@@ -1003,6 +1045,8 @@ fn ask_hooks(
     if !any.has_hooks(&here) {
         return Ok(None);
     }
+    // The hooks get the changes and the message in files that all landings from here use.
+    let _alone = repo.lock(&format!("_hooks-{}", ws.name))?;
     let mut before = None;
     // One that formats files changes them the first time, and agrees the second time.
     for _ in 0..2 {
@@ -1010,8 +1054,10 @@ fn ask_hooks(
             // Released while they run, as they may use fit themselves.
             let _lock = repo.lock(&ws.name)?;
             let head = repo.autosave(ws)?.0;
-            let part = part_of(repo, ws, &head, paths)?;
-            if part == repo.git.tree_of(&head.meta.base)? {
+            let from = Start::now(repo, ws, &head)?.from;
+            // Hooks compare with the commit that is checked out.
+            let part = part_of(repo, ws, &head, paths, (&from, &head.meta.base))?;
+            if head.tree == repo.git.tree_of(&from)? {
                 return Ok(None);
             }
             let index = repo.index_for_hooks(ws)?;
@@ -1079,10 +1125,12 @@ fn land_tested(
         let _lock = repo.lock(&ws.name)?;
         repo.autosave(ws)?.0
     };
-    if head.tree == repo.git.tree_of(&head.meta.base)? {
-        return nothing_to_land(ws);
+    let start = Start::now(repo, ws, &head)?;
+    let from = start.from.as_str();
+    if head.tree == repo.git.tree_of(from)? {
+        return nothing_to_land(ws, &start);
     }
-    let sent = part_of(repo, ws, &head, paths)?;
+    let sent = part_of(repo, ws, &head, paths, (from, from))?;
     still_checked(repo, &head, checked)?;
     evolve::may_land(repo, ws, &head)?;
     let answer = queue::submit(
@@ -1102,6 +1150,11 @@ fn land_tested(
         },
     )?;
     step("answered");
+    // The target can have been rewritten while this waited for its turn.
+    let start_at = |tip: &str| {
+        let base = &head.meta.base;
+        Start::of(repo, &ws.target, (&head.id, base), tip)
+    };
     let (commit, tree, batch, failed_before) = match answer {
         Answer::Landed {
             commit,
@@ -1109,7 +1162,7 @@ fn land_tested(
             batch,
             failed_before,
         } => (commit, tree, batch, failed_before),
-        Answer::Nothing => return nothing_to_land(ws),
+        Answer::Nothing => return nothing_to_land(ws, &start),
         Answer::Refused {
             code,
             message,
@@ -1117,8 +1170,12 @@ fn land_tested(
         } => {
             let output = details["output"].as_str().unwrap_or_default();
             show_failure(output, details["log"].as_str());
-            let refused = Answer::into_error(&code, message, details);
-            return Err(see_conflicts(repo, ws, refused));
+            let refused = see_conflicts(repo, ws, Answer::into_error(&code, message, details));
+            let tip = refused.details["target_commit"].as_str().map(start_at);
+            return Err(match tip {
+                Some(Ok(start)) => start.explain(refused),
+                _ => refused,
+            });
         }
     };
     let _lock = repo.lock(&ws.name)?;
@@ -1143,7 +1200,15 @@ fn land_tested(
         }),
         None => Ok(()), // dropped meanwhile
     };
-    landed(repo, ws, &head, &commit, advanced, Some((verify, batch)))
+    let start = start_at(&commit).ok();
+    landed(
+        repo,
+        ws,
+        &head,
+        (&commit, start.as_ref()),
+        advanced,
+        Some((verify, batch)),
+    )
 }
 
 /// Move a workspace whose files `sent` have landed as `commit` with files `tree`
@@ -1174,7 +1239,7 @@ fn landed(
     repo: &Repo,
     ws: &Workspace,
     head: &Checkpoint,
-    commit: &str,
+    (commit, start): (&str, Option<&Start>),
     advanced: Result<()>,
     tested: Option<(Verify, usize)>,
 ) -> Result<Report> {
@@ -1197,6 +1262,9 @@ fn landed(
             text += &format!("\nwarning: flaky: it failed {times} times on the same files first");
         }
     }
+    if let Some(start) = start {
+        text += &start.text();
+    }
     if let Some(w) = &warning {
         text += &format!("\nwarning: {w}");
     }
@@ -1210,6 +1278,7 @@ fn landed(
             "verify": verify,
             "batch": batch,
             "warning": warning,
+            "rewritten": start.map(Start::json),
         }),
         text,
     )
@@ -1229,10 +1298,12 @@ fn land_now(
 
     let tip = repo.branch_tip(&ws.target)?;
     let base = &head.meta.base;
-    if head.tree == repo.git.tree_of(base)? {
-        return nothing_to_land(ws);
+    let start = Start::of(repo, &ws.target, (&head.id, base), &tip)?;
+    let from = start.from.as_str();
+    if head.tree == repo.git.tree_of(from)? {
+        return nothing_to_land(ws, &start);
     }
-    let sent = part_of(repo, ws, &head, paths)?;
+    let sent = part_of(repo, ws, &head, paths, (from, from))?;
     still_checked(repo, &head, checked)?;
     evolve::may_land(repo, ws, &head)?;
 
@@ -1268,14 +1339,14 @@ fn land_now(
         }
     }
 
-    let merge = repo.merge_change(&tip, &sent, base)?;
+    let merge = repo.merge_change(&tip, &sent, from)?;
     if !merge.conflicts.is_empty() {
         let what = format!("nothing was landed: merging into {}", ws.target);
         let found = conflict(&what, merge.conflicts, &tip);
-        return Err(see_conflicts(repo, ws, found));
+        return Err(start.explain(see_conflicts(repo, ws, found)));
     }
     if merge.tree == repo.git.tree_of(&tip)? {
-        return nothing_to_land(ws);
+        return nothing_to_land(ws, &start);
     }
 
     let commit = repo
@@ -1288,7 +1359,7 @@ fn land_now(
     }
     drop(lock);
     let advanced = follow(repo, ws, &head, &sent, &commit, &merge.tree);
-    landed(repo, ws, &head, &commit, advanced, None)
+    landed(repo, ws, &head, (&commit, Some(&start)), advanced, None)
 }
 
 /// Whether all that a workspace has is on its target branch. The caller holds its lock.
@@ -1296,9 +1367,16 @@ fn has_unlanded(repo: &Repo, ws: &Workspace) -> Result<bool> {
     let head = repo.head(ws)?;
     let tree = match ws.path.exists() {
         true => repo.snapshot(ws)?,
-        false => head.tree,
+        false => head.tree.clone(),
     };
-    Ok(tree != repo.git.tree_of(&head.meta.base)?)
+    let start = Start::now(repo, ws, &head)?;
+    if !start.is_rewritten() {
+        return Ok(tree != repo.git.tree_of(&start.from)?);
+    }
+    // The target can have the same work in other commits, as after a rebase.
+    let tip = repo.branch_tip(&ws.target)?;
+    let merge = repo.merge_change(&tip, &tree, &start.from)?;
+    Ok(!merge.conflicts.is_empty() || merge.tree != repo.git.tree_of(&tip)?)
 }
 
 /// Why a workspace is not one that has done its work.
@@ -1355,6 +1433,49 @@ pub fn drop_landed(repo: &Repo, idle_secs: u64, teardown: bool) -> Result<Report
 
 pub fn drop_workspace(repo: &Repo, ws: &Workspace, teardown: bool) -> Result<Report> {
     drop_if(repo, ws, teardown, false)
+}
+
+/// Remove workspaces, and then their branches if `delete_branch`. A branch that has to stay is
+/// no reason to say that the workspace did not go.
+pub fn drop_workspaces(
+    repo: &Repo,
+    all: &[Workspace],
+    teardown: bool,
+    delete_branch: bool,
+) -> Result<Report> {
+    let mut done: Vec<Report> = Vec::new();
+    for ws in all {
+        let mut one = drop_workspace(repo, ws, teardown).map_err(|mut e| {
+            if !done.is_empty() {
+                let gone: Vec<&Value> = done.iter().map(|one| &one.json["dropped"]).collect();
+                e.message += &format!(" (dropped before that: {})", json!(gone));
+                e.details["dropped"] = json!(gone);
+            }
+            e
+        })?;
+        if delete_branch {
+            let args = remote::Delete {
+                force: false,
+                push: false,
+                remote: None,
+            };
+            let (deleted, text) = match remote::delete_branch(repo, &ws.target, args) {
+                Ok(branch) => (true, branch.text),
+                Err(e) => (
+                    false,
+                    format!("kept the branch {}: {}", ws.target, e.message),
+                ),
+            };
+            one.json["branch_deleted"] = deleted.into();
+            one.text += &format!("\n{text}");
+        }
+        done.push(one);
+    }
+    if done.len() == 1 {
+        return Ok(done.remove(0));
+    }
+    let (rows, texts): (Vec<_>, Vec<_>) = done.into_iter().map(|r| (r.json, r.text)).unzip();
+    report(json!({ "workspaces": rows }), texts.join("\n"))
 }
 
 /// Remove a workspace whose work was merged, unless something in it has not landed.
@@ -1467,8 +1588,7 @@ fn drop_if(repo: &Repo, ws: &Workspace, teardown: bool, only_landed: bool) -> Re
     repo.git
         .delete_ref(&Repo::ws_ref(&ws.name), Some(&head.id))?;
     // A later workspace of the same name is about something else.
-    claims::release(repo, ws, &[])?;
-    repo.forget(&ws.name)?;
+    claims::forget_with(repo, &ws.name, || repo.forget(&ws.name))?;
     if repo.workspaces()?.is_empty() {
         queue::tidy(repo);
     }

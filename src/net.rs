@@ -1,13 +1,17 @@
 //! Getting commits from other repositories, and sending them there.
 
+use crate::crash::note;
 use crate::error::{Error, Result};
 use crate::git::{Git, oid};
+use crate::objects::{self, Objects};
 use crate::store::{
-    self, AutotagOption, FetchOptions, FetchPrune, Oid, PushOptions, RemoteCallbacks, Repository,
+    self, AutotagOption, FetchOptions, FetchPrune, ObjectType, Oid, PushOptions, RemoteCallbacks,
+    Repository,
 };
 use crate::{files, hooks, transport};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// As a depth: everything, also what a shallow clone left out.
@@ -38,7 +42,232 @@ pub fn fetch(git: &Git, remote: &str, refspecs: &[&str], prune: bool, depth: i32
     ready(git);
     let r = git.open()?;
     let mut remote = r.find_remote(remote)?;
+    if depth == 0 {
+        download(&r, &mut remote, refspecs)?;
+    }
     get(&r, &mut remote, refspecs, prune, depth)
+}
+
+/// How many commits to tell a server about, at most.
+const TOLD: usize = 256;
+/// So many of the newest are told one by one, and older ones with growing gaps.
+const NEWEST: usize = 64;
+/// Older ones than this are not looked at.
+const FAR: usize = 1000;
+
+/// Get what is new on a server in a single request, so that nothing is left to ask for when
+/// libgit2 then updates the refs. By itself it would offer the server the newest commits of
+/// all refs, 20 with each request. In a repository with many checkpoints those are commits
+/// that no server knows, and after 256 of them it gets the whole history again.
+///
+/// Does nothing if anything is unusual. libgit2 then does it all, in its own way.
+fn download(r: &Repository, remote: &mut store::Remote, refspecs: &[&str]) -> Result<()> {
+    if local(&String::from_utf8_lossy(remote.url_bytes())).is_some()
+        || r.object_format() != store::ObjectFormat::Sha1
+        || r.is_shallow()
+    {
+        return Ok(());
+    }
+    let Some(wanted) = wanted_names(r, remote, refspecs) else {
+        return Ok(());
+    };
+    let told = told(r, remote)?;
+    if told.is_empty() {
+        return Ok(());
+    }
+    // It stays open for libgit2, so that the server is asked for its list only once.
+    remote
+        .connect(store::Direction::Fetch)
+        .map_err(unreachable_remote)?;
+    let Some(server) = transport::server() else {
+        return Ok(());
+    };
+    let able = server.abilities();
+    if !able.iter().any(|a| a == "side-band-64k") {
+        return Ok(());
+    }
+    let odb = r.odb()?;
+    let heads = remote.list().map_err(unreachable_remote)?;
+    let wants: BTreeSet<Oid> = heads
+        .iter()
+        .filter(|head| wanted(head.name()) && !odb.exists(head.oid()))
+        .map(|head| head.oid())
+        .collect();
+    if wants.is_empty() {
+        return Ok(());
+    }
+
+    let packet = |line: String| format!("{:04x}{line}", line.len() + 4);
+    // As libgit2 asks for them.
+    let mut asked = String::new();
+    for ability in [
+        "multi_ack_detailed",
+        "side-band-64k",
+        "include-tag",
+        "thin-pack",
+        "ofs-delta",
+    ] {
+        if able.iter().any(|a| a == ability) {
+            asked += &format!(" {ability}");
+        }
+    }
+    if able.iter().any(|a| a.starts_with("agent=")) {
+        asked += concat!(" agent=git/fit-", env!("CARGO_PKG_VERSION"));
+    }
+    let mut request = String::new();
+    for id in &wants {
+        request += &packet(format!("want {id}{asked}\n"));
+        asked.clear(); // only once
+    }
+    request += "0000";
+    for id in told {
+        request += &packet(format!("have {id}\n"));
+    }
+    request += &packet("done\n".into());
+    let answer = server
+        .ask(request.into_bytes())
+        .map_err(unreachable_remote)?;
+    // The same checks as when libgit2 receives a pack: it is the one that reads it.
+    let mut pack = odb.packwriter()?;
+    receive(answer, |data| {
+        pack.write_all(data).map_err(unreachable_remote)
+    })?;
+    pack.commit().map_err(unreachable_remote)?;
+    if wants.iter().any(|id| !odb.exists(*id)) {
+        return Err(unreachable_remote("the server did not send all commits"));
+    }
+    Ok(())
+}
+
+/// Which refs of a remote are to be fetched. `None` if that is not easy to say.
+fn wanted_names(
+    r: &Repository,
+    remote: &store::Remote,
+    refspecs: &[&str],
+) -> Option<impl Fn(&str) -> bool + use<>> {
+    let own: Vec<String>;
+    let mut all: Vec<&str> = refspecs.to_vec();
+    if all.is_empty() {
+        // Not only the tags that belong to what is fetched.
+        let tags = format!("remote.{}.tagopt", remote.name().ok()??);
+        if r.config().ok()?.get_string(&tags).is_ok() {
+            return None;
+        }
+        let configured = remote.fetch_refspecs().ok()?;
+        own = configured
+            .iter_bytes()
+            .map(|spec| String::from_utf8(spec.to_vec()).ok())
+            .collect::<Option<_>>()?;
+        all = own.iter().map(String::as_str).collect();
+    }
+    let mut from = Vec::new();
+    for spec in all {
+        let name = spec.strip_prefix('+').unwrap_or(spec).split(':').next()?;
+        let (before, after) = match name.split_once('*') {
+            Some((before, after)) => (before, Some(after.to_string())),
+            None => (name, None),
+        };
+        // Others are short names, or say what not to fetch.
+        if !before.starts_with("refs/") || after.as_ref().is_some_and(|a| a.contains('*')) {
+            return None;
+        }
+        from.push((before.to_string(), after));
+    }
+    (!from.is_empty()).then_some(move |name: &str| {
+        let matches = |(before, after): &(String, Option<String>)| match after {
+            Some(after) => {
+                let rest = name.strip_prefix(before.as_str());
+                rest.is_some_and(|rest| rest.ends_with(after.as_str()))
+            }
+            None => name == before,
+        };
+        // A list also has names such as refs/tags/v1^{}.
+        crate::rules::is_ref_name(name) && from.iter().any(matches)
+    })
+}
+
+/// The commits to tell a server about: those that it most likely has, first of all what
+/// it had the last time. Those of fit's own refs are not on any server.
+fn told(r: &Repository, remote: &store::Remote) -> Result<Vec<Oid>> {
+    let name = remote.name().ok().flatten().unwrap_or_default();
+    let (mut told, mut seen) = (Vec::new(), HashSet::new());
+    let mut walk = r.revwalk()?;
+    walk.set_sorting(store::Sort::TIME)?;
+    for (i, prefix) in [
+        &*format!("refs/remotes/{name}/"),
+        "refs/remotes/",
+        "refs/heads/",
+        "refs/tags/",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for reference in r.references_glob(&format!("{prefix}*"))? {
+            // One that is broken is no help, but no reason to stop either.
+            let Ok(commit) = reference.and_then(|found| found.peel_to_commit()) else {
+                continue;
+            };
+            walk.push(commit.id())?;
+            if i == 0 && told.len() < TOLD / 2 && seen.insert(commit.id()) {
+                told.push(commit.id());
+            }
+        }
+    }
+    let mut next = 0;
+    for (i, id) in walk.enumerate().take(FAR) {
+        // What is missing is found out when it matters.
+        let Ok(id) = id else { break };
+        if told.len() == TOLD {
+            break;
+        }
+        if i < next {
+            continue;
+        }
+        next = i + 1 + i.saturating_sub(NEWEST) / 8;
+        if seen.insert(id) {
+            told.push(id);
+        }
+    }
+    Ok(told)
+}
+
+/// Read the answer of a server, which has the pack in packets.
+fn receive(mut from: impl Read, mut store: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    let mut packet = Vec::new();
+    let mut started = false;
+    let bad = |_| unreachable_remote("the server sent something that makes no sense");
+    loop {
+        let mut length = [0; 4];
+        from.read_exact(&mut length).map_err(|e| match e.kind() {
+            ErrorKind::UnexpectedEof => unreachable_remote("the connection ended too early"),
+            _ => unreachable_remote(e),
+        })?;
+        let length = std::str::from_utf8(&length).map_err(|_| bad(()))?;
+        let length = usize::from_str_radix(length, 16).map_err(|_| bad(()))?;
+        if length == 0 && started {
+            break;
+        }
+        packet.resize(length.checked_sub(4).ok_or(()).map_err(bad)?, 0);
+        from.read_exact(&mut packet).map_err(unreachable_remote)?;
+        let shown = |text: &[u8]| String::from_utf8_lossy(text).trim().to_string();
+        match packet.split_first() {
+            // Which of the commits it has.
+            _ if !started && (packet.starts_with(b"ACK ") || packet.starts_with(b"NAK")) => {}
+            Some((1, data)) => {
+                started = true;
+                store(data)?;
+            }
+            Some((2, _)) => started = true, // how far it is
+            Some((3, why)) => return Err(unreachable_remote(shown(why))),
+            _ => match packet.strip_prefix(b"ERR ") {
+                Some(why) => return Err(unreachable_remote(shown(why))),
+                None => return Err(bad(())),
+            },
+        }
+    }
+    // Only at the end does curl say whether all went well.
+    std::io::copy(&mut from, &mut std::io::sink()).map_err(unreachable_remote)?;
+    Ok(())
 }
 
 /// The same, also over a connection that is open already.
@@ -119,6 +348,116 @@ fn copy_history(from: &Path, to: &Repository, depth: i32) -> Result<()> {
     }
     let ends: String = ends.iter().map(|id| format!("{id}\n")).collect();
     Ok(std::fs::write(file, ends)?)
+}
+
+/// Take over the packs of another repository on this computer into one that is new. By itself
+/// libgit2 would look for the smallest form of each object again, which takes longer than all
+/// else. Every object is checked on the way, as if it came from a server.
+///
+/// An error only says that this cannot be done in this way, and that what is here is not all.
+fn copy_packs(from: &Path, to: &Repository) -> Result<()> {
+    let from = Repository::open(from)?;
+    let odd = |why: &str| Err(Error::new("git_failed", why));
+    let dir = from.commondir().join("objects");
+    if from.is_shallow()
+        || from.object_format() != store::ObjectFormat::Sha1
+        || dir.join("info/alternates").exists()
+    {
+        return odd("not all of it is there");
+    }
+    let mut packs = Vec::new();
+    let mut loose = Vec::new();
+    for found in std::fs::read_dir(&dir)? {
+        let found = found?;
+        let name = found.file_name().to_string_lossy().into_owned();
+        if name != "pack" && name.len() != 2 {
+            continue;
+        }
+        for file in std::fs::read_dir(found.path())? {
+            let path = file?.path();
+            let end = path.extension().unwrap_or_default();
+            if end == "promisor" {
+                return odd("a part of it is elsewhere");
+            } else if end == "pack" && path.with_extension("idx").exists() {
+                packs.push(path);
+            } else if name.len() == 2 {
+                let rest = path.file_name().unwrap_or_default().to_string_lossy();
+                loose.extend(oid(&format!("{name}{rest}")).ok());
+            }
+        }
+    }
+    let odb = to.odb()?;
+    for pack in packs {
+        let mut from = std::fs::File::open(pack)?;
+        let mut writer = odb.packwriter()?;
+        let mut part = vec![0; 1 << 20];
+        loop {
+            match from.read(&mut part)? {
+                0 => break,
+                n => writer.write_all(&part[..n])?,
+            }
+        }
+        writer.commit()?;
+    }
+    let mut pack = from.packbuilder()?;
+    pack.set_threads(0); // one for each core
+    for id in loose {
+        if !odb.exists(id) {
+            pack.insert_object(id, None)?;
+        }
+    }
+    store(&mut pack, to)?;
+    let here = to.commondir().join("objects");
+    if !is_whole(&from, &Objects::at(&here, from.object_format()))? {
+        return odd("something is missing");
+    }
+    note("took the packs");
+    Ok(())
+}
+
+/// Whether all that belongs to the branches and tags of `from` is among these objects.
+fn is_whole(from: &Repository, objects: &Objects) -> Result<bool> {
+    const MODULE: u32 = 0o160000;
+    let mut next = Vec::new();
+    for prefix in ["refs/heads/*", "refs/tags/*"] {
+        for reference in from.references_glob(prefix)? {
+            next.extend(reference?.target());
+        }
+    }
+    let mut seen: HashSet<Oid> = next.iter().copied().collect();
+    while let Some(id) = next.pop() {
+        let Ok((kind, content)) = objects.read(id) else {
+            return Ok(false);
+        };
+        match kind {
+            ObjectType::Commit => {
+                let tree = objects::first_id(&content, "tree");
+                let all = tree.into_iter().chain(objects::ids(&content, "parent"));
+                next.extend(all.filter(|id| seen.insert(*id)));
+            }
+            ObjectType::Tag => {
+                let inner = objects::first_id(&content, "object");
+                next.extend(inner.filter(|id| seen.insert(*id)));
+            }
+            ObjectType::Tree => {
+                let Ok(items) = objects::items(&content, id.as_bytes().len()) else {
+                    return Ok(false);
+                };
+                for item in items.iter().filter(|item| item.mode != MODULE) {
+                    if !seen.insert(item.id) {
+                        continue;
+                    }
+                    if item.is_dir() {
+                        next.push(item.id);
+                    } else if !objects.has(item.id) {
+                        return Ok(false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(true)
 }
 
 fn store(pack: &mut store::PackBuilder, to: &Repository) -> Result<()> {
@@ -218,7 +557,11 @@ pub fn push(git: &Git, remote_name: &str, change: &Change) -> Result<bool> {
         for update in updates {
             match allowed(Some(update.src()).filter(|id| !id.is_zero())) {
                 Ok(true) => {}
-                Ok(false) => *same.borrow_mut() = true,
+                // Nothing to send, so stop here and spare the server a second request.
+                Ok(false) => {
+                    *same.borrow_mut() = true;
+                    return Err(store::Error::from_str("it is there already"));
+                }
                 Err(e) => {
                     let error = store::Error::from_str(&e.message);
                     *refused.borrow_mut() = Some(e);
@@ -254,9 +597,12 @@ pub fn push(git: &Git, remote_name: &str, change: &Change) -> Result<bool> {
         }
         return Err(e);
     }
-    result.map_err(unreachable_remote)?;
+    let same = same.into_inner();
+    if !same {
+        result.map_err(unreachable_remote)?;
+    }
     track(&r, &remote, change.name, new)?;
-    Ok(!same.into_inner())
+    Ok(!same)
 }
 
 /// Note what a ref of a remote is now, in the refs that fetching from there updates.
@@ -472,6 +818,17 @@ fn fill(url: &str, path: &Path, branch: Option<&str>, depth: i32) -> Result<()> 
         config.remove_multivar("remote.origin.fetch", ".*")?;
         config.set_str("remote.origin.fetch", &one)?;
         wanted.push(&one);
+    }
+    if depth == 0
+        && let Some(dir) = local(url)
+    {
+        let own = git.open()?;
+        if copy_packs(&dir, &own).is_err() {
+            // Start anew below, which also says what is wrong. With some of the objects here,
+            // it would not look for the others.
+            drop(own);
+            empty(&r.commondir().join("objects/pack"))?;
+        }
     }
     get(&r, &mut remote, &wanted, false, depth)?;
     let r = git.open()?;

@@ -2,8 +2,8 @@
 
 use super::issue::{Changes, change_comment, comment_text, conversation, number_in, post_comment};
 use super::{
-    Body, Hub, Which, done, encoded, harmless_text, indented, names, pause, remote_for, site_of,
-    str_of,
+    Body, Hub, Line, Which, done, encoded, harmless_text, indented, names, pause, remote_for,
+    site_of, str_of,
 };
 use crate::commands::{Report, in_parallel, short};
 use crate::error::{Error, Result};
@@ -1004,8 +1004,16 @@ fn wait_and_show(hub: &Hub, pull: &Value, limit: Option<Duration>, logs: usize) 
     let pause = pause();
     let mut looks = 0;
     let mut before = None;
+    // The pull request came from there just now.
+    let mut line = Line {
+        answered: limit.map(|_| start),
+    };
     loop {
-        let (all, overall) = checks(hub, commit)?;
+        let more = limit.is_some_and(|limit| start.elapsed() + pause <= limit);
+        let Some((all, overall)) = line.keep(checks(hub, commit), more)? else {
+            std::thread::sleep(pause);
+            continue;
+        };
         let running = all.iter().any(|check| check["state"] == "pending");
         let not_begun = overall == "none" && looks < PATIENCE;
         // One workflow can be over before GitHub has made the checks of the next,
@@ -1052,14 +1060,31 @@ fn wait_and_show(hub: &Hub, pull: &Value, limit: Option<Duration>, logs: usize) 
             return Err(Error::new(
                 "no_checks",
                 format!(
-                    "nothing has checked #{} at {}\n{lines}",
+                    "nothing has checked #{} at {}{}\n{lines}",
                     pull["number"],
-                    short(commit)
+                    short(commit),
+                    match limit {
+                        Some(_) => String::new(),
+                        None => format!(
+                            "; if it was pushed just now, wait for its checks: fit pr checks {} \
+                             --watch{}",
+                            pull["number"],
+                            hub.flag()
+                        ),
+                    }
                 ),
             )
             .with(facts));
         }
-        return done(facts, format!("{overall}\n{lines}"));
+        let mut text = format!("{overall}\n{lines}");
+        if overall == "pending" {
+            text += &format!(
+                "to wait for them: fit pr checks {} --watch{}\n",
+                pull["number"],
+                hub.flag()
+            );
+        }
+        return done(facts, text);
     }
 }
 

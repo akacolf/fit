@@ -5,7 +5,7 @@ use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
 use crate::files;
 use crate::git::{Git, letters, patch};
-use crate::habits::not_a_commit;
+use crate::habits;
 use crate::history;
 use crate::index::IndexFile;
 use crate::limit;
@@ -13,6 +13,7 @@ use crate::listings::Listings;
 use crate::names;
 use crate::remote::{branch_or_default, distance};
 use crate::repo::{MAIN, Repo, Workspace};
+use crate::rewritten::Start;
 use crate::store;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -56,7 +57,8 @@ pub fn status(repo: &Repo, ws: Option<Workspace>) -> Result<Report> {
         let _lock = repo.lock(&ws.name)?;
         let head = repo.head(&ws)?;
         let tree = repo.look(&ws)?;
-        let rows = as_rows(&repo.git_for(&ws).changes(&head.meta.base, &tree)?);
+        let start = Start::now(repo, &ws, &head)?;
+        let rows = as_rows(&repo.git_for(&ws).changes(&start.from, &tree)?);
         let tip = repo.branch_tip(&ws.target).ok();
         let behind = match &tip {
             Some(tip) => Some(repo.git.count_ahead(&head.meta.base, tip)?),
@@ -76,11 +78,14 @@ pub fn status(repo: &Repo, ws: Option<Workspace>) -> Result<Report> {
         if rows.is_empty() {
             text += "nothing to land\n";
         }
+        if start.is_rewritten() {
+            text += &format!("{}\n", start.text().trim_start());
+        }
         return report(
             json!({
                 "workspace": ws.name, "branch": ws.target, "base": head.meta.base,
                 "head": head.id, "behind": behind, "unsaved": unsaved, "remote": remote.json(),
-                "changes": rows, "in_progress": null,
+                "changes": rows, "in_progress": null, "rewritten": start.json(),
             }),
             text,
         );
@@ -442,7 +447,12 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
             .iter()
             .map(|id| history::describe(r, &id.to_string()))
             .collect::<Result<Vec<_>>>()
-    })?;
+    });
+    let commits = match commits {
+        // Of a range, either end can be the one that is wrong.
+        Err(e) if !range.contains("..") => return Err(habits::not_a_commit(repo, e, &range)),
+        found => found?,
+    };
     let text: String = commits
         .iter()
         .map(|c| {
@@ -543,6 +553,21 @@ fn split_file(what: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Say that a commit lacks a file, and which one had it last.
+fn not_there(git: &Git, rev: &str, commit: &str, path: &str) -> Error {
+    let last = git.with(|r| history::last_with(r, commit, path));
+    let last = last.ok().flatten();
+    let how = match &last {
+        Some(commit) => format!(
+            "; the last commit with it: fit show {}:{path}",
+            short(commit)
+        ),
+        None => " (give its path from the top)".into(),
+    };
+    let why = format!("{path} is not in {rev}{how}");
+    Error::new("unknown_file", why).with(json!({ "last_commit": last }))
+}
+
 /// Write a file as it was in a commit to `output`, whatever it contains.
 pub fn write_file(repo: &Repo, cwd: &Path, what: &str, output: &Path) -> Result<Report> {
     let bad = |why: &str| Error::new("bad_arguments", why);
@@ -551,15 +576,14 @@ pub fn write_file(repo: &Repo, cwd: &Path, what: &str, output: &Path) -> Result<
         .ok_or_else(|| bad("--output is for one file: fit show <commit>:<path> --output <file>"))?;
     not_an_option(rev)?;
     let git = Git::at(&repo.cwd_top);
-    let commit = git.commit_id(rev)?;
+    let commit = git
+        .commit_id(rev)
+        .map_err(|e| habits::not_a_commit(repo, e, rev))?;
     let id = match git.entry(&commit, path)? {
         Some((mode, id)) if mode.starts_with("10") || mode == "120000" => id,
         Some(_) => return Err(bad(&format!("{path} is not a file"))),
         None => {
-            return Err(Error::new(
-                "unknown_file",
-                format!("{path} is not in {rev} (give its path from the top)"),
-            ));
+            return Err(not_there(&git, rev, &commit, path));
         }
     };
     let content = git.blob(&id)?;
@@ -608,9 +632,11 @@ pub fn show(repo: &Repo, what: &str, part: Part) -> Result<Report> {
                 ),
             ));
         }
-        return show_file(here, rev, path.trim_end_matches('/'));
+        return show_file(repo, rev, path.trim_end_matches('/'));
     }
-    let id = here.commit_id(what)?;
+    let id = here
+        .commit_id(what)
+        .map_err(|e| habits::not_a_commit(repo, e, what))?;
     let mut commit = here.with(|r| history::describe(r, &id))?;
     // A merge is shown as what it brought to the branch.
     let before = here.tree_before(&id)?;
@@ -673,14 +699,12 @@ pub fn show(repo: &Repo, what: &str, part: Part) -> Result<Report> {
     report(facts, text)
 }
 
-fn show_file(git: &Git, rev: &str, path: &str) -> Result<Report> {
-    let commit = git.commit_id(rev)?;
-    let missing = || {
-        Error::new(
-            "unknown_file",
-            format!("{path} is not in {rev} (give its path from the top)"),
-        )
-    };
+fn show_file(repo: &Repo, rev: &str, path: &str) -> Result<Report> {
+    let git = repo.git_here();
+    let commit = git
+        .commit_id(rev)
+        .map_err(|e| habits::not_a_commit(repo, e, rev))?;
+    let missing = || not_there(git, rev, &commit, path);
     let entry = if path.is_empty() {
         Some(("040000".to_string(), git.tree_of(&commit)?))
     } else {
@@ -759,13 +783,14 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
             repo.head(&ws)?; // finishes a move that was interrupted
             return repo.snapshot(&ws);
         }
-        here.commit_id(rev).map_err(|e| not_a_commit(e, rev))
+        here.commit_id(rev)
+            .map_err(|e| habits::not_a_commit(repo, e, rev))
     };
     let from = match &args.from {
         Some(rev) => Some(state(rev)?),
         None => None,
     };
-    let mut place_name = None;
+    let (mut place_name, mut own) = (None, None);
     let mut git = &repo.git;
     let (base, new) = match (from, &args.to) {
         (Some(from), Some(to)) => (from, state(to)?),
@@ -776,7 +801,11 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
             let base = match from {
                 Some(from) => from,
                 None if ws.is_main() => repo.git.commit_id("HEAD")?,
-                None => head.meta.base,
+                None => {
+                    let start = Start::now(repo, &ws, &head)?;
+                    own = Some(start.from);
+                    head.meta.base
+                }
             };
             let new = repo.look(&ws)?;
             git = repo.git_for(&ws);
@@ -798,9 +827,13 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
         }
         _ => {}
     }
-    let ends = (base.as_str(), new.as_str());
+    // What a workspace did itself can be more than what differs from its base.
+    let ends = (own.as_deref().unwrap_or(&base), new.as_str());
     git.with(files::spare_index)?;
-    let files = git.compare(ends.0, ends.1, &args.paths, false, letters)?;
+    let files = match args.paths.is_empty() {
+        true => git.changes(ends.0, ends.1)?,
+        false => git.compare(ends.0, ends.1, &args.paths, false, letters)?,
+    };
     let files = names_of(files);
     let mut facts = json!({ "base": base, "files": &files });
     if !notes.is_empty() {

@@ -125,6 +125,13 @@ impl Objects {
         }
     }
 
+    /// Whether the object is there. Its content is not looked at.
+    pub fn has(&self, id: Oid) -> bool {
+        let hex = id.to_string();
+        let loose = |dir: &PathBuf| dir.join(&hex[..2]).join(&hex[2..]).is_file();
+        matches!(self.in_packs(id), Ok(Some(_))) || self.dirs.iter().any(loose)
+    }
+
     /// Whether the content is not damaged. libgit2 also looks for contents that were made to
     /// have the id of another, which takes several times as long. It does so when objects come
     /// in, and what is here already only has to be what came in.
@@ -710,6 +717,19 @@ pub fn items(tree: &[u8], width: usize) -> Read<Vec<Item<'_>>> {
         rest = after;
     }
     Ok(all)
+}
+
+/// The entry of this name, without looking at those after it.
+pub fn item_of<'a>(tree: &'a [u8], name: &[u8], width: usize) -> Read<Option<Item<'a>>> {
+    let mut rest = tree;
+    while !rest.is_empty() {
+        let (item, after) = item(rest, width).ok_or(Damaged("a tree makes no sense"))?;
+        if item.name == name {
+            return Ok(Some(item));
+        }
+        rest = after;
+    }
+    Ok(None)
 }
 
 fn item(tree: &[u8], width: usize) -> Option<(Item<'_>, &[u8])> {

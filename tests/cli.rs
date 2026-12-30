@@ -4672,7 +4672,24 @@ fn quick_looks_find_what_git_finds() {
         assert_eq!(differ, "", "round {round}");
         assert_eq!(fit(&ws, &["status"])["unsaved"], false, "round {round}");
     }
-    let trace = fs::read_to_string(&trace).unwrap();
-    assert!(trace.contains("noted edits"), "{trace}");
+    let noted = fs::read_to_string(&trace).unwrap();
+    assert!(noted.contains("noted edits"), "{noted}");
+    // Files that come, move and go need no other way than edits.
+    write(&ws, "d0/new/one", "one\n");
+    write(&ws, "d0/new/two", "two\n");
+    fit(&ws, &["checkpoint"]);
+    fs::rename(ws.join("d0/new/one"), ws.join("d0/moved")).unwrap();
+    fs::remove_file(ws.join("d0/new/two")).unwrap();
+    write(&ws, "d1/more", "more\n");
+    fs::remove_file(&trace).unwrap();
+    let out = fit_command(&ws, &["checkpoint"])
+        .env("FIT_TRACE", &trace)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let noted = fs::read_to_string(&trace).unwrap();
+    assert!(noted.contains("noted edits"), "{noted}");
+    let saved = git(&s.repo, &["rev-parse", "refs/fit/ws/one^{tree}"]);
+    assert_eq!(saved, everything().0);
     git(&s.repo, &["fsck", "--strict"]);
 }

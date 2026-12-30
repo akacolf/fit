@@ -9,6 +9,7 @@ bench/bench.py lose                    # what survives a wiped working tree?
 bench/bench.py kill                    # what survives kill -9 during a landing?
 bench/bench.py scale --files 20000     # how long do commands take in a big repository?
 bench/bench.py everyday --files 10000  # the same everyday steps, with git, jj and fit
+bench/bench.py agents --files 10000    # everyday steps by many agents at the same moment
 bench/bench.py space --files 5000      # what another working tree takes, also of the disk
 ```
 
@@ -102,49 +103,163 @@ costs extra runs, so the more changes fail, the smaller the gain.
 
 ## Everyday steps
 
-One agent does the same steps with git, Jujutsu and fit, in turns, in a repository with 10,000 files.
-fit as of [#127](https://github.com/akacolf/fit/pull/127), after 0.16.1, git 2.56.1 and jj 0.48.0, on
-2026-12-29. Medians of three fresh machines each, on which every step ran 9 times with each tool, and the last one
-5 times.
+One agent does the same steps with git, Jujutsu and fit, in turns, in a repository with 10,000 files:
+fit 0.17.5, git 2.56.1 and jj 0.48.0, on 2026-12-30. Medians of three fresh machines each. Every step ran 9
+times on each with each tool, `clone` and `branch and working tree` 5 times. `-` means that the step was not
+measured with that tool. First come the steps at which fit does worst against the faster of the others:
 
-| Step | Linux, git | Linux, jj | Linux, fit | macOS, git | macOS, jj | macOS, fit |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| status, nothing changed | 14 ms | 30 ms | 9 ms | 41 ms | 47 ms | 24 ms |
-| history, 20 commits | 2.2 ms | 34 ms | 2.2 ms | 12 ms | 49 ms | 11 ms |
-| list the files | 2.8 ms | 71 ms | 2.5 ms | 12 ms | 75 ms | 11 ms |
-| search in all files | 52 ms | - | 26 ms | 246 ms | - | 132 ms |
-| status, 1 file changed | 14 ms | 52 ms | 8 ms | 34 ms | 91 ms | 23 ms |
-| diff, 1 file changed | 8.8 ms | 50 ms | 8.4 ms | 27 ms | 92 ms | 24 ms |
-| save 1 changed file | 30 ms | 72 ms | 11 ms | 80 ms | 99 ms | 27 ms |
-| save 50 changed files | 45 ms | 92 ms | 31 ms | 126 ms | 158 ms | 102 ms |
-| status of the main tree | 12 ms | - | 7 ms | 36 ms | - | 20 ms |
-| branch and working tree | 269 ms | - | 96 ms | 1133 ms | - | 306 ms |
+| Step | Linux, git | Linux, jj | Linux, fit | macOS, git | macOS, jj | macOS, fit | fit is behind on |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| clone | 322 ms | 740 ms | 886 ms | 1668 ms | 2052 ms | 1385 ms | 3 of 6 |
+| switch branch, 50 files differ | 21 ms | 58 ms | 44 ms | 38 ms | 77 ms | 68 ms | 6 of 6 |
+| who changed a line, 1000 commits | 24 ms | 123 ms | 49 ms | 48 ms | 166 ms | 84 ms | 6 of 6 |
+| status, 10 new files | 14 ms | 54 ms | 26 ms | 22 ms | 74 ms | 42 ms | 6 of 6 |
+| diff of 2 commits, 50 files | 5.4 ms | 40 ms | 9.8 ms | 15 ms | 58 ms | 19 ms | 6 of 6 |
+| status, 10 renamed files | 17 ms | 56 ms | 27 ms | 31 ms | 82 ms | 50 ms | 6 of 6 |
+| status, 10 deleted files | 16 ms | 52 ms | 25 ms | 31 ms | 67 ms | 47 ms | 6 of 6 |
+| undo a save of 10 files | 27 ms | 53 ms | 29 ms | 33 ms | 61 ms | 43 ms | 6 of 6 |
+| merge 2 branches, 20 files each | 42 ms | 62 ms | 42 ms | 68 ms | 61 ms | 66 ms | 4 of 6 |
+| history, 20 commits | 2.1 ms | 33 ms | 2.1 ms | 11 ms | 40 ms | 8.9 ms | 0 of 6 |
+| diff, 1 file changed | 8.4 ms | 48 ms | 8.3 ms | 16 ms | 60 ms | 15 ms | 0 of 6 |
+| save 10 deleted files | 31 ms | 65 ms | 26 ms | 54 ms | 84 ms | 43 ms | 0 of 6 |
+| save 10 renamed files | 32 ms | 66 ms | 27 ms | 52 ms | 85 ms | 46 ms | 0 of 6 |
+| list the files | 2.9 ms | 68 ms | 2.5 ms | 8.6 ms | 55 ms | 9.6 ms | 1 of 6 |
+| save 10 new files | 33 ms | 66 ms | 27 ms | 54 ms | 87 ms | 43 ms | 0 of 6 |
+| pull 1 commit | 53 ms | 117 ms | 40 ms | 127 ms | 167 ms | 56 ms | 0 of 6 |
+| save 50 changed files | 45 ms | 75 ms | 31 ms | 92 ms | 133 ms | 69 ms | 1 of 6 |
+| fetch 1 commit | 28 ms | 63 ms | 19 ms | 75 ms | 115 ms | 31 ms | 0 of 6 |
+| status, 1 file changed | 13 ms | 47 ms | 8.1 ms | 28 ms | 72 ms | 15 ms | 0 of 6 |
+| status, nothing changed | 14 ms | 31 ms | 8.0 ms | 34 ms | 40 ms | 20 ms | 0 of 6 |
+| status of the main tree | 12 ms | - | 6.4 ms | 25 ms | - | 14 ms | 0 of 6 |
+| push 1 commit | 26 ms | 65 ms | 13 ms | 91 ms | 124 ms | 24 ms | 0 of 6 |
+| search in all files | 52 ms | - | 26 ms | 205 ms | - | 86 ms | 0 of 6 |
+| branch and working tree | 266 ms | - | 91 ms | 921 ms | - | 233 ms | 0 of 6 |
+| save 1 changed file | 28 ms | 62 ms | 11 ms | 54 ms | 66 ms | 19 ms | 0 of 6 |
 
-**On none of the six machines was git faster at any step, but some are close:** on Linux, `history` is level
-to 1.12 times as fast, `diff` 1.05 to 1.07 times, and listing the files 1.12 to 1.19 times. Compare the
-macOS columns with care: those runners had a load of 17 to 19, the Linux ones of 2.
+**Where fit is slower:** at the first nine steps. Git is faster on all six machines at seven of them: switching
+branches, finding who changed a line, `status` with new, deleted or renamed files, the diff of two commits, and
+undo, which is close on Linux. `clone` is slower on Linux and faster on macOS, and merging is about level.
 
-- fit reads what it noted about the files by itself, and leaves out libgit2 if nothing is new or gone.
-- `fit diff` also finds new files, and `fit files` lists them; `git diff` and `git ls-files` do not. For that,
-  fit remembers which names a directory had, and reads it again only if its times have changed. This
-  starts 1.2 seconds after the last change there, and not on Windows or on file systems of a network.
-- `status` and `diff` in a workspace write nothing if little was edited: at most 16 files and 1 MB.
+**100,000 files**, on three Linux machines. Here fit is also slower at `pull`, `push` and `fetch`, and at merging:
+
+| Step | git | jj | fit | fit is behind on |
+| --- | ---: | ---: | ---: | ---: |
+| who changed a line, 1000 commits | 48 ms | 297 ms | 166 ms | 3 of 3 |
+| clone | 3711 ms | 8211 ms | 8982 ms | 3 of 3 |
+| diff of 2 commits, 50 files | 7.0 ms | 169 ms | 15 ms | 3 of 3 |
+| switch branch, 50 files differ | 127 ms | 332 ms | 243 ms | 3 of 3 |
+| status, 10 new files | 133 ms | 288 ms | 211 ms | 3 of 3 |
+| status, 10 renamed files | 161 ms | 294 ms | 212 ms | 3 of 3 |
+| status, 10 deleted files | 163 ms | 281 ms | 212 ms | 3 of 3 |
+| merge 2 branches, 20 files each | 347 ms | 338 ms | 388 ms | 3 of 3 |
+| pull 1 commit | 219 ms | 570 ms | 241 ms | 3 of 3 |
+| push 1 commit | 71 ms | 247 ms | 74 ms | 3 of 3 |
+| fetch 1 commit | 79 ms | 245 ms | 84 ms | 3 of 3 |
+| undo a save of 10 files | 252 ms | 325 ms | 255 ms | 1 of 3 |
+| diff, 1 file changed | 66 ms | 270 ms | 61 ms | 0 of 3 |
+| history, 20 commits | 2.8 ms | 168 ms | 2.5 ms | 0 of 3 |
+| save 10 renamed files | 262 ms | 418 ms | 210 ms | 0 of 3 |
+| save 10 new files | 264 ms | 416 ms | 210 ms | 0 of 3 |
+| save 10 deleted files | 267 ms | 413 ms | 209 ms | 0 of 3 |
+| list the files | 19 ms | 630 ms | 11 ms | 0 of 3 |
+| status, 1 file changed | 129 ms | 272 ms | 60 ms | 0 of 3 |
+| status of the main tree | 128 ms | - | 59 ms | 0 of 3 |
+| status, nothing changed | 128 ms | 156 ms | 58 ms | 0 of 3 |
+| search in all files | 647 ms | - | 269 ms | 0 of 3 |
+| branch and working tree | 3425 ms | - | 1146 ms | 0 of 3 |
+| save 50 changed files | 276 ms | 417 ms | 97 ms | 0 of 3 |
+| save 1 changed file | 260 ms | 410 ms | 77 ms | 0 of 3 |
+
+How each tool does a step is in `WAYS` in [`bench.py`](bench.py). All run with their defaults: no file
+system monitor, and git writes files with one thread. What to know to judge the numbers:
+
+- After each run of the steps with a remote, with other branches, or with new, deleted or renamed files, git
+  checks that the tool did its work. The others are checked once at the end, or not at all if they only look.
+- The remote is a bare repository on the same disk, so this shows what the tools themselves take, and nothing
+  about a network. From such a remote, git makes hard links instead of copying the history.
+- `jj abandon @-` stands for undo, as `jj undo` would leave the edits in the files. `jj new` stands for switch
+  and merge; it does not move a bookmark, which `git merge` and `fit merge` do with a branch.
+- To find who changed a line, jj has to go through the whole file, as it cannot be asked for one line.
+- `fit diff` also finds new files, and `fit files` lists them; `git diff` and `git ls-files` do not.
 - Searching gains the most if the pattern has some text that every match must contain, as
-  `value 77$` has here. One like `[a-z]+` is as slow as before.
-- Edits to known files are quick. New and deleted files, sparse checkouts, unfinished merges and
-  repositories with SHA-256 still go through libgit2, and were not measured.
-- To make a workspace, fit clones the files on macOS. On Linux it writes them on all cores, and builds
-  the index meanwhile. Git writes with one thread unless `checkout.workers` is set. In
-  [another run](https://github.com/akacolf/fit/actions/runs/52609266948) on Linux, git took 266 ms (263
-  to 268 in 9 runs), git on all cores 145 ms (139 to 155), and fit 98 ms (96 to 426). fit varies more, as
-  it waits until its own records are on the disk, which git does not. On macOS, git was only measured
-  with its defaults.
-- Several cores also cost more: on Linux, fit used 207 to 410 ms of CPU time for a workspace, and git 143 to 352 ms.
+  `value 77$` has here. One like `[a-z]+` was as slow as git before.
+- To make a workspace, fit clones the files on macOS. On Linux it writes them on all cores. In
+  [an earlier run](https://github.com/akacolf/fit/actions/runs/52609266948) on Linux, git took 266 ms, git
+  on all cores (`checkout.workers=0`) 145 ms, and fit 98 ms.
+- The macOS runners had a load of 20 to 29 when they started, the Linux ones of 2: trust Linux more.
 
-The numbers come from
-[this public run](https://github.com/akacolf/fit/actions/runs/52609277200), and every measurement is in
-[`results/everyday`](results/everyday). To measure again, start the workflow `bench.yml` with `what`
-set to `everyday`. With `profile`, it shows in which functions the time goes.
+The numbers come from the public runs with [10,000](https://github.com/akacolf/fit/actions/runs/52795461524) and
+[100,000 files](https://github.com/akacolf/fit/actions/runs/52795499498). Every measurement is in
+[`results/0.17.5`](results/0.17.5), also of CPU time, and those of 0.16.1 are in [`results/everyday`](results/everyday).
+This recomputes the medians, with the worst ratio first:
+
+```sh
+bench/bench.py summary bench/results/0.17.5/everyday-*.json
+```
+
+To measure again, start the workflow `bench.yml` with `what` set to `everyday`, and `files` to `100000` for the
+large repository. With `profile`, it shows in which functions the time goes.
+
+## Many agents at the same moment
+
+1, 5 or 20 agents start at the same moment in one repository. Each makes a workspace (with git a worktree) and
+then, 10 times, edits a file, adds one, asks for the status and saves. fit 0.17.5, git 2.56.1 and jj 0.48.0, on
+2026-12-30, medians of three fresh machines each. Afterwards, every save was looked up in the repository: no
+tool lost one, and all repositories were sound.
+
+Linux, 10,000 files:
+
+| Agents | Tool | Make all workspaces | All loops | One status | One save | Slowest save |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | git | 0.12 s | 0.74 s | 10 ms | 20 ms | 168 ms |
+| 1 | jj | 0.29 s | 1.02 s | 49 ms | 51 ms | 55 ms |
+| 1 | fit | 0.08 s | 0.25 s | 16 ms | 7 ms | 15 ms |
+| 5 | git | 0.35 s | 1.19 s | 29 ms | 52 ms | 198 ms |
+| 5 | jj | 1.38 s | 4.44 s | 161 ms | 266 ms | 430 ms |
+| 5 | fit | 0.30 s | 0.71 s | 42 ms | 23 ms | 60 ms |
+| 20 | git | 1.93 s | 3.95 s | 110 ms | 210 ms | 475 ms |
+| 20 | jj | 5.85 s | 20.36 s | 680 ms | 1246 ms | 2638 ms |
+| 20 | fit | 1.45 s | 2.56 s | 173 ms | 71 ms | 154 ms |
+
+macOS, 10,000 files:
+
+| Agents | Tool | Make all workspaces | All loops | One status | One save | Slowest save |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | git | 1.10 s | 1.35 s | 40 ms | 71 ms | 166 ms |
+| 1 | jj | 2.34 s | 1.39 s | 72 ms | 58 ms | 84 ms |
+| 1 | fit | 0.25 s | 0.70 s | 41 ms | 27 ms | 40 ms |
+| 5 | git | 3.48 s | 2.94 s | 90 ms | 169 ms | 388 ms |
+| 5 | jj | 11.02 s | 5.51 s | 214 ms | 318 ms | 593 ms |
+| 5 | fit | 0.83 s | 1.85 s | 114 ms | 46 ms | 135 ms |
+| 20 | git | 15.78 s | 80.16 s | 2481 ms | 4175 ms | 12884 ms |
+| 20 | jj | 40.28 s | 85.16 s | 2295 ms | 5004 ms | 13960 ms |
+| 20 | fit | 2.82 s | 10.97 s | 389 ms | 69 ms | 2231 ms |
+
+Linux, 100,000 files:
+
+| Agents | Tool | Make all workspaces | All loops | One status | One save | Slowest save |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | git | 2.79 s | 4.30 s | 138 ms | 232 ms | 469 ms |
+| 1 | jj | 5.93 s | 6.34 s | 281 ms | 310 ms | 452 ms |
+| 1 | fit | 1.30 s | 2.63 s | 172 ms | 60 ms | 220 ms |
+| 5 | git | 7.27 s | 12.23 s | 342 ms | 743 ms | 1178 ms |
+| 5 | jj | 31.42 s | 37.45 s | 1362 ms | 2057 ms | 3788 ms |
+| 5 | fit | 7.40 s | 8.73 s | 575 ms | 225 ms | 420 ms |
+
+**Where fit is slower:** one `status` that sees a new file, for any number of agents on Linux, and for 5 on macOS. With
+100,000 files, five agents making their workspaces take as long as with git. For a single workspace fit uses more CPU
+time than git on Linux, though less time passes. One `git worktree add` failed in a race with another and was tried
+again. The macOS runners were busy when they started, so trust Linux more.
+
+The numbers come from the public runs on [Linux](https://github.com/akacolf/fit/actions/runs/52798222399),
+[macOS](https://github.com/akacolf/fit/actions/runs/52795482983) and with
+[100,000 files](https://github.com/akacolf/fit/actions/runs/52798234380). The macOS run did not count saves that were
+given up yet; `failed_saves` was added to its files as 0 afterwards, as no command failed there. To measure again, start `bench.yml` with
+`what` set to `agents`. CPU time and ranges:
+
+```sh
+bench/bench.py summary bench/results/0.17.5/agents-*.json
+```
 
 ## Breaking the branch
 
@@ -223,4 +338,5 @@ Saving still looks at every file, so it takes longer the more files there are.
 ## Not measured
 
 - GitButler, and real agents on real tasks, for example with CooperBench.
-- Repositories with more than 10,000 files, and the test suites of real projects.
+- Landing in repositories with more than 200 files, a remote over a network, and the test suites of
+  real projects.

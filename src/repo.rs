@@ -7,7 +7,7 @@
 use crate::access;
 use crate::crash::{note, step};
 use crate::error::{Error, Result};
-use crate::files::Look;
+use crate::files::{Differing, Look};
 use crate::git::{By, CHECKPOINT_PREFIX, Expect, Git, Merge, SKIP_WORKTREE, oid, tree_at};
 use crate::index::IndexFile;
 use crate::listings::Listings;
@@ -840,13 +840,13 @@ impl Repo {
     }
 
     /// Whether to store these files again at each look takes less than to write them once.
-    fn is_little(&self, ws: &Workspace, paths: &[Vec<u8>]) -> bool {
+    fn is_little(&self, ws: &Workspace, found: &Differing) -> bool {
         let size = |path: &Vec<u8>| {
             let path = ws.path.join(Path::new(OsStr::from_bytes(path)));
             fs::symlink_metadata(path).map_or(u64::MAX, |meta| meta.len())
         };
-        let sizes = paths.iter().map(size);
-        paths.len() <= 16 && sizes.fold(0, u64::saturating_add) <= 1 << 20
+        let sizes = found.changed.iter().chain(&found.new).map(size);
+        found.changed.len() + found.new.len() <= 16 && sizes.fold(0, u64::saturating_add) <= 1 << 20
     }
 
     fn record(&self, ws: &Workspace, only_look: bool) -> Result<String> {
@@ -867,37 +867,43 @@ impl Repo {
         {
             let look = Look::Closely(index.stamp);
             let listings = self.listings(&ws.name, &ws.path);
-            places = index.scan(&ws.path, look, listings, |p| self.ignores(ws, p))?;
+            let own = Git::at(&ws.path);
+            let ignored = |path: &Path| self.ignores(ws, &own, path);
+            places = index.scan(&ws.path, look, listings, ignored)?;
             if let Some(places) = &places {
                 if places.is_empty() {
                     return Ok(old.to_string());
                 }
-                // Most of the time, someone only edited some files that are known.
-                if places.others.is_empty()
+                let found = places.by_file(&ws.path, ignored)?;
+                // Directories without files.
+                if found.as_ref().is_some_and(Differing::is_empty) {
+                    return Ok(old.to_string());
+                }
+                if let Some(found) = &found
                     && only_look
                     && ws.path == self.cwd_top
                     && access::scratch().is_none()
-                    && self.is_little(ws, &places.changed)
+                    && self.is_little(ws, found)
                 {
                     let taken = self.git_here().with(|repo| {
                         store::keep_objects_in_memory(repo)?;
                         // See below. Nothing asks this one for its index later.
-                        repo.set_index(&mut store::Index::new()?)?;
-                        index.take_in(repo, &ws.path, &places.changed)
+                        store::use_index(repo, &mut store::Index::new()?)?;
+                        index.take_in(repo, &ws.path, found)
                     })?;
                     if let Some((tree, _)) = taken {
                         note("looked at edits");
                         return Ok(tree.to_string());
                     }
                 }
-                if places.others.is_empty() {
+                if let Some(found) = &found {
                     // Holds the lock, and removes what someone who was killed left behind.
                     let _lock = self.ws_git(ws)?;
                     let repo = Git::at(&ws.path).open()?;
                     // To find attributes, libgit2 would read the whole index of the workspace,
-                    // for those that are not on disk. Nothing is missing, so all of them are.
-                    repo.set_index(&mut store::Index::new()?)?;
-                    if let Some((tree, edits)) = index.take_in(&repo, &ws.path, &places.changed)? {
+                    // for those that are not on disk. `by_file` has seen that all of them are.
+                    store::use_index(&repo, &mut store::Index::new()?)?;
+                    if let Some((tree, edits)) = index.take_in(&repo, &ws.path, found)? {
                         index.write(&edits, &self.index_file(&ws.name))?;
                         fs::write(self.stored_file(&ws.name), self.index_stamp(&ws.name))?;
                         note("noted edits");
@@ -940,11 +946,13 @@ impl Repo {
         IndexFile::read(&self.index_file(&ws.name), format)
     }
 
-    fn ignores(&self, ws: &Workspace, path: &Path) -> Result<bool> {
+    /// Whether git ignores a path in a workspace. `own` is at the workspace, and stays open from
+    /// one path to the next.
+    fn ignores(&self, ws: &Workspace, own: &Git, path: &Path) -> Result<bool> {
         let git = if ws.path == self.cwd_top {
             self.git_here()
         } else {
-            &Git::at(&ws.path)
+            own
         };
         git.with(|r| Ok(r.is_path_ignored(path)?))
     }
@@ -955,7 +963,8 @@ impl Repo {
         let Some(index) = self.saved_index(ws) else {
             return Ok(None);
         };
-        let ignored = |path: &Path| self.ignores(ws, path);
+        let own = Git::at(&ws.path);
+        let ignored = |path: &Path| self.ignores(ws, &own, path);
         let listings = self.listings(&ws.name, &ws.path);
         let listings = listings.map(|all| all.about(self.index_stamp(&ws.name)));
         if let Some(listings) = &listings

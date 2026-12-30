@@ -692,6 +692,8 @@ WAYS = {
         "merge": [["merge", "-q", "--no-edit", "{branch}"]],
         "start": [["switch", "-qc", "work", "main"]],
         "workspace": [["worktree", "add", "-q", "-b", "{name}", "{to}", "main"]],
+        # If the first attempt failed, it may have left the branch behind.
+        "workspace again": [["worktree", "add", "-q", "-B", "{name}", "{to}", "main"]],
         "status": [["status"]],
         "save": [["add", "-A"], ["commit", "-qm", "{message}"]],
         "undo": [["reset", "-q", "--hard", "HEAD~1"]],
@@ -1040,7 +1042,7 @@ def bench_agents(opts):
 
 def crowd(opts, home, seed, name, agents):
     tool = Tool(name, {"git": "git", "fit": opts.fit, "jj": opts.jj}[name], home, seed)
-    marks, failures, blind = [], [], []
+    marks, failures, blind, made = [], [], [], set()
     took = {"workspace": [], "status": [], "save": []}
     # Reads the clocks at the moment when all agents have got there.
     barrier = threading.Barrier(agents, timeout=900,
@@ -1052,8 +1054,9 @@ def crowd(opts, home, seed, name, agents):
     def attempt(step, at, **values):
         """What the step printed, or None if it kept failing."""
         start = time.monotonic()
-        for command in tool.commands(step, **values):
-            for _ in range(5):
+        again = step + " again" if step + " again" in WAYS[name] else step
+        for first, later in zip(tool.commands(step, **values), tool.commands(again, **values)):
+            for command in [first] + [later] * 4:
                 p = run(at, *command, ok=False)
                 if p.returncode == 0:
                     break
@@ -1066,20 +1069,21 @@ def crowd(opts, home, seed, name, agents):
 
     def agent(i):
         barrier.wait()
-        made = attempt("workspace", tool.repo, name=f"a{i}", to=place(i)) is not None
+        there = attempt("workspace", tool.repo, name=f"a{i}", to=place(i)) is not None
         barrier.wait()
-        for k in range(opts.saves if made else 0):
+        for k in range(opts.saves if there else 0):
             (place(i) / "p0/m0/0.txt").write_text(f"agent {i} save {k}\n")
             (place(i) / f"p0/m1/note-{i}-{k}.txt").write_text(f"note {k}\n")
             if f"note-{i}-{k}.txt" not in (attempt("status", place(i)) or ""):
                 blind.append((i, k))
-            attempt("save", place(i), message=f"save {k}")
+            if attempt("save", place(i), message=f"save {k}") is not None:
+                made.add((i, k))
         barrier.wait()
 
     try:
         with ThreadPoolExecutor(agents) as pool:
             list(pool.map(agent, range(agents)))
-        lost, problems = after_crowd(tool, agents, opts.saves, place)
+        lost, problems = after_crowd(tool, agents, opts.saves, place, made)
         ms = lambda step, pick: round(pick(took[step]) * 1000) if took[step] else None
         (t0, c0), (t1, c1), (t2, c2) = marks
         return {
@@ -1089,14 +1093,15 @@ def crowd(opts, home, seed, name, agents):
             "status_ms": ms("status", statistics.median), "status_worst_ms": ms("status", max),
             "save_ms": ms("save", statistics.median), "save_worst_ms": ms("save", max),
             "failed_commands": len(failures), "first_failure": failures[0] if failures else None,
-            "wrong_status": len(blind), "lost_saves": lost, "problems": problems,
+            "wrong_status": len(blind), "failed_saves": agents * opts.saves - len(made),
+            "lost_saves": lost, "problems": problems,
         }
     finally:
         shutil.rmtree(tool.repo.parent)
 
 
-def after_crowd(tool, agents, saves, place):
-    """How many saves cannot be found again, and what else is wrong."""
+def after_crowd(tool, agents, saves, place, made):
+    """How many saves in `made`, which the tool said it did, cannot be found, and what else is wrong."""
     lost, problems = 0, []
     for i in range(agents):
         if tool.name == "jj":
@@ -1113,7 +1118,7 @@ def after_crowd(tool, agents, saves, place):
             note = f"{commit}:p0/m1/note-{i}-{text.split()[-1]}.txt"
             if run(tool.repo, "git", "cat-file", "-e", note, ok=False).returncode == 0:
                 found.add(text)
-        lost += sum(f"agent {i} save {k}" not in found for k in range(saves))
+        lost += sum(f"agent {i} save {k}" not in found for k in range(saves) if (i, k) in made)
         if not place(i).exists():
             problems.append(f"no workspace {i}")
             continue
@@ -1240,10 +1245,12 @@ def summary_agents(files):
             rows.append([
                 runs[0]["tool"], agents, of("workspaces_seconds"), of("workspaces_cpu"),
                 of("loop_seconds"), of("loop_cpu"), of("status_ms"), of("save_ms"), of("save_worst_ms"),
-                total("failed_commands"), f"{total('lost_saves')} of {total('saves')}",
+                total("failed_commands"), total("failed_saves"),
+                f"{total('lost_saves')} of {total('saves')}",
                 sum(bool(r["problems"]) for r in runs)])
         table(["Tool", "Agents", "Workspaces, s", "CPU, s", "Loop, s", "CPU, s", "One status, ms",
-               "One save, ms", "Slowest save, ms", "Failed commands", "Lost saves", "Unsound"], rows)
+               "One save, ms", "Slowest save, ms", "Failed commands", "Saves given up", "Lost saves",
+               "Unsound"], rows)
 
 
 def show(rows, header):

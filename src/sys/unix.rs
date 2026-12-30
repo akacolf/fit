@@ -500,8 +500,13 @@ pub fn detach(cmd: &mut Command) -> &mut Command {
 
 /// Whether a process is there.
 pub fn is_running(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
     // SAFETY: signal 0 only asks whether the process is there.
-    i32::try_from(pid).is_ok_and(|pid| unsafe { libc::kill(pid, 0) } == 0)
+    let found = unsafe { libc::kill(pid, 0) } == 0;
+    // One that belongs to someone else is there too.
+    found || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// How many programs are waiting for a core, on average. `None` if that is not known.
@@ -674,6 +679,16 @@ fn searched_children(parent: u32) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_of_someone_else_is_running_too() {
+        // The first one, which is that of the system.
+        assert!(is_running(1) && is_running(std::process::id()));
+        let mut child = Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        assert!(!is_running(child.id()));
+        assert!(!is_running(u32::MAX));
+    }
 
     #[test]
     fn never_signals_groups_or_itself() {

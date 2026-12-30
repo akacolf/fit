@@ -148,6 +148,15 @@ pub struct Change<'a> {
     pub lease: Option<&'a str>,
 }
 
+/// An id for a hook, where zeros stand for none. They are as many as an id has here.
+fn or_zeros(id: Option<Oid>, r: &Repository) -> String {
+    let width = match r.object_format() {
+        store::ObjectFormat::Sha256 => 64,
+        _ => 40,
+    };
+    id.map_or_else(|| "0".repeat(width), |id| id.to_string())
+}
+
 /// Send a change. Says whether there was anything to change. Fails with
 /// `behind_remote` if commits there would be lost, and with `push_rejected` if the
 /// remote does not want it.
@@ -183,8 +192,7 @@ pub fn push(git: &Git, remote_name: &str, change: &Change) -> Result<bool> {
                 ));
             }
         }
-        let zero = Oid::ZERO_SHA1;
-        let (new, old) = (new.unwrap_or(zero), old.unwrap_or(zero));
+        let (new, old) = (or_zeros(new, &r), or_zeros(old, &r));
         let from = if change.new.is_some() {
             change.name
         } else {
@@ -330,11 +338,7 @@ fn push_here(
         pack.insert_walk(&mut walk)?;
         store(&mut pack, &there)?;
     }
-    let zero = Oid::ZERO_SHA1;
-    let (from, to) = (
-        old.unwrap_or(zero).to_string(),
-        new.unwrap_or(zero).to_string(),
-    );
+    let (from, to) = (or_zeros(old, r), or_zeros(new, r));
     let line = format!("{from} {to} {name}\n");
     for (hook, args, input) in [
         ("pre-receive", &[][..], line.as_str()),

@@ -184,7 +184,11 @@ impl SharedIndex {
         loop {
             match File::options().write(true).create_new(true).open(&lock) {
                 Ok(mut file) => {
-                    write!(file, "fit {}", std::process::id())?;
+                    if let Err(e) = write!(file, "fit {}", std::process::id()) {
+                        drop(file); // Windows keeps what is open
+                        let _ = fs::remove_file(&lock);
+                        return Err(e.into());
+                    }
                     break;
                 }
                 Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
@@ -760,9 +764,15 @@ impl Repo {
         let old = Git::at(dir).commit_id("HEAD")?;
         let shared = SharedIndex::take(dir)?;
         let there = &shared.repo;
-        files::switch(there, &tree_at(there, &old)?, &tree_at(there, commit)?)
-            .map_err(|e| Error::new("target_busy", e.message))?;
-        there.set_head(&format!("refs/heads/{branch}"))?;
+        let (from, to) = (tree_at(there, &old)?, tree_at(there, commit)?);
+        files::switch(there, &from, &to).map_err(|e| Error::new("target_busy", e.message))?;
+        if let Err(e) = there.set_head(&format!("refs/heads/{branch}")) {
+            files::switch(there, &to, &from)?;
+            drop((from, to));
+            shared.finish()?;
+            return Err(e.into());
+        }
+        drop((from, to));
         shared.finish()?;
         let there = Git::at(dir).open()?;
         hooks::tell(&there, "post-checkout", &[&old, commit, "1"], "");

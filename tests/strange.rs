@@ -153,6 +153,33 @@ fn object_ids_can_be_sha256() {
 }
 
 #[test]
+fn hooks_get_zeros_as_long_as_an_id() {
+    for (format, width) in [("sha1", 40), ("sha256", 64)] {
+        let option = format!("--object-format={format}");
+        let s = Sandbox::with(&[&option]);
+        let hub = s.next_to("hub.git");
+        git(&s.repo, &["init", "-q", "--bare", &option, "../hub.git"]);
+        git(&s.repo, &["remote", "add", "origin", "../hub.git"]);
+        let hooks = [
+            (s.repo.join(".git/hooks/pre-push"), "pushed"),
+            (hub.join("hooks/pre-receive"), "received"),
+        ];
+        for (hook, out) in &hooks {
+            fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            let out = s.next_to(out);
+            fs::write(hook, format!("#!/bin/sh\ncat > '{}'\n", out.display())).unwrap();
+            fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fit(&s.repo, &["push"]);
+        let (id, zeros) = (git(&s.repo, &["rev-parse", "HEAD"]), "0".repeat(width));
+        let main = "refs/heads/main";
+        let said = |file: &str| fs::read_to_string(s.next_to(file)).unwrap();
+        assert_eq!(said("pushed"), format!("{main} {id} {main} {zeros}\n"));
+        assert_eq!(said("received"), format!("{zeros} {id} {main}\n"));
+    }
+}
+
+#[test]
 fn the_repository_can_be_kept_elsewhere() {
     let tmp = TempDir::new().unwrap();
     let top = fs::canonicalize(tmp.path()).unwrap();

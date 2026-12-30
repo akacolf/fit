@@ -540,6 +540,47 @@ pub fn yielding(cmd: &mut Command) -> &mut Command {
     unsafe { cmd.pre_exec(stand_back) }
 }
 
+/// Tells when a child has ended.
+pub struct Ended(Option<std::sync::mpsc::Receiver<()>>);
+
+/// Watch a child on a thread. That leaves it to be collected by whoever started it, so its
+/// number cannot go to another process before.
+pub fn ended(child: &Child) -> Ended {
+    let id = child.id();
+    let (tell, ended) = std::sync::mpsc::channel();
+    let watch = move || {
+        loop {
+            // SAFETY: there is room for what it says, and it only looks.
+            let failed = unsafe {
+                let mut found: libc::siginfo_t = std::mem::zeroed();
+                let how = libc::WEXITED | libc::WNOWAIT;
+                libc::waitid(libc::P_PID, id as libc::id_t, &mut found, how) != 0
+            };
+            if !failed {
+                let _ = tell.send(());
+                return;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return;
+            }
+        }
+    };
+    let started = std::thread::Builder::new().spawn(watch);
+    Ended(started.is_ok().then_some(ended))
+}
+
+impl Ended {
+    /// Return once it has ended, or after `limit`. This can also be earlier, so look again.
+    pub fn wait(&self, _: &Child, limit: Duration) {
+        use std::sync::mpsc::RecvTimeoutError::Disconnected;
+        let told = self.0.as_ref().map(|ended| ended.recv_timeout(limit));
+        if matches!(told, None | Some(Err(Disconnected))) {
+            // Nobody watches it, or it was told before.
+            std::thread::sleep(limit.min(Duration::from_millis(20)));
+        }
+    }
+}
+
 /// A process and all that it started.
 pub struct Family(u32);
 

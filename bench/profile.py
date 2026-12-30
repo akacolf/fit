@@ -16,7 +16,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from bench import ROOT, big_repo, git, run
+from bench import ROOT, FitVerify, GitLock, Setup, big_repo, git, run
 
 COMMANDS = [["--version"], ["history", "--limit", "20"], ["files"], ["status"], ["diff"],
             ["grep", "value 77$"]]
@@ -160,6 +160,46 @@ def other_steps(home, fit, data, only, runs=20):
 OTHER = ["clone", "switch", "why", "compare"]
 
 
+def landing(fit, rounds=20):
+    """What one agent waits for besides the tests, in the small repository of `bench.py land`."""
+    print("\n==== fit land --verify", flush=True)
+    opts = argparse.Namespace(fit=fit, suite="sleep")
+    # The time that tests take decides how soon a loop that looks now and then sees their end.
+    for seconds in (0, 0.3, 1):
+        for first in (True, False):
+            took = {"git": [], "fit": []}
+            s = None
+            for i in range(rounds if seconds < 1 else rounds // 2):
+                if first or not s:
+                    if s:
+                        s.close()
+                    s = Setup(opts)
+                    ways = {"git": GitLock(s), "fit": FitVerify(s)}
+                    if not first:
+                        ways["fit"].land(ways["fit"].prepare("warm", "warm"), "true")
+                for tool in list(ways)[::1 if i % 2 else -1]:
+                    ws = ways[tool].prepare(f"{tool}{i}", f"{tool}-{i}")
+                    begin = time.monotonic()
+                    assert ways[tool].land(ws, s.check(seconds))
+                    took[tool].append(time.monotonic() - begin - seconds)
+            s.close()
+            which = "the first landing" if first else "a later one"
+            for tool, all_of in took.items():
+                print(f"tests of {seconds} s, {which}, {tool}: {statistics.median(all_of) * 1000:.0f} ms "
+                      f"more ({min(all_of) * 1000:.0f} to {max(all_of) * 1000:.0f})", flush=True)
+    s = Setup(opts)
+    way = FitVerify(s)
+    for name in ("first", "later"):
+        ws = way.prepare(name, name)
+        waits = subprocess.run(
+            ["strace", "-f", "-r", "-T", "-e",
+             "trace=fsync,fdatasync,execve,rename,mkdir,clone3,exit_group,flock,unlink,wait4,waitid",
+             fit, "land", "-m", "x", "--verify", "sleep 0.3"],
+            cwd=ws, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        print(f"-- {name}\n" + "\n".join(l[:170] for l in waits.stderr.splitlines()), flush=True)
+    s.close()
+
+
 def main():
     os.environ["FIT_NO_UPDATE_NOTICE"] = "1"
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
@@ -173,6 +213,8 @@ def main():
     home = Path(tempfile.mkdtemp(prefix="fit-profile-")).resolve()
     data = home / "perf.data"
     try:
+        if not opts.only or "land" in opts.only:
+            landing(fit)
         repo = big_repo(home, opts.files)
         run(repo, fit, "start", "by-fit", "--from", "main")
         ws = home / "proj.fit/by-fit"

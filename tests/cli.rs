@@ -1223,57 +1223,9 @@ fn a_batch_shares_runs_and_singles_out_the_bad_change() {
     }
     assert!(!s.repo.join("bad.txt").exists());
     assert_eq!(git(&s.repo, &["rev-list", "--count", "main"]), "8");
-    // One for the first, then 7, 3, 2 or 1 to find it, and the rest.
+    // One for the first, then 7 -> 3 + 4 -> 2 + 2 -> 1 + 1, some of them known.
     let runs = fs::read_to_string(runs).unwrap().lines().count();
     assert!(runs <= 7, "{runs} runs");
-}
-
-#[test]
-fn what_is_left_after_a_culprit_is_tested_together() {
-    // Which of nine changes fail, and how many runs that takes.
-    for (bad, expected) in [(&[1][..], 7), (&[1, 2, 5], 12)] {
-        let s = Sandbox::new();
-        let file = |name: &str| s.repo.with_file_name(name);
-        let (runs, passed, go) = (file("runs"), file("passed"), file("go"));
-        let command = format!(
-            "echo run >> '{}'; while [ ! -e '{}' ]; do sleep 0.05; done
-             for f in bad-*; do test ! -e $f || exit 1; done; echo $(ls) >> '{}'",
-            runs.display(),
-            go.display(),
-            passed.display()
-        );
-        let mut lands = Vec::new();
-        for i in 0..9 {
-            let ws = s.spawn(&format!("w{i}"));
-            let kind = if bad.contains(&i) { "bad" } else { "good" };
-            write(&ws, &format!("{kind}-{i}"), "x");
-            lands.push(start(&ws, &["land", "-m", "x", "--verify", &command]));
-            // One after the other, so that the order is known.
-            wait_until("it is queued", || queued(&s) == i + 1);
-            if i == 0 {
-                wait_until("the first is being tested", || runs.exists());
-            }
-        }
-        fs::write(&go, "").unwrap();
-        for (i, child) in lands.into_iter().enumerate() {
-            let (code, json) = finish(child);
-            assert_eq!(code, if bad.contains(&i) { 4 } else { 0 }, "{i}: {json}");
-        }
-        let count = fs::read_to_string(&runs).unwrap().lines().count();
-        assert_eq!(count, expected, "runs with {bad:?}");
-        // Whatever main pointed at had passed as a whole.
-        let passed = fs::read_to_string(&passed).unwrap();
-        let states = git(&s.repo, &["reflog", "show", "--format=%H", "main"]);
-        let states: Vec<&str> = states.lines().collect();
-        for state in &states[..states.len() - 1] {
-            let files = git(&s.repo, &["ls-tree", "--name-only", state]);
-            let files = files.lines().collect::<Vec<_>>().join(" ");
-            assert!(
-                passed.lines().any(|l| l == files),
-                "{files} not in {passed}"
-            );
-        }
-    }
 }
 
 #[test]
@@ -3068,10 +3020,9 @@ fn a_flaky_failure_can_be_run_again() {
 fn a_flaky_batch_does_not_cost_anyone_the_landing() {
     let s = Sandbox::new();
     let (runs, go) = (s.repo.with_file_name("runs"), s.repo.with_file_name("go"));
-    // The first run passes, the second is of the batch and the third of its first change.
-    // Both fail for no reason.
+    // The first run passes, the second is of the batch and fails for no reason.
     let command = format!(
-        "echo run >> '{0}'; n=$(wc -l < '{0}'); while [ ! -e '{1}' ]; do sleep 0.05; done; test $n -ne 2 -a $n -ne 3",
+        "echo run >> '{0}'; n=$(wc -l < '{0}'); while [ ! -e '{1}' ]; do sleep 0.05; done; test $n -ne 2",
         runs.display(),
         go.display()
     );

@@ -581,7 +581,8 @@ fn pull_conflict(
     let place = repo.checkout_of(branch)?;
     let message = format!(
         "nothing was changed: {branch} and {remote} conflict in: {} (to settle it, in a workspace \
-         that lands on {branch}: fit conflicts --with {})",
+         that lands on {branch}, such as a new one from fit spawn <name> --onto {branch}: \
+         fit conflicts --with {})",
         files.join(", "),
         short(theirs)
     );

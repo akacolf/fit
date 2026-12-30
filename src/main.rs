@@ -809,6 +809,15 @@ Settings of fit, which options override:
     Api {
         /// GET, POST, PUT, PATCH or DELETE [default: GET]
         method: Option<String>,
+        /// The method, for who knows it from GitHub's `gh`
+        #[arg(
+            short = 'X',
+            long = "method",
+            value_name = "METHOD",
+            hide = true,
+            conflicts_with = "method"
+        )]
+        chosen: Option<String>,
         /// As in repos/{owner}/{repo}/labels, where the braces are filled in; or graphql
         path: String,
         /// JSON to send, or @<file>, or @- for standard input
@@ -856,9 +865,9 @@ Settings of fit, which options override:
     },
     /// Remove a workspace, keeping its checkpoints
     Drop {
-        /// Remove this workspace [default: the one you are in]
-        #[arg(conflicts_with_all = ["workspace", "landed"])]
-        name: Option<String>,
+        /// Remove this workspace, or these [default: the one you are in]
+        #[arg(value_name = "NAME", conflicts_with_all = ["workspace", "landed"])]
+        names: Vec<String>,
         #[command(flatten)]
         target: Target,
         /// Remove all others whose work has landed and that nobody uses any more
@@ -867,6 +876,9 @@ Settings of fit, which options override:
         /// With --landed: only if nothing happened there for so long [default: 60]
         #[arg(long, value_name = "MINUTES", requires = "landed")]
         idle: Option<u32>,
+        /// Then delete its branch here too, if another branch has all its commits
+        #[arg(long, conflicts_with = "landed")]
+        delete_branch: bool,
         /// Do not run the command of the setting fit.teardown
         #[arg(long)]
         no_teardown: bool,
@@ -1047,16 +1059,18 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
         Cmd::Pr(args) => return github::pr::run(maybe_repo()?.as_ref(), &cwd, args),
         Cmd::Issue(args) => return github::issue::run(maybe_repo()?.as_ref(), args),
         Cmd::Release(args) => return github::release::run(maybe_repo()?.as_ref(), &cwd, args),
-        Cmd::Run(args) => return github::run::run(maybe_repo()?.as_ref(), args),
+        Cmd::Run(args) => return github::run::run(maybe_repo()?.as_ref(), &cwd, args),
         Cmd::Repo(args) => return github::repos::run(maybe_repo()?.as_ref(), args),
         Cmd::Api {
             method,
+            chosen,
             path,
             data,
             output,
             which,
         } => {
             let repo = maybe_repo()?;
+            let method = method.or(chosen);
             let (data, output) = (data.as_deref(), output.as_deref());
             return github::api(
                 repo.as_ref(),
@@ -1395,11 +1409,13 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
         Cmd::Retro { days, others, all } => retro::retro(&repo, days, &others, all),
         Cmd::Sync { target } => {
             let pull = Outside::Other("to get what is new on the remote: fit pull");
-            commands::sync(&repo, &select(target, pull)?)
+            let ws = select(target, pull)?;
+            commands::sync(&repo, &ws).map_err(|e| conflicts::with_sides(&repo, &ws, e, as_json))
         }
         Cmd::Land(LandArgs { message, how }) => {
             let (workspace, args) = landing(&repo, message, how)?;
             commands::land(&repo, &workspace, args)
+                .map_err(|e| conflicts::with_sides(&repo, &workspace, e, as_json))
         }
         Cmd::Deliver(DeliverArgs {
             message,
@@ -1415,6 +1431,7 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 None => (pick(how.target)?, None),
             };
             github::deliver::deliver(&repo, &cwd, &workspace, land, order, as_json)
+                .map_err(|e| conflicts::with_sides(&repo, &workspace, e, as_json))
         }
         Cmd::Check(CheckArgs {
             branch,
@@ -1499,7 +1516,13 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 choice,
                 workspace,
             };
-            merge::merge(&repo, &cwd, args)
+            merge::merge(&repo, &cwd, args).map_err(|e| match repo.current() {
+                // Here it can be settled at once.
+                Ok(Some(ws)) if e.details["branch"] == ws.target.as_str() => {
+                    conflicts::with_sides(&repo, &ws, e, as_json)
+                }
+                _ => e,
+            })
         }
         Cmd::Tag { name: None, .. } => tags::list(&repo),
         Cmd::Tag {
@@ -1543,10 +1566,11 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
             replacing,
         } => remote::push(&repo, &cwd, branch, to, remote, replacing),
         Cmd::Drop {
-            name,
-            mut target,
+            names,
+            target,
             landed,
             idle,
+            delete_branch,
             no_teardown,
         } => match landed {
             true => {
@@ -1554,8 +1578,15 @@ fn run(command: Cmd, as_json: bool) -> Result<Report> {
                 commands::drop_landed(&repo, secs, !no_teardown)
             }
             false => {
-                target.workspace = name.or(target.workspace);
-                commands::drop_workspace(&repo, &pick(target)?, !no_teardown)
+                // All of them have to be there before one goes.
+                let all = match names.is_empty() {
+                    true => vec![pick(target)?],
+                    false => names
+                        .into_iter()
+                        .map(|name| repo.select(Some(&name), Outside::Workspaces))
+                        .collect::<Result<_>>()?,
+                };
+                commands::drop_workspaces(&repo, &all, !no_teardown, delete_branch)
             }
         },
         Cmd::Update { .. }
@@ -1608,6 +1639,13 @@ fn fit() -> ExitCode {
     let cli = matches
         .and_then(|mut found| <Cli as clap::FromArgMatches>::from_arg_matches_mut(&mut found))
         .map_err(|e| e.format(&mut described));
+    let (args, cli) = match cli {
+        Err(e) => match habits::with_look(&args, &e) {
+            Some(args) if is_text() => (args.clone(), parse(&args)),
+            _ => (args, Err(e)),
+        },
+        found => (args, found),
+    };
     let running = journal::Running::new(&args, &mut described, since);
     let cli = match cli.or_else(|e| read_again(&args, e)) {
         Ok(cli) => cli,
@@ -1657,23 +1695,30 @@ fn fit() -> ExitCode {
     ExitCode::from(code)
 }
 
+/// Whether what was typed is text. If not, the arguments that fit has are not the same.
+fn is_text() -> bool {
+    std::env::args_os().all(|arg| arg.to_str().is_some())
+}
+
+fn parse(args: &[String]) -> std::result::Result<Cli, clap::Error> {
+    Cli::try_parse_from(std::iter::once("fit").chain(args.iter().map(String::as_str)))
+}
+
 /// Read a command line without the options of git that change nothing. If it still makes no
 /// sense, the error is the one about what was typed.
 fn read_again(args: &[String], error: clap::Error) -> std::result::Result<Cli, clap::Error> {
-    // `args` is not the same as what was typed if that is not text.
-    if std::env::args_os().any(|arg| arg.to_str().is_none()) {
+    if !is_text() {
         return Err(error);
     }
     let mut rest = habits::with_limit(args);
     if rest != args
-        && let Ok(cli) =
-            Cli::try_parse_from(std::iter::once("fit").chain(rest.iter().map(String::as_str)))
+        && let Ok(cli) = parse(&rest)
     {
         return Ok(cli);
     }
     let mut found = habits::drop_needless(&mut rest, &error);
     while found {
-        match Cli::try_parse_from(std::iter::once("fit").chain(rest.iter().map(String::as_str))) {
+        match parse(&rest) {
             Ok(cli) => return Ok(cli),
             Err(e) => found = habits::drop_needless(&mut rest, &e),
         }
@@ -1699,7 +1744,7 @@ fn misread(args: &[String], running: journal::Running, error: &clap::Error) -> E
         let why = error.to_string();
         habits::usage(why.trim().trim_start_matches("error: ").to_string())
     });
-    running.misread(habits::unknown(error), &e);
+    running.misread(habits::unknown(error), habits::known_word(args, error), &e);
     if args
         .iter()
         .take_while(|a| *a != "--")

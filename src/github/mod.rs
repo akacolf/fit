@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Which repository on GitHub a command is about.
 #[derive(Args, Default)]
@@ -148,12 +148,16 @@ const TRIES: usize = 3;
 enum Payload<'a> {
     Nothing,
     Json(&'a Value),
+    /// JSON that only asks for something, so it can be sent again like a GET.
+    Question(&'a Value),
     File(&'a Path),
 }
 
 pub struct Hub {
     pub site: Site,
     token: Option<String>,
+    /// Whether it was named with --repo, so that the next command has to name it too.
+    named: bool,
 }
 
 impl Hub {
@@ -177,7 +181,8 @@ impl Hub {
                 site_of(repo, &pick_remote(repo, asked, &[])?)?
             }
         };
-        Self::at(site)
+        let named = which.which_repo.is_some();
+        Self::at(site).map(|hub| Self { named, ..hub })
     }
 
     /// `repo` is optional in the commands that can create one.
@@ -197,7 +202,20 @@ impl Hub {
                 ),
             ));
         }
-        Ok(Self { site, token })
+        Ok(Self {
+            site,
+            token,
+            named: false,
+        })
+    }
+
+    /// What a command to run next needs to be about this repository.
+    fn flag(&self) -> String {
+        match (self.named, self.site.host.as_str()) {
+            (false, _) => String::new(),
+            (true, "github.com") => format!(" --repo {}", self.site.full()),
+            (true, host) => format!(" --repo {host}/{}", self.site.full()),
+        }
     }
 
     /// The API path of this repository, with `rest` after it.
@@ -287,7 +305,13 @@ impl Hub {
 
     pub fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
         let body = json!({ "query": query, "variables": variables });
-        let mut answer = self.send("POST", "graphql", Some(&body))?;
+        let payload = match query.trim_start().starts_with("query") {
+            true => Payload::Question(&body),
+            false => Payload::Json(&body),
+        };
+        let accept = "application/vnd.github+json";
+        let answer = self.request("POST", &self.graphql_url(), accept, payload, None)?;
+        let mut answer = parse(&answer)?;
         if let Some(errors) = answer["errors"].as_array().filter(|e| !e.is_empty()) {
             let all: Vec<&str> = errors
                 .iter()
@@ -357,13 +381,10 @@ impl Hub {
         save_as: Option<&Path>,
     ) -> Result<Vec<u8>> {
         let mut pause = Duration::from_secs(1);
+        let only_asks = method == "GET" || matches!(payload, Payload::Question(_));
         for _ in 1..TRIES {
             let answer = self.request_once(method, url, accept, &payload, save_as);
-            let passing = answer.as_ref().is_err_and(|e| {
-                e.code == "remote_failed"
-                    || matches!(e.details["status"].as_u64(), Some(500 | 502 | 503 | 504))
-            });
-            if method != "GET" || !passing {
+            if !only_asks || !answer.as_ref().is_err_and(may_pass) {
                 return answer;
             }
             std::thread::sleep(pause);
@@ -399,7 +420,7 @@ impl Hub {
         let mut moves_files = save_as.is_some();
         match payload {
             Payload::Nothing => {}
-            Payload::Json(value) => {
+            Payload::Json(value) | Payload::Question(value) => {
                 set("header", "Content-Type: application/json");
                 set("data-raw", &value.to_string());
             }
@@ -500,6 +521,39 @@ impl Hub {
             message += "; to sign in, set GH_TOKEN, or run: gh auth login";
         }
         Error::new(code, message).with(json!({ "status": status }))
+    }
+}
+
+/// Whether an error is trouble with the network or the server that may be over soon.
+fn may_pass(e: &Error) -> bool {
+    e.code == "remote_failed" || matches!(e.details["status"].as_u64(), Some(500 | 502 | 503 | 504))
+}
+
+/// For how long to go on waiting without any answer.
+const OUTAGE: Duration = Duration::from_secs(600);
+
+/// Keeps a command that waits for GitHub going while the network is away for a while: who waits
+/// for an hour should not have to begin again for a minute without it.
+struct Line {
+    /// When the last answer came. Without one, there may never be any.
+    answered: Option<Instant>,
+}
+
+impl Line {
+    /// What came, or `None` to look again later. `more` is whether there is time for that.
+    fn keep<T>(&mut self, answer: Result<T>, more: bool) -> Result<Option<T>> {
+        match answer {
+            Err(e)
+                if more && may_pass(&e) && self.answered.is_some_and(|t| t.elapsed() < OUTAGE) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+            Ok(answer) => {
+                self.answered = Some(Instant::now());
+                Ok(Some(answer))
+            }
+        }
     }
 }
 
@@ -687,21 +741,30 @@ const OF_A_REPOSITORY: [&str; 18] = [
     "tags",
 ];
 
+/// The whole of a path that leaves out that it is about a repository, as in `pulls/7`.
+fn whole_path(hub: &Hub, path: &str) -> Option<String> {
+    let first = path.split(['/', '?']).next().unwrap_or_default();
+    // `issues` alone are those of the user, in all repositories.
+    let an_issue = path
+        .strip_prefix("issues/")
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    let own = format!("{}/", hub.site.full());
+    if an_issue || OF_A_REPOSITORY.contains(&first) {
+        Some(hub.path(&format!("/{path}")))
+    } else if format!("{path}/").starts_with(&own) {
+        Some(format!("repos/{path}"))
+    } else {
+        None
+    }
+}
+
 /// Say what was asked for if GitHub has nothing there, and what was perhaps meant. The path can
 /// be of another repository, or of none.
 fn nothing_at(mut error: Error, hub: &Hub, method: &str, path: &str) -> Error {
     if error.details["status"] != 404 {
         return error;
     }
-    let first = path.split(['/', '?']).next().unwrap_or_default();
-    let own = format!("{}/", hub.site.full());
-    let meant = if OF_A_REPOSITORY.contains(&first) {
-        Some(format!("repos/{{owner}}/{{repo}}/{path}"))
-    } else if format!("{path}/").starts_with(&own) {
-        Some(format!("repos/{path}"))
-    } else {
-        None
-    };
+    let meant = whole_path(hub, path);
     let asked = format!(" at {path}");
     let guess = match &meant {
         Some(meant) => format!("{asked}; perhaps you mean: fit api {method} {meant}"),
@@ -750,6 +813,11 @@ pub fn api(
             "give the path only, as in: repos/{owner}/{repo}/labels",
         ));
     }
+    // There is nothing else that this could ask for. What changes something is refused instead.
+    let path = match whole_path(&hub, &path).filter(|_| method == "GET") {
+        Some(whole) => whole,
+        None => path,
+    };
     let body = match data {
         None => None,
         Some(data) => {
@@ -782,7 +850,7 @@ pub fn api(
         saved.map_err(|e| nothing_at(e, &hub, &method, &path))?;
         let size = file.metadata()?.len();
         return done(
-            json!({ "saved": file, "size": size }),
+            json!({ "saved": file, "size": size, "path": path }),
             format!("saved {size} bytes in {}", file.display()),
         );
     }
@@ -799,7 +867,7 @@ pub fn api(
                     "the answer is not text; to save it, add --output <file>",
                 )
             })?;
-            return done(json!({ "response": text }), text);
+            return done(json!({ "response": text, "path": path }), text);
         }
     };
     let text = if answer.is_null() {
@@ -812,7 +880,7 @@ pub fn api(
         let all = names(&answer["errors"], "message").join("; ");
         return Err(Error::new("github_refused", all).with(json!({ "errors": errors })));
     }
-    done(json!({ "response": answer }), text)
+    done(json!({ "response": answer, "path": path }), text)
 }
 
 #[cfg(test)]

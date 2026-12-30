@@ -1,11 +1,14 @@
 //! Runs of GitHub Actions.
 
-use super::{Hub, Which, done, encoded, harmless_text, indented, pause, str_of};
-use crate::commands::Report;
+use super::issue::number_in;
+use super::{Hub, Line, Which, done, encoded, harmless_text, indented, pause, str_of};
+use crate::commands::{Report, short};
 use crate::error::{Error, Result};
+use crate::remote::branch_or_default;
 use crate::repo::Repo;
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// How much of the log of a job to show: errors are at the end.
@@ -36,7 +39,9 @@ enum Cmd {
     /// Show a run, its jobs, and the end of the log of those that failed
     #[command(visible_alias = "view")]
     Show {
-        run: u64,
+        /// Its number or URL, or the branch, tag or commit that it is of
+        /// [default: the branch you are on or land on]
+        run: Option<String>,
         /// Show whole logs, of all jobs
         #[arg(long)]
         log: bool,
@@ -46,7 +51,9 @@ enum Cmd {
     },
     /// Wait until a run is over, then show it; exits with 4 unless it succeeded
     Watch {
-        run: u64,
+        /// Its number or URL, or the branch, tag or commit that it is of
+        /// [default: the branch you are on or land on]
+        run: Option<String>,
         /// Seconds to wait at most
         #[arg(long, value_name = "SECONDS", default_value_t = 1800)]
         timeout: u64,
@@ -261,16 +268,123 @@ fn details(hub: &Hub, found: &Value, log: bool) -> Result<(Value, String)> {
     }
     let mut all = facts(found);
     all["jobs"] = rows.into();
+    if found["status"] == "completed" {
+        let (files, lines) = artifacts(hub, &found["id"]);
+        all["artifacts"] = files;
+        text += &lines;
+    } else {
+        text += &format!(
+            "to wait for it: fit run watch {}{}\n",
+            found["id"],
+            hub.flag()
+        );
+    }
     Ok((all, text))
+}
+
+/// The files that a run made, with how to get each. Without them, the rest is still useful.
+fn artifacts(hub: &Hub, run: &Value) -> (Value, String) {
+    let path = hub.path(&format!("/actions/runs/{run}/artifacts"));
+    let kept = |file: &Value| file["expired"] != true;
+    let Ok(found) = hub.list(&path, Some("artifacts"), usize::MAX, kept) else {
+        return (Value::Null, String::new());
+    };
+    let mut text = String::new();
+    let mut rows = Vec::new();
+    for file in &found {
+        let get = hub.path(&format!("/actions/artifacts/{}/zip", file["id"]));
+        // Not under its own name, which comes from others and could be anything.
+        text += &format!(
+            "artifact {} ({} bytes): fit api {get} --output artifact-{}.zip\n",
+            str_of(&file["name"]),
+            file["size_in_bytes"],
+            file["id"]
+        );
+        rows.push(json!({
+            "id": file["id"], "name": file["name"], "bytes": file["size_in_bytes"], "path": get,
+        }));
+    }
+    (rows.into(), text)
+}
+
+/// How often to look for a run that GitHub may not have made yet.
+const PATIENCE: u32 = 6;
+
+/// The number of the run that is meant. A branch, tag or commit stands for the only run of its
+/// newest commit: an older run would tell nothing about what was pushed since.
+fn number(
+    hub: &Hub,
+    repo: Option<&Repo>,
+    cwd: &Path,
+    given: Option<String>,
+    wait: bool,
+) -> Result<u64> {
+    let given = match (given, repo) {
+        (Some(given), _) => given,
+        (None, Some(repo)) => branch_or_default(repo, cwd, None)?,
+        (None, None) => {
+            let why = "say which run, as in: fit run show <number>";
+            return Err(Error::new("bad_arguments", why));
+        }
+    };
+    if let Some(number) = number_in(hub, &given, "actions/runs")? {
+        return Ok(number);
+    }
+    let mut looks = 0;
+    loop {
+        let commit = hub.get(&hub.path(&format!("/commits/{}", encoded(&given))))?;
+        let commit = str_of(&commit["sha"]).to_string();
+        let path = hub.path(&format!("/actions/runs?head_sha={commit}"));
+        // Another branch at the same commit has runs of its own.
+        let by_commit = given.len() >= 7 && commit.starts_with(&given.to_lowercase());
+        let found = hub.list(&path, Some("workflow_runs"), usize::MAX, |run| {
+            by_commit || run["head_branch"] == given.as_str()
+        })?;
+        if let [one] = &found[..] {
+            return one["id"]
+                .as_u64()
+                .ok_or_else(|| Error::new("github_failed", "the run has no number"));
+        }
+        if !found.is_empty() {
+            let runs: String = found.iter().map(line).collect();
+            let why = format!(
+                "{given} has several runs at {}; name one by its number:\n{runs}",
+                short(&commit)
+            );
+            // The names come from others, and errors are printed as they are.
+            return Err(Error::new("bad_arguments", harmless_text(why.trim_end()))
+                .with(json!({ "runs": found.iter().map(facts).collect::<Vec<_>>() })));
+        }
+        if !wait || looks == PATIENCE {
+            let why = format!(
+                "{given} has no run at {}; to see others: fit run list{}",
+                short(&commit),
+                hub.flag()
+            );
+            return Err(Error::new("not_found", harmless_text(&why)));
+        }
+        looks += 1;
+        std::thread::sleep(pause());
+    }
 }
 
 fn watch(hub: &Hub, run: u64, limit: Duration) -> Result<Report> {
     let start = Instant::now();
     let pause = pause();
+    let mut line = Line { answered: None };
     loop {
-        let found = hub.get(&hub.path(&format!("/actions/runs/{run}")))?;
-        if found["status"] == "completed" {
-            let (all, text) = details(hub, &found, false)?;
+        let look = || -> Result<_> {
+            let found = hub.get(&hub.path(&format!("/actions/runs/{run}")))?;
+            let over = found["status"] == "completed";
+            let details = over.then(|| details(hub, &found, false)).transpose()?;
+            Ok((found, details))
+        };
+        let more = start.elapsed() + pause <= limit;
+        let Some((found, details)) = line.keep(look(), more)? else {
+            std::thread::sleep(pause);
+            continue;
+        };
+        if let Some((all, text)) = details {
             if found["conclusion"] == "success" {
                 return done(json!({ "run": all }), text);
             }
@@ -290,9 +404,11 @@ fn watch(hub: &Hub, run: u64, limit: Duration) -> Result<Report> {
             return Err(Error::new(
                 "run_pending",
                 format!(
-                    "run {run} was not over after {} seconds: {}",
+                    "run {run} was not over after {} seconds: {}; to go on waiting: fit run \
+                     watch {run}{}",
                     limit.as_secs(),
-                    state(&found)
+                    state(&found),
+                    hub.flag()
                 ),
             )
             .with(json!({ "run": facts(&found) })));
@@ -383,14 +499,15 @@ fn start(
         None => done(
             json,
             format!(
-                "started {name} on {branch}: run {run}\n{}\nto wait for it: fit run watch {run}",
-                str_of(&answer["html_url"])
+                "started {name} on {branch}: run {run}\n{}\nto wait for it: fit run watch {run}{}",
+                str_of(&answer["html_url"]),
+                hub.flag()
             ),
         ),
     }
 }
 
-pub fn run(repo: Option<&Repo>, args: Run) -> Result<Report> {
+pub fn run(repo: Option<&Repo>, cwd: &Path, args: Run) -> Result<Report> {
     let hub = Hub::open(repo, &args.which)?;
     let at = |id: u64, rest: &str| hub.path(&format!("/actions/runs/{id}{rest}"));
     match args.command {
@@ -415,10 +532,14 @@ pub fn run(repo: Option<&Repo>, args: Run) -> Result<Report> {
             done(json!({ "runs": rows }), text)
         }
         Cmd::Show { run, log, .. } => {
+            let run = number(&hub, repo, cwd, run, false)?;
             let (all, text) = details(&hub, &hub.get(&at(run, ""))?, log)?;
             done(json!({ "run": all }), text)
         }
-        Cmd::Watch { run, timeout } => watch(&hub, run, Duration::from_secs(timeout)),
+        Cmd::Watch { run, timeout } => {
+            let run = number(&hub, repo, cwd, run, true)?;
+            watch(&hub, run, Duration::from_secs(timeout))
+        }
         Cmd::Start {
             workflow,
             branch,

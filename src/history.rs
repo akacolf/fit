@@ -122,6 +122,23 @@ pub fn find(repo: &Repository, range: &str, wanted: &Wanted) -> Result<Vec<Oid>>
     Ok(found)
 }
 
+/// How many commits to look at for a file that is gone. This is for a hint only.
+const BACK: usize = 5000;
+
+/// The newest commit up to `from` that still had this path.
+pub fn last_with(repo: &Repository, from: &str, path: &str) -> Result<Option<String>> {
+    let mut walk = repo.revwalk()?;
+    walk.push(oid(from)?)?;
+    let path = names::path(plain(path));
+    for id in walk.take(BACK) {
+        let id = id?;
+        if repo.find_commit(id)?.tree()?.get_path(&path).is_ok() {
+            return Ok(Some(id.to_string()));
+        }
+    }
+    Ok(None)
+}
+
 /// A path without what does not matter around it.
 fn plain(path: &str) -> &str {
     path.trim_start_matches("./").trim_end_matches('/')

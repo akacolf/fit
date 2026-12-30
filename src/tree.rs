@@ -553,6 +553,8 @@ pub fn instead_of(name: &str) -> Known {
         "init-db" => "fit init",
         "help" => "fit --help",
         "version" => "fit --version",
+        // Of GitHub's `gh`.
+        "workflow" => "fit run list, or fit run start <workflow>",
         _ if GIT_COMMANDS.contains(&name) => return Known::Nothing,
         _ => return Known::NotGit,
     })

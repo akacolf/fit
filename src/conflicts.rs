@@ -122,6 +122,30 @@ pub fn show(
     )
 }
 
+/// How much of a conflict to show to someone who did not ask for it.
+const UNASKED: usize = 8000;
+
+/// Add both sides to an error about a conflict, as `show` has them, unless that is long: it is
+/// what whoever ran the command has to look at next.
+pub fn with_sides(repo: &Repo, ws: &Workspace, mut e: Error, as_json: bool) -> Error {
+    let with = match e.code {
+        "conflict" => None,
+        "merge_conflict" => e.details["incoming_commit"].as_str(),
+        _ => return e,
+    };
+    let Ok(sides) = show(repo, ws, with, &[], false) else {
+        return e;
+    };
+    let any = (sides.json["files"].as_array()).is_some_and(|files| !files.is_empty());
+    if any && sides.text.len() <= UNASKED {
+        match as_json {
+            true => e.details["sides"] = sides.json,
+            false => e.message += &format!("\n{}", sides.text),
+        }
+    }
+    e
+}
+
 /// Every version of the files that conflict between two commits, each given with
 /// the name of its side, and as text. If `only` names files, just those.
 pub fn versions(

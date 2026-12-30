@@ -210,7 +210,12 @@ pub fn from_git() -> String {
         let shown = |o: &'static str| if o == "<more>" { "<argument>" } else { o };
         let options: Vec<&str> = options.into_iter().map(shown).collect();
         let what = [&[command], &options[..]].concat().join(" ");
-        out += &format!("- `git {what}`: {advice}\n");
+        let program = if habits::OF_GH.contains(&command) {
+            "gh"
+        } else {
+            "git"
+        };
+        out += &format!("- `{program} {what}`: {advice}\n");
     }
     out
 }

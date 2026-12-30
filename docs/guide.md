@@ -330,6 +330,8 @@ Elsewhere, they are about the one that is checked out.
   same name; only if the remote has none does it use the configured upstream.
 - If the two sides conflict, `pull` and `merge` change nothing and exit with 3. See
   below for how to settle it.
+- `drop --delete-branch` removes a workspace and then its branch, by the same rules as
+  `branch --delete` below. If the branch has to stay, the answer says why.
 - `pull <branch>` also gets a branch that only the remote has.
 - `fetch --prune` forgets branches that were deleted on the remote, and prints the
   commit each one was at. Your own branches stay, and `branch` shows whose remote
@@ -415,7 +417,11 @@ fit pull                                                # get the merged result
   have that, or else the password that git pushes to GitHub with.
 - `pr open` sends what has landed on your branch. If that is the main branch, offer
   it under another name: `fit pr open --to add-search`.
-- `view`, as in GitHub's `gh`, is another name for `show`.
+- `view`, as in GitHub's `gh`, is another name for `show`, and `fit api -X <method> <path>` works too.
+- `pr`, `issue`, `run` and `release` alone are their `list`, and `fit pr 12` is `fit pr show 12`. The
+  same goes for `issue` and `run`.
+- To look, `api` fills in what a path leaves out: `fit api pulls/12` asks for
+  `repos/{owner}/{repo}/pulls/12`. The other methods want the whole path.
 - Name a pull request by its number, its URL or its branch.
 - `pr merge` only merges the commit that it looked at, so not one that was pushed in
   the same moment. To fix the commit yourself, use `--at`.
@@ -428,7 +434,13 @@ fit pull                                                # get the merged result
   run that is: `fit run start bench --branch faster --input what=land`. Name the workflow by its file or
   its name. Without `--branch` it runs on the default branch, and always on what was pushed. With
   `--watch` it then waits like `run watch`.
-- `run watch <run>` waits for one run, such as that of a release, and then shows it. It exits
+- `run watch <run>` waits for one run, and then shows it. Instead of its number, name the branch, tag
+  or commit that it is of, as in `fit run watch v1.2`: that is the run of its newest commit on GitHub.
+  If GitHub has not made it yet, `watch` waits a minute for it, and if there are several, it lists them.
+  `run show` takes the same. Without a name, both are about the branch you are on or land on.
+- `run show` and `run watch` also list the files that a run made, with the command to get each.
+- Whatever waits for GitHub goes on if the network is away for up to 10 minutes.
+- `run watch` exits
   with 4 and `run_failed` unless the run succeeded, and with 1 and `run_pending` if it is not
   over after `--timeout` seconds, 1800 by default.
 - `pr merge --delete-branch` keeps a branch that has newer commits, or that another

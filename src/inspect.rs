@@ -5,7 +5,7 @@ use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
 use crate::files;
 use crate::git::{Git, letters, patch};
-use crate::habits::not_a_commit;
+use crate::habits;
 use crate::history;
 use crate::index::IndexFile;
 use crate::limit;
@@ -401,7 +401,12 @@ pub fn history(repo: &Repo, cwd: &Path, args: History) -> Result<Report> {
             .iter()
             .map(|id| history::describe(r, &id.to_string()))
             .collect::<Result<Vec<_>>>()
-    })?;
+    });
+    let commits = match commits {
+        // Of a range, either end can be the one that is wrong.
+        Err(e) if !range.contains("..") => return Err(habits::not_a_commit(repo, e, &range)),
+        found => found?,
+    };
     let text: String = commits
         .iter()
         .map(|c| {
@@ -502,6 +507,21 @@ fn split_file(what: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Say that a commit lacks a file, and which one had it last.
+fn not_there(git: &Git, rev: &str, commit: &str, path: &str) -> Error {
+    let last = git.with(|r| history::last_with(r, commit, path));
+    let last = last.ok().flatten();
+    let how = match &last {
+        Some(commit) => format!(
+            "; the last commit with it: fit show {}:{path}",
+            short(commit)
+        ),
+        None => " (give its path from the top)".into(),
+    };
+    let why = format!("{path} is not in {rev}{how}");
+    Error::new("unknown_file", why).with(json!({ "last_commit": last }))
+}
+
 /// Write a file as it was in a commit to `output`, whatever it contains.
 pub fn write_file(repo: &Repo, cwd: &Path, what: &str, output: &Path) -> Result<Report> {
     let bad = |why: &str| Error::new("bad_arguments", why);
@@ -510,15 +530,14 @@ pub fn write_file(repo: &Repo, cwd: &Path, what: &str, output: &Path) -> Result<
         .ok_or_else(|| bad("--output is for one file: fit show <commit>:<path> --output <file>"))?;
     not_an_option(rev)?;
     let git = Git::at(&repo.cwd_top);
-    let commit = git.commit_id(rev)?;
+    let commit = git
+        .commit_id(rev)
+        .map_err(|e| habits::not_a_commit(repo, e, rev))?;
     let id = match git.entry(&commit, path)? {
         Some((mode, id)) if mode.starts_with("10") || mode == "120000" => id,
         Some(_) => return Err(bad(&format!("{path} is not a file"))),
         None => {
-            return Err(Error::new(
-                "unknown_file",
-                format!("{path} is not in {rev} (give its path from the top)"),
-            ));
+            return Err(not_there(&git, rev, &commit, path));
         }
     };
     let content = git.blob(&id)?;
@@ -567,9 +586,11 @@ pub fn show(repo: &Repo, what: &str, part: Part) -> Result<Report> {
                 ),
             ));
         }
-        return show_file(here, rev, path.trim_end_matches('/'));
+        return show_file(repo, rev, path.trim_end_matches('/'));
     }
-    let id = here.commit_id(what)?;
+    let id = here
+        .commit_id(what)
+        .map_err(|e| habits::not_a_commit(repo, e, what))?;
     let mut commit = here.with(|r| history::describe(r, &id))?;
     // A merge is shown as what it brought to the branch.
     let before = here.tree_before(&id)?;
@@ -632,14 +653,12 @@ pub fn show(repo: &Repo, what: &str, part: Part) -> Result<Report> {
     report(facts, text)
 }
 
-fn show_file(git: &Git, rev: &str, path: &str) -> Result<Report> {
-    let commit = git.commit_id(rev)?;
-    let missing = || {
-        Error::new(
-            "unknown_file",
-            format!("{path} is not in {rev} (give its path from the top)"),
-        )
-    };
+fn show_file(repo: &Repo, rev: &str, path: &str) -> Result<Report> {
+    let git = repo.git_here();
+    let commit = git
+        .commit_id(rev)
+        .map_err(|e| habits::not_a_commit(repo, e, rev))?;
+    let missing = || not_there(git, rev, &commit, path);
     let entry = if path.is_empty() {
         Some(("040000".to_string(), git.tree_of(&commit)?))
     } else {
@@ -718,7 +737,8 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
             repo.head(&ws)?; // finishes a move that was interrupted
             return repo.snapshot(&ws);
         }
-        here.commit_id(rev).map_err(|e| not_a_commit(e, rev))
+        here.commit_id(rev)
+            .map_err(|e| habits::not_a_commit(repo, e, rev))
     };
     let from = match &args.from {
         Some(rev) => Some(state(rev)?),

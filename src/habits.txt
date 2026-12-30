@@ -6,6 +6,15 @@
 # Commands that only look accept an option if the advice is "leave it out: this is what fit does
 # anyway", word for word. So it may only be said of one that changes nothing at all.
 
+api -q --jq -t --template
+    leave it out, and pass the JSON on: fit api <path> | jq '<filter>'
+api -f -F --field --raw-field --input
+    send JSON: --data '{"name": "x"}', or --data @<file>
+api --paginate --slurp
+    a page has 100 at most: add ?per_page=100&page=2 to the path
+api -H --header
+    leave it out: the answer is shown as it came, or saved with --output <file>
+
 bisect <more>
     fit runs the command itself: fit bisect --good <commit> --run <command>
 
@@ -128,6 +137,15 @@ pull -r --rebase --no-rebase --ff --no-ff --ff-only
 pull <more>
     name the remote with an option: fit pull <branch> --remote <remote>
 
+pr -w --web
+    leave it out: the address is part of what is shown
+pr create
+    fit pr open pushes too: fit pr open <branch> --title <title> --body <text>
+pr checkout
+    to get it as a local branch: fit pr get <number>
+pr status
+    for those that are open: fit pr list; for one of them: fit pr show <number>
+
 push -f --force --force-with-lease
     to replace commits on the remote: fit push --replacing <the commit it is at>
 push -u --set-upstream
@@ -175,6 +193,15 @@ revert -n --no-commit --no-edit
     leave it out: fit revert changes the files, and fit land makes the commit
 revert -m --mainline
     leave it out: of a merge, fit takes back all that it brought to the branch
+
+run log logs
+    fit run show <run> has the end of the logs of failed jobs, and with --log all logs
+run download artifacts
+    fit run show <run> lists the files that a run made, with the command to get each
+run trigger dispatch workflow
+    to start a workflow: fit run start <workflow>
+run wait
+    to wait until it is over: fit run watch <run>
 
 show -p --patch --no-pager --no-color
     leave it out: this is what fit does anyway

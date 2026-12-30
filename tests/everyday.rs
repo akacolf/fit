@@ -1128,6 +1128,128 @@ fn what_is_no_commit_is_explained() {
 }
 
 #[test]
+fn what_is_no_commit_may_be_something_else() {
+    let s = Sandbox::new();
+    s.hub();
+    git(&s.repo, &["push", "-q", "origin", "main:elsewhere"]);
+    fit(&s.repo, &["fetch"]);
+    let ws = s.spawn("one");
+    for (args, way) in [
+        (&["show", "a.txt"][..], "fit show HEAD:a.txt"),
+        (&["show", "elsewhere"], "write origin/elsewhere"),
+        (&["history", "elsewhere"], "write origin/elsewhere"),
+        (&["show", "one"], "fit diff -w one"),
+    ] {
+        let said = hint(&ws, args, "unknown_revision");
+        assert!(said.contains(way), "{args:?}: {said}");
+    }
+}
+
+#[test]
+fn a_deleted_file_is_found_where_it_was_last() {
+    let s = Sandbox::new();
+    commit(&s.repo, "gone.txt", "first\n");
+    commit(&s.repo, "gone.txt", "last\n");
+    let last = git(&s.repo, &["rev-parse", "HEAD"]);
+    git(&s.repo, &["rm", "-q", "gone.txt"]);
+    git(&s.repo, &["commit", "-q", "-m", "Tidy up"]);
+    commit(&s.repo, "b.txt", "b\n");
+    let ws = s.spawn("one");
+    let short = &last[..10];
+    let said = hint(&ws, &["show", "HEAD:gone.txt"], "unknown_file");
+    assert!(
+        said.ends_with(&format!("fit show {short}:gone.txt")),
+        "{said}"
+    );
+    let said = hint(&ws, &["restore", "gone.txt"], "unknown_file");
+    let way = format!("fit restore gone.txt --from {short}");
+    assert!(said.ends_with(&way), "{said}");
+    fit(&ws, &["restore", "gone.txt", "--from", short]);
+    assert_eq!(read(&ws, "gone.txt"), "last\n");
+    let out = fit_err(&ws, &["restore", "never.txt"], "unknown_file");
+    assert_eq!(out["error"]["details"]["last_commit"], Value::Null);
+}
+
+#[test]
+fn a_conflict_comes_with_both_sides() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    commit(&s.repo, "a.txt", "theirs\n");
+    write(&ws, "a.txt", "mine\n");
+    for args in [&["sync"][..], &["land", "-m", "x"]] {
+        let sides = &fit_err(&ws, args, "conflict")["error"]["details"]["sides"];
+        let mut asked = fit(&ws, &["conflicts"]);
+        asked.as_object_mut().unwrap().remove("ok");
+        assert_eq!(sides, &asked);
+        // For people, with what to do next.
+        let plain = command(&ws, args).output().unwrap();
+        assert_eq!(plain.status.code(), Some(3));
+        let said = String::from_utf8(plain.stderr).unwrap();
+        assert!(said.contains("theirs\n=======\nmine\n"), "{said}");
+        assert!(said.contains("then: fit resolve --at "), "{said}");
+    }
+    // Something long has to be asked for.
+    write(&ws, "a.txt", &"long line\n".repeat(2000));
+    let out = fit_err(&ws, &["sync"], "conflict");
+    assert_eq!(out["error"]["details"]["sides"], Value::Null);
+
+    // The same for a branch that is merged, in a workspace that lands on the other one.
+    git(&s.repo, &["branch", "other", "main~1"]);
+    let other = PathBuf::from(
+        fit(&s.repo, &["spawn", "two", "--onto", "other"])["workspace"]["path"]
+            .as_str()
+            .unwrap(),
+    );
+    write(&other, "a.txt", "other\n");
+    fit(&other, &["land", "-m", "Other"]);
+    let main = s.spawn("three");
+    let out = fit_err(&main, &["merge", "other"], "merge_conflict");
+    let file = &out["error"]["details"]["sides"]["files"][0];
+    assert_eq!(
+        (&file["target"], &file["incoming"]),
+        (&"theirs\n".into(), &"other\n".into())
+    );
+    let out = fit_err(&s.repo, &["merge", "other"], "merge_conflict");
+    assert_eq!(out["error"]["details"]["sides"], Value::Null);
+    let said = out["error"]["message"].as_str().unwrap();
+    assert!(said.contains("fit spawn <name> --onto main"), "{said}");
+}
+
+#[test]
+fn several_workspaces_and_their_branches_can_go_at_once() {
+    let s = Sandbox::new();
+    for name in ["one", "two", "three"] {
+        fit(&s.repo, &["start", name]);
+    }
+    let there = |name: &str| {
+        fit(&s.repo, &["list"])
+            .to_string()
+            .contains(&format!("\"{name}\""))
+    };
+    // None goes if one is not there.
+    fit_err(&s.repo, &["drop", "one", "nosuch"], "unknown_workspace");
+    assert!(there("one"));
+    let out = fit(&s.repo, &["drop", "one", "two", "--delete-branch"]);
+    assert_eq!(out["workspaces"][1]["dropped"], "two");
+    assert_eq!(out["workspaces"][1]["branch_deleted"], true);
+    assert_eq!(git(&s.repo, &["branch", "--list", "one", "two"]), "");
+
+    // A branch with commits that no other has stays, and so does one in use.
+    let ws = s.repo.with_file_name("proj.fit").join("three");
+    write(&ws, "new.txt", "new\n");
+    fit(&ws, &["land", "-m", "New"]);
+    let out = fit(&ws, &["drop", "--delete-branch"]);
+    assert_eq!(
+        (&out["dropped"], &out["branch_deleted"]),
+        (&"three".into(), &false.into())
+    );
+    assert!(git(&s.repo, &["branch", "--list", "three"]).contains("three"));
+    s.spawn("four");
+    let out = fit(&s.repo, &["drop", "four", "--delete-branch"]);
+    assert_eq!(out["branch_deleted"], false, "{out}");
+}
+
+#[test]
 fn paths_can_follow_commits_or_stand_alone() {
     let s = Sandbox::new();
     commit(&s.repo, "b.txt", "B\n");

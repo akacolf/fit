@@ -1357,6 +1357,49 @@ pub fn drop_workspace(repo: &Repo, ws: &Workspace, teardown: bool) -> Result<Rep
     drop_if(repo, ws, teardown, false)
 }
 
+/// Remove workspaces, and then their branches if `delete_branch`. A branch that has to stay is
+/// no reason to say that the workspace did not go.
+pub fn drop_workspaces(
+    repo: &Repo,
+    all: &[Workspace],
+    teardown: bool,
+    delete_branch: bool,
+) -> Result<Report> {
+    let mut done: Vec<Report> = Vec::new();
+    for ws in all {
+        let mut one = drop_workspace(repo, ws, teardown).map_err(|mut e| {
+            if !done.is_empty() {
+                let gone: Vec<&Value> = done.iter().map(|one| &one.json["dropped"]).collect();
+                e.message += &format!(" (dropped before that: {})", json!(gone));
+                e.details["dropped"] = json!(gone);
+            }
+            e
+        })?;
+        if delete_branch {
+            let args = remote::Delete {
+                force: false,
+                push: false,
+                remote: None,
+            };
+            let (deleted, text) = match remote::delete_branch(repo, &ws.target, args) {
+                Ok(branch) => (true, branch.text),
+                Err(e) => (
+                    false,
+                    format!("kept the branch {}: {}", ws.target, e.message),
+                ),
+            };
+            one.json["branch_deleted"] = deleted.into();
+            one.text += &format!("\n{text}");
+        }
+        done.push(one);
+    }
+    if done.len() == 1 {
+        return Ok(done.remove(0));
+    }
+    let (rows, texts): (Vec<_>, Vec<_>) = done.into_iter().map(|r| (r.json, r.text)).unzip();
+    report(json!({ "workspaces": rows }), texts.join("\n"))
+}
+
 /// Remove a workspace whose work was merged, unless something in it has not landed.
 pub fn drop_delivered(repo: &Repo, ws: &Workspace) -> Result<Report> {
     drop_if(repo, ws, true, true)

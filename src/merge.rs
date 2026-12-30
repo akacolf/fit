@@ -85,7 +85,8 @@ pub fn merge(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
                 "merge_conflict",
                 format!(
                     "nothing was changed: {branch} and {} conflict in: {} (to settle it, in a \
-                     workspace that lands on {branch}: fit conflicts --with {})",
+                     workspace that lands on {branch}, such as a new one from fit spawn <name> \
+                     --onto {branch}: fit conflicts --with {})",
                     args.from,
                     files.join(", "),
                     short(&theirs)

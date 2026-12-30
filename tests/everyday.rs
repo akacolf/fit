@@ -1153,7 +1153,7 @@ fn a_deleted_file_is_found_where_it_was_last() {
     let last = git(&s.repo, &["rev-parse", "HEAD"]);
     git(&s.repo, &["rm", "-q", "gone.txt"]);
     git(&s.repo, &["commit", "-q", "-m", "Tidy up"]);
-    commit(&s.repo, "b.txt", "b\n");
+    commit(&s.repo, "c.txt", "c\n");
     let ws = s.spawn("one");
     let short = &last[..10];
     let said = hint(&ws, &["show", "HEAD:gone.txt"], "unknown_file");

@@ -230,4 +230,14 @@ fn the_notice_can_be_turned_off_and_names_the_right_command() {
     write_known(dir, now(), 0, "99.0.0");
     let said = noticing(dir, &["guide"], &[]);
     assert!(said.contains("Run \"cargo install --git"), "{said}");
+
+    write(
+        dir,
+        ".crates.toml",
+        "\"fit-vcs 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)\" = [\"fit\"]\n",
+    );
+    write_known(dir, now(), 0, "99.0.0");
+    let said = noticing(dir, &["guide"], &[]);
+    let command = "Run \"cargo install --locked fit-vcs --version 99.0.0\"";
+    assert!(said.contains(command), "{said}");
 }

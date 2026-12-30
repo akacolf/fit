@@ -13,6 +13,7 @@ use crate::listings::Listings;
 use crate::names;
 use crate::remote::{branch_or_default, distance};
 use crate::repo::{MAIN, Repo, Workspace};
+use crate::rewritten::Start;
 use crate::store;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -56,7 +57,8 @@ pub fn status(repo: &Repo, ws: Option<Workspace>) -> Result<Report> {
         let _lock = repo.lock(&ws.name)?;
         let head = repo.head(&ws)?;
         let tree = repo.look(&ws)?;
-        let rows = as_rows(&repo.git_for(&ws).changes(&head.meta.base, &tree)?);
+        let start = Start::now(repo, &ws, &head)?;
+        let rows = as_rows(&repo.git_for(&ws).changes(&start.from, &tree)?);
         let tip = repo.branch_tip(&ws.target).ok();
         let behind = match &tip {
             Some(tip) => Some(repo.git.count_ahead(&head.meta.base, tip)?),
@@ -76,11 +78,14 @@ pub fn status(repo: &Repo, ws: Option<Workspace>) -> Result<Report> {
         if rows.is_empty() {
             text += "nothing to land\n";
         }
+        if start.is_rewritten() {
+            text += &format!("{}\n", start.text().trim_start());
+        }
         return report(
             json!({
                 "workspace": ws.name, "branch": ws.target, "base": head.meta.base,
                 "head": head.id, "behind": behind, "unsaved": unsaved, "remote": remote.json(),
-                "changes": rows, "in_progress": null,
+                "changes": rows, "in_progress": null, "rewritten": start.json(),
             }),
             text,
         );
@@ -724,7 +729,7 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
         Some(rev) => Some(state(rev)?),
         None => None,
     };
-    let mut place_name = None;
+    let (mut place_name, mut own) = (None, None);
     let mut git = &repo.git;
     let (base, new) = match (from, &args.to) {
         (Some(from), Some(to)) => (from, state(to)?),
@@ -735,7 +740,11 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
             let base = match from {
                 Some(from) => from,
                 None if ws.is_main() => repo.git.commit_id("HEAD")?,
-                None => head.meta.base,
+                None => {
+                    let start = Start::now(repo, &ws, &head)?;
+                    own = Some(start.from);
+                    head.meta.base
+                }
             };
             let new = repo.look(&ws)?;
             git = repo.git_for(&ws);
@@ -757,7 +766,8 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
         }
         _ => {}
     }
-    let ends = (base.as_str(), new.as_str());
+    // What a workspace did itself can be more than what differs from its base.
+    let ends = (own.as_deref().unwrap_or(&base), new.as_str());
     git.with(files::spare_index)?;
     let files = git.compare(ends.0, ends.1, &args.paths, false, letters)?;
     let files = names_of(files);

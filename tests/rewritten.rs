@@ -84,6 +84,8 @@ impl Sandbox {
         let repo = tmp.path().join("proj");
         fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
+        // Git for Windows converts line endings unless it is told not to.
+        git(&repo, &["config", "core.autocrlf", "false"]);
         write(&repo, "f", &lines(&[]));
         write(&repo, "g", &lines(&[]));
         git(&repo, &["add", "."]);

@@ -19,7 +19,7 @@ pub use git2::{Index, IndexEntry, IndexTime, Status, StatusOptions, StatusShow};
 // Comparing and merging.
 pub use git2::{
     Delta, Diff, DiffFile, DiffFindOptions, DiffFormat, DiffOptions, DiffStatsFormat,
-    MergeFileInput, MergeFileOptions, MergeOptions, merge_file,
+    MergeFileInput, MergeFileOptions, MergeOptions, Patch, merge_file,
 };
 
 // Settings and errors.

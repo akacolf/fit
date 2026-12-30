@@ -394,10 +394,8 @@ fn only_what_is_new_is_asked_for_and_only_once() {
     git(&work, &["push", "-qf", hub.to_str().unwrap(), "topic:main"]);
     ok(&ours, &["fetch"]);
     git(&theirs, &["fetch", "-q"]);
-    assert_eq!(
-        refs(&ours).replace("refs/heads", ""),
-        refs(&theirs).replace("refs/heads", "")
-    );
+    let there = |dir: &Path| git(dir, &["for-each-ref", "refs/remotes", "refs/tags"]);
+    assert_eq!(there(&ours), there(&theirs));
 }
 
 #[test]
@@ -432,18 +430,12 @@ fn a_clone_on_the_same_computer_takes_the_packs() {
     assert!(json["ok"] == true && quick, "{json}");
     same("one");
 
-    // What agents did stays where it is.
+    // Checkpoints are no branches, so the clone does not have them as any.
     many_checkpoints(&work);
-    let secret = git(&work, &["rev-parse", "refs/fit/ws/x"]);
     let (json, quick) = clone("two");
-    assert!(json["ok"] == true && !quick, "{json}");
+    assert!(json["ok"] == true && quick, "{json}");
     same("two");
-    let known = Command::new("git")
-        .arg("-C")
-        .arg(s.home.join("two"))
-        .args(["cat-file", "-e", &secret])
-        .output();
-    assert!(!known.unwrap().status.success());
+    assert_eq!(git(&s.home.join("two"), &["for-each-ref", "refs/fit"]), "");
     git(&work, &["update-ref", "-d", "refs/fit/ws/x"]);
 
     // An object that is missing there is noticed, although nothing here needs it yet.

@@ -5,7 +5,7 @@
 
 use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
-use crate::git::{Blame, By, Git};
+use crate::git::{Blame, By};
 use crate::names;
 use crate::repo::{Checkpoint, Kind, Repo, Verify};
 use serde_json::{Value, json};
@@ -242,7 +242,7 @@ fn trace(repo: &Repo, path: &str, first: usize, last: usize) -> Result<Vec<(Blam
         }
         None => None,
     };
-    let here = Git::at(&repo.cwd_top);
+    let here = repo.git_here();
     let rev = start.as_ref().map(|(rev, _, _)| rev.as_str());
     let found = here.blame_all(rev, path, first..=last).map_err(|e| {
         let lines = match first == last {

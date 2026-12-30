@@ -11,7 +11,7 @@ use crate::refs::{self, Ref, Refs};
 use crate::store::{
     self, Binding, BranchType, Commit, Diff, DiffFindOptions, DiffFormat, DiffOptions,
     DiffStatsFormat, Index, IndexEntry, IndexTime, MergeFileInput, MergeFileOptions, MergeOptions,
-    ObjectFormat, ObjectType, Oid, Repository, RepositoryOpenFlags, Signature, Tree, TreeEntry,
+    ObjectFormat, ObjectType, Oid, Patch, Repository, RepositoryOpenFlags, Signature, Tree,
 };
 use crate::sys::MetadataExt;
 use crate::sys::OsStrExt;
@@ -729,17 +729,49 @@ impl Git {
 
     /// The content of a tree, given by its own id or that of a commit or tag.
     fn tree(&self, id: &str) -> Result<Arc<Vec<u8>>> {
-        let mut id = oid(id)?;
+        Ok(self.id_and_tree(oid(id)?)?.1)
+    }
+
+    fn tree_id(&self, id: &str) -> Result<Oid> {
+        Ok(self.id_and_tree(oid(id)?)?.0)
+    }
+
+    fn id_and_tree(&self, mut id: Oid) -> Result<(Oid, Arc<Vec<u8>>)> {
         loop {
             let (kind, content) = self.object(id)?;
             let next = match kind {
-                ObjectType::Tree => return Ok(content),
+                ObjectType::Tree => return Ok((id, content)),
                 ObjectType::Commit => objects::first_id(&content, "tree"),
                 ObjectType::Tag => objects::first_id(&content, "object"),
                 _ => None,
             };
             id = next.ok_or_else(|| Error::new("git_failed", format!("{id} has no files")))?;
         }
+    }
+
+    /// The contents of a file in a commit, if it is there and is a file or a link.
+    fn file_in(&self, commit: Oid, path: &str) -> Result<Option<Oid>> {
+        let (mut tree, mut content) = self.id_and_tree(commit)?;
+        let path = names::bytes(path);
+        let mut parts = path.split(|b| *b == b'/').peekable();
+        while let Some(part) = parts.next() {
+            let found = objects::item_of(&content, part, tree.as_bytes().len());
+            let found = found.map_err(|_| {
+                Error::new("git_failed", format!("a directory in {commit} is damaged"))
+            })?;
+            match found {
+                Some(item) if item.is_dir() && parts.peek().is_some() => {
+                    tree = item.id;
+                    content = self.object_of(tree, ObjectType::Tree)?;
+                }
+                Some(item) if parts.peek().is_none() && !item.is_dir() => {
+                    // A submodule is none.
+                    return Ok(Some(item.id).filter(|_| item.mode & KIND != 0o160000));
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
     }
 
     /// The mode and id of a path in a tree.
@@ -819,7 +851,24 @@ impl Git {
 
     /// The files that differ, each with git's letter for how: `A`, `M`, `D` or `T`.
     pub fn changes(&self, from: &str, to: &str) -> Result<Vec<(String, String)>> {
-        self.compare(from, to, &[], false, letters)
+        let Some(differ) = self.differing(from, to)? else {
+            return self.compare(from, to, &[], false, letters);
+        };
+        let letter = |change: &Change| match (change.old, change.new) {
+            (None, _) => "A",
+            (_, None) => "D",
+            (Some((_, old)), Some((_, new))) if old & KIND != new & KIND => "T",
+            _ => "M",
+        };
+        let row = |change: &Change| (letter(change).to_string(), names::shown(&change.path));
+        Ok(differ.iter().map(row).collect())
+    }
+
+    /// The files that differ between two trees or commits, by path. `None` if only libgit2
+    /// can tell.
+    fn differing(&self, from: &str, to: &str) -> Result<Option<Vec<Change>>> {
+        let read = |id| self.object_of(id, ObjectType::Tree);
+        differing(&read, self.tree_id(from)?, self.tree_id(to)?)
     }
 
     pub fn changed_files(&self, from: &str, to: &str) -> Result<Vec<String>> {
@@ -836,6 +885,12 @@ impl Git {
         renames: bool,
         read: impl FnOnce(&Diff) -> Result<T>,
     ) -> Result<T> {
+        // libgit2 reads every directory of both trees, also those that are the same in both, so
+        // name the files that differ. It then looks no further than these.
+        let differ = match paths.is_empty() {
+            true => self.differing(from, to)?,
+            false => None,
+        };
         self.with(|r| {
             let mut options = DiffOptions::new();
             options.include_typechange(true).indent_heuristic(true);
@@ -845,19 +900,13 @@ impl Git {
             for path in pathspecs(paths, is_there) {
                 options.pathspec(path)?;
             }
-            // libgit2 reads every directory of both trees, also those that are the same in
-            // both, so name the ones that differ. It then looks no further than these.
-            if paths.is_empty()
-                && let (Some(old), Some(new)) = (&from, &to)
-            {
-                let mut differ = Vec::new();
-                differing(r, Some(old), Some(new), b"", &mut differ)?;
+            if let Some(differ) = differ {
                 if differ.is_empty() {
                     (from, to) = (None, None); // naming nothing would mean everything
                 } else {
                     options.disable_pathspec_match(true);
-                    for path in differ {
-                        options.pathspec(path)?;
+                    for change in differ {
+                        options.pathspec(change.path)?;
                     }
                 }
             }
@@ -1063,14 +1112,15 @@ impl Git {
         path: &str,
         lines: std::ops::RangeInclusive<usize>,
     ) -> Result<Vec<Blame>> {
+        let read = |id| self.object_of(id, ObjectType::Blob);
         self.with(|r| {
             let (mut commit, mut blob) = match rev {
                 Some(rev) => {
-                    let commit = r.find_commit(oid(rev)?)?;
-                    let blob = file_in(&commit, path)?;
-                    (Some(commit), blob)
+                    let commit = oid(rev)?;
+                    (Some(commit), self.file_in(commit, path)?)
                 }
                 None => {
+                    files::spare_index(r)?;
                     let top = r
                         .workdir()
                         .ok_or_else(|| Error::new("git_failed", "bare"))?;
@@ -1078,9 +1128,8 @@ impl Git {
                 }
             };
             let id = blob.ok_or_else(|| Error::new("git_failed", format!("no file {path}")))?;
-            let content = r.find_blob(id)?;
+            let content = read(id)?;
             let mut found: Vec<Blame> = content
-                .content()
                 .split_inclusive(|b| *b == b'\n')
                 .zip(1..)
                 .filter(|(_, line)| lines.contains(line))
@@ -1092,7 +1141,7 @@ impl Git {
                 })
                 .collect();
             if found.len() < lines.clone().count() {
-                let has = content.content().split_inclusive(|b| *b == b'\n').count();
+                let has = content.split_inclusive(|b| *b == b'\n').count();
                 return Err(Error::new(
                     "git_failed",
                     format!("the file has only {has} lines"),
@@ -1102,20 +1151,22 @@ impl Git {
             // Those whose commit is not known yet, by their place in `found`.
             let mut open: Vec<usize> = (0..found.len()).collect();
             loop {
-                let before = match &commit {
+                let before = match commit {
                     // At the end of a shallow clone, the parent is not there.
-                    Some(c) if c.parent_count() > 0 => c.parent(0).ok(),
-                    Some(_) => None,
+                    Some(id) => {
+                        let content = self.object_of(id, ObjectType::Commit)?;
+                        let parent = objects::ids(&content, "parent").next();
+                        parent.filter(|id| self.object_of(*id, ObjectType::Commit).is_ok())
+                    }
                     // Without any commit yet, there is nothing before the file.
                     None => r
                         .head()
                         .ok()
                         .map(|head| head.peel_to_commit())
-                        .transpose()?,
+                        .transpose()?
+                        .map(|head| head.id()),
                 };
-                let here = commit
-                    .as_ref()
-                    .map_or("0".repeat(40), |c| c.id().to_string());
+                let here = commit.map_or("0".repeat(40), |id| id.to_string());
                 let path_here = path.clone();
                 let ended = |found: &mut Blame| {
                     found.commit.clone_from(&here);
@@ -1125,18 +1176,19 @@ impl Git {
                     open.iter().for_each(|i| ended(&mut found[*i]));
                     return Ok(found);
                 };
-                let mut old = file_in(&before, &path)?;
+                let mut old = self.file_in(before, &path)?;
                 if old.is_none()
-                    && let Some(c) = &commit
-                    && let Some(name) = old_name(r, &before, c, &path)?
+                    && let Some(id) = commit
+                    && let Some(name) =
+                        old_name(r, &r.find_commit(before)?, &r.find_commit(id)?, &path)?
                 {
-                    old = file_in(&before, &name)?;
+                    old = self.file_in(before, &name)?;
                     path = name;
                 }
                 match (old, blob) {
                     (Some(old), Some(new)) if old == new => {}
                     (Some(old), Some(new)) => {
-                        let hunks = hunks(r, old, new)?;
+                        let hunks = hunks(&read(old)?, &read(new)?)?;
                         open.retain(|i| match line_before(&hunks, found[*i].line) {
                             Some(line) => {
                                 found[*i].line = line;
@@ -1160,54 +1212,76 @@ impl Git {
     }
 }
 
-/// The paths, below `at`, of the files that are not the same in two trees. A tree that is
-/// not there has no files. Directories that are the same in both are not read.
+/// One version of a file: its id and mode.
+pub type Version = Option<(Oid, u32)>;
+
+/// A file that is not the same in two trees.
+pub struct Change {
+    pub path: Vec<u8>,
+    pub old: Version,
+    pub new: Version,
+}
+
+/// The part of a mode that says whether it is a file, a link or something else.
+const KIND: u32 = 0o170000;
+
+/// The files that are not the same in two trees, by path. Directories that are the same in both
+/// are not read. `read` gives the content of a tree. `None` if a tree has modes that old tools
+/// wrote, which libgit2 knows how to take.
 ///
 /// Only files are named: libgit2 loses some of what is in a directory that is named, where
 /// a file has had the same name and others sort between them, such as `a-b`.
-fn differing(
-    r: &Repository,
-    from: Option<&Tree>,
-    to: Option<&Tree>,
-    at: &[u8],
-    all: &mut Vec<Vec<u8>>,
-) -> Result<()> {
-    if from.map(Tree::id) == to.map(Tree::id) {
-        return Ok(());
-    }
-    let old: Vec<_> = from.iter().flat_map(|tree| tree.iter()).collect();
-    let mut old: HashMap<&[u8], _> = old.iter().map(|e| (e.name_bytes(), e)).collect();
-    let new: Vec<_> = to.iter().flat_map(|tree| tree.iter()).collect();
-    let is_dir = |kind| kind == Some(ObjectType::Tree);
-    let pairs = new
-        .iter()
-        .map(|new| (old.remove(new.name_bytes()), Some(new)))
-        .collect::<Vec<_>>();
-    for (was, new) in pairs
-        .into_iter()
-        .chain(old.into_values().map(|was| (Some(was), None)))
-    {
-        if let (Some(was), Some(new)) = (was, new)
-            && (was.id(), was.filemode()) == (new.id(), new.filemode())
-        {
+pub fn differing(
+    read: &impl Fn(Oid) -> Result<Arc<Vec<u8>>>,
+    from: Oid,
+    to: Oid,
+) -> Result<Option<Vec<Change>>> {
+    const DIR: u32 = 0o040000;
+    let mut all = Vec::new();
+    let mut next = vec![(Vec::new(), Some(from), Some(to))];
+    while let Some((at, from, to)) = next.pop() {
+        if from == to {
             continue;
         }
-        let Some(name) = was.or(new).map(|e| e.name_bytes()) else {
-            continue;
+        let content = |id: Option<Oid>| id.map_or(Ok(Arc::default()), read);
+        let (old, new) = (content(from)?, content(to)?);
+        let width = to.or(from).map_or(0, |id| id.as_bytes().len());
+        let items = |tree| {
+            objects::items(tree, width)
+                .map_err(|_| Error::new("git_failed", "a directory is damaged"))
         };
-        let path = [at, name].concat();
-        let dir = |entry: Option<&TreeEntry>| match entry {
-            Some(entry) if is_dir(entry.kind()) => r.find_tree(entry.id()).map(Some),
-            _ => Ok(None),
-        };
-        if [was, new].iter().flatten().any(|e| !is_dir(e.kind())) {
-            all.push(path.clone());
+        let (old, new) = (items(&old)?, items(&new)?);
+        let usual =
+            |item: &Item| matches!(item.mode, DIR | 0o100644 | 0o100755 | 0o120000 | 0o160000);
+        if !old.iter().chain(&new).all(usual) {
+            return Ok(None);
         }
-        let (was, new) = (dir(was)?, dir(new)?);
-        let below = [&path[..], b"/"].concat();
-        differing(r, was.as_ref(), new.as_ref(), &below, all)?;
+        let mut before: HashMap<&[u8], &Item> = old.iter().map(|item| (item.name, item)).collect();
+        let mut pairs: Vec<(Option<&Item>, Option<&Item>)> = new
+            .iter()
+            .map(|item| (before.remove(item.name), Some(item)))
+            .collect();
+        pairs.extend(before.into_values().map(|item| (Some(item), None)));
+        for (was, is) in pairs {
+            let version = |item: Option<&Item>| item.map(|item| (item.id, item.mode));
+            let (old, new) = (version(was), version(is));
+            let Some(name) = was.or(is).map(|item| item.name).filter(|_| old != new) else {
+                continue;
+            };
+            let path = [&at, name].concat();
+            let file = |version: Version| version.filter(|(_, mode)| *mode != DIR);
+            let dir = |version: Version| version.filter(|(_, mode)| *mode == DIR).map(|(id, _)| id);
+            if dir(old).or(dir(new)).is_some() {
+                next.push(([&path[..], b"/"].concat(), dir(old), dir(new)));
+            }
+            if file(old).or(file(new)).is_some() {
+                let (old, new) = (file(old), file(new));
+                all.push(Change { path, old, new });
+            }
+        }
     }
-    Ok(())
+    all.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Some(all))
 }
 
 /// Whether a tree has a file or directory of exactly this name.
@@ -1340,15 +1414,6 @@ pub fn shown(who: &Signature) -> String {
     format!("{} <{}>", lossy(who.name_bytes()), lossy(who.email_bytes()))
 }
 
-fn file_in(commit: &Commit, path: &str) -> Result<Option<Oid>> {
-    match commit.tree()?.get_path(&names::path(path)) {
-        Ok(e) if e.kind() == Some(ObjectType::Blob) => Ok(Some(e.id())),
-        Ok(_) => Ok(None),
-        Err(e) if e.code() == store::ErrorCode::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
 /// What a file that is new in `after` was called in `before`, if it was renamed.
 fn old_name(r: &Repository, before: &Commit, after: &Commit, path: &str) -> Result<Option<String>> {
     let mut diff = r.diff_tree_to_tree(Some(&before.tree()?), Some(&after.tree()?), None)?;
@@ -1383,36 +1448,26 @@ fn line_before(hunks: &[Hunk], line: usize) -> Option<usize> {
 }
 
 /// What changed between two versions of a file, in the order of its lines.
-fn hunks(r: &Repository, old: Oid, new: Oid) -> Result<Vec<Hunk>> {
-    let (old, new) = (r.find_blob(old)?, r.find_blob(new)?);
+fn hunks(old: &[u8], new: &[u8]) -> Result<Vec<Hunk>> {
     let mut options = DiffOptions::new();
     options
         .context_lines(0)
         .indent_heuristic(true)
         .force_text(true);
-    let mut all = Vec::new();
-    r.diff_blobs(
-        Some(&old),
-        None,
-        Some(&new),
-        None,
-        Some(&mut options),
-        None,
-        None,
-        Some(&mut |_, hunk| {
-            let (start, lines) = (hunk.new_start() as usize, hunk.new_lines() as usize);
+    // Without a repository, libgit2 does not look for the attributes of a file, which change
+    // nothing here.
+    let patch = Patch::from_buffers(old, None, new, None, Some(&mut options))?;
+    let one = |i| {
+        let (hunk, _) = patch.hunk(i)?;
+        let (start, lines) = (hunk.new_start() as usize, hunk.new_lines() as usize);
+        Ok(Hunk {
             // Where only lines went away, the hunk starts at the line before.
-            let first = if lines == 0 { start + 1 } else { start };
-            all.push(Hunk {
-                first,
-                old_lines: hunk.old_lines() as usize,
-                new_lines: lines,
-            });
-            true
-        }),
-        None,
-    )?;
-    Ok(all)
+            first: if lines == 0 { start + 1 } else { start },
+            old_lines: hunk.old_lines() as usize,
+            new_lines: lines,
+        })
+    };
+    (0..patch.num_hunks()).map(one).collect()
 }
 
 fn merge_options() -> MergeOptions {
@@ -1848,6 +1903,9 @@ mod tests {
                     let found = git.compare(from, to, &[], renames, show).unwrap();
                     let expected = git.compare(from, to, &all, renames, show).unwrap();
                     assert_eq!(found, expected, "seed {seed}, renames {renames}");
+                    if !renames {
+                        assert_eq!(git.changes(from, to).unwrap(), expected.0, "seed {seed}");
+                    }
                 }
             }
         }

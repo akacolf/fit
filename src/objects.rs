@@ -719,6 +719,19 @@ pub fn items(tree: &[u8], width: usize) -> Read<Vec<Item<'_>>> {
     Ok(all)
 }
 
+/// The entry of this name, without looking at those after it.
+pub fn item_of<'a>(tree: &'a [u8], name: &[u8], width: usize) -> Read<Option<Item<'a>>> {
+    let mut rest = tree;
+    while !rest.is_empty() {
+        let (item, after) = item(rest, width).ok_or(Damaged("a tree makes no sense"))?;
+        if item.name == name {
+            return Ok(Some(item));
+        }
+        rest = after;
+    }
+    Ok(None)
+}
+
 fn item(tree: &[u8], width: usize) -> Option<(Item<'_>, &[u8])> {
     let space = tree.iter().take(8).position(|b| *b == b' ')?;
     let digits = std::str::from_utf8(&tree[..space]).ok()?;

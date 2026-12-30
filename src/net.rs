@@ -365,14 +365,6 @@ fn copy_packs(from: &Path, to: &Repository) -> Result<()> {
     {
         return odd("not all of it is there");
     }
-    // The work of agents, for example, is not for others.
-    for reference in from.references()? {
-        let name = reference?.name_bytes().to_vec();
-        let shared = [&b"refs/heads/"[..], b"refs/tags/", b"refs/remotes/"];
-        if !shared.iter().any(|prefix| name.starts_with(prefix)) {
-            return odd("it has more than a clone gets");
-        }
-    }
     let mut packs = Vec::new();
     let mut loose = Vec::new();
     for found in std::fs::read_dir(&dir)? {

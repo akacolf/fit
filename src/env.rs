@@ -242,11 +242,17 @@ fn busy_lock(name: &str) -> String {
 /// When something last happened in a workspace: now if fit is working for it, or else the
 /// last checkpoint or the last edit since. The caller does not hold its lock.
 pub fn last_active(repo: &Repo, ws: &Workspace) -> Result<u64> {
-    // Let go of at once, as a command that begins now waits for it.
-    let busy = repo.try_lock(&busy_lock(&ws.name))?.is_none();
-    let Some(_lock) = repo.try_lock(&ws.name)?.filter(|_| !busy) else {
-        return Ok(now());
+    let busy = {
+        // One at a time, or two who look would take each other for someone at work.
+        let _looking = repo.lock("_looking")?;
+        // Let go of at once, as a command that begins now waits for it.
+        repo.try_lock(&busy_lock(&ws.name))?.is_none()
     };
+    if busy {
+        return Ok(now());
+    }
+    // Whoever has it only takes a moment, and may just look, as `fit list` does.
+    let _lock = repo.lock(&ws.name)?;
     if !repo.has_workspace(&ws.name) {
         return Ok(now()); // dropped just now, and perhaps made again
     }

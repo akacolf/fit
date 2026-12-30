@@ -8,7 +8,7 @@
 use crate::commands::{Report, report};
 use crate::env::{self, now};
 use crate::error::{Error, Result};
-use crate::repo::{Repo, Workspace, read_state, write_state};
+use crate::repo::{Repo, Workspace, dropped_meanwhile, read_state, write_state};
 use crate::tune;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -129,6 +129,9 @@ pub fn claim(repo: &Repo, ws: &Workspace, tasks: &[String], take: Take) -> Resul
         _ => HashMap::new(),
     };
     let _lock = repo.lock(LOCK)?;
+    if !repo.has_workspace(&ws.name) {
+        return Err(dropped_meanwhile(&ws.name));
+    }
     let mut claims = all(repo)?;
     let wanted = |c: &Claim| tasks.iter().any(|t| same(t, &c.task));
     let (taken, kept): (Vec<_>, Vec<_>) = claims
@@ -194,6 +197,19 @@ pub fn claim(repo: &Repo, ws: &Workspace, tasks: &[String], take: Take) -> Resul
         }),
         text,
     )
+}
+
+/// Release all that a workspace has as it goes away with `forget`, and let it claim nothing in
+/// between: the next one of this name would have it.
+pub fn forget_with(repo: &Repo, name: &str, forget: impl FnOnce() -> Result<()>) -> Result<()> {
+    let _lock = repo.lock(LOCK)?;
+    let mut claims = all(repo)?;
+    let before = claims.len();
+    claims.retain(|c| c.workspace != name);
+    if claims.len() != before {
+        save(repo, &claims)?;
+    }
+    forget()
 }
 
 /// Give up some tasks of a workspace, or all of them if none are named.

@@ -5,11 +5,11 @@
 
 use crate::commands::{Report, report};
 use crate::error::{Error, Result};
-use crate::git::raw_repo;
 use crate::repo::Repo;
-use crate::store::{self, Oid, Repository};
+use crate::store::{Oid, Repository};
 use serde_json::json;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -24,7 +24,12 @@ fn loose(r: &Repository) -> Result<Vec<(Oid, PathBuf)>> {
         if start.len() != 2 || !start.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        for file in fs::read_dir(dir.path())? {
+        let files = match fs::read_dir(dir.path()) {
+            // Git removes one that is empty.
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            other => other?,
+        };
+        for file in files {
             let file = file?;
             let name = format!("{start}{}", file.file_name().to_string_lossy());
             // Others are being written right now.
@@ -65,29 +70,16 @@ pub fn run(repo: &Repo) -> Result<Report> {
         // They are safe in the pack now.
         for (_, path) in &all {
             match fs::remove_file(path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             }
         }
     }
-    let refs = compress_refs(&r);
+    let refs = repo.git.pack_refs().unwrap_or(false);
     report(
         json!({ "packed": all.len(), "refs_packed": refs }),
         format!("put {} objects into one file", all.len()),
     )
-}
-
-fn compress_refs(r: &Repository) -> bool {
-    // SAFETY: the reference database is freed after its last use.
-    unsafe {
-        let mut db = std::ptr::null_mut();
-        if store::raw::git_repository_refdb(&mut db, raw_repo(r)) < 0 {
-            return false;
-        }
-        let code = store::raw::git_refdb_compress(db);
-        store::raw::git_refdb_free(db);
-        code == 0
-    }
 }
 
 /// Start `fit gc` in the background if there are many loose objects. The limit is that of

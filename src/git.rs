@@ -6,6 +6,7 @@
 
 use crate::crash::note;
 use crate::error::{Error, Result};
+use crate::lockfile::PATIENCE;
 use crate::objects::{self, Item, Object, Objects};
 use crate::refs::{self, Ref, Refs};
 use crate::store::{
@@ -21,7 +22,7 @@ use std::ffi::{CStr, OsStr, c_char};
 use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 pub struct Git {
     dir: PathBuf,
@@ -475,7 +476,7 @@ impl Git {
                 _ => r.refname_to_id(name).map_or(none, |id| id.to_string()),
             };
             hooks::around_refs(r, &[(name, old, id.to_string())], || {
-                with_fsync(|| match expect {
+                let change = || match expect {
                     Expect::Anything => r.reference(name, new, true, "fit").map(drop),
                     Expect::Missing => r.reference(name, new, false, "fit").map(drop),
                     Expect::Id(old) => r
@@ -487,10 +488,36 @@ impl Git {
                             "fit",
                         )
                         .map(drop),
-                })
-                .map_err(Error::from)
+                };
+                Ok(when_free(|| with_fsync(change))?)
             })
         })
+    }
+
+    /// Have `delete` remove the ref `name` from its own file, once it is nowhere else.
+    fn delete_with(
+        &self,
+        (name, old): (&str, &str),
+        delete: impl FnMut() -> std::result::Result<(), store::Error>,
+    ) -> Result<()> {
+        let mut out = None;
+        if let Some(refs) = self.known_refs() {
+            out = Some(refs.take_out(name, old, false)?);
+        }
+        match when_free(delete) {
+            // That was all there was of it.
+            Err(e) if e.code() == store::ErrorCode::NotFound && matches!(out, Some((_, true))) => {
+                Ok(())
+            }
+            done => Ok(done?),
+        }
+    }
+
+    /// Put all refs into one file. Says whether that could be done.
+    pub fn pack_refs(&self) -> Result<bool> {
+        let read = |id| self.object(id).ok();
+        self.known_refs()
+            .map_or(Ok(false), |refs| refs.pack_all(&read))
     }
 
     /// Delete a ref, if it is there and still holds what we expect.
@@ -505,8 +532,8 @@ impl Git {
                 return Err(Error::new("git_failed", format!("{name} has moved")));
             }
             let none = "0".repeat(old.len());
-            hooks::around_refs(r, &[(name, old, none)], || {
-                Ok(with_fsync(|| found.delete())?)
+            hooks::around_refs(r, &[(name, old.clone(), none)], || {
+                self.delete_with((name, &old), || with_fsync(|| found.delete()))
             })
         })
     }
@@ -659,7 +686,9 @@ impl Git {
                 .map_or(String::new(), |id| id.to_string());
             let none = "0".repeat(old.len());
             let full = format!("refs/heads/{name}");
-            hooks::around_refs(r, &[(&full, old, none)], || Ok(branch.delete()?))
+            hooks::around_refs(r, &[(&full, old.clone(), none)], || {
+                self.delete_with((&full, &old), || branch.delete())
+            })
         })
     }
 
@@ -673,8 +702,14 @@ impl Git {
                 .map_or(String::new(), |id| id.to_string());
             let none = "0".repeat(id.len());
             let (from, to) = (format!("refs/heads/{name}"), format!("refs/heads/{new}"));
-            let changes = [(&*from, id.clone(), none.clone()), (&*to, none, id)];
-            hooks::around_refs(r, &changes, || Ok(branch.rename(new, false).map(drop)?))
+            let changes = [(&*from, id.clone(), none.clone()), (&*to, none, id.clone())];
+            hooks::around_refs(r, &changes, || {
+                let refs = self.known_refs();
+                let _alone = refs
+                    .map(|refs| refs.take_out(&from, &id, true))
+                    .transpose()?;
+                Ok(when_free(|| branch.rename(new, false).map(drop))?)
+            })
         })
     }
 
@@ -1767,6 +1802,22 @@ pub fn renew_entries(
         .collect()
 }
 
+/// Try again while another program has the lock on a ref or on the settings. Nothing was changed
+/// then. `fit gc` and `git pack-refs` take that of each ref for a moment.
+fn when_free<T>(
+    mut change: impl FnMut() -> std::result::Result<T, store::Error>,
+) -> std::result::Result<T, store::Error> {
+    let start = Instant::now();
+    loop {
+        match change() {
+            Err(e) if e.code() == store::ErrorCode::Locked && start.elapsed() < PATIENCE => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Flush refs to disk before they take effect, so that a power cut cannot leave
 /// a workspace pointing at nothing. libgit2 does not do this by default.
 pub fn with_fsync<T>(f: impl FnOnce() -> T) -> T {
@@ -1791,12 +1842,12 @@ pub fn with_fsync<T>(f: impl FnOnce() -> T) -> T {
 
 /// Replace all values of a setting, or remove it.
 pub fn set_config(config: &mut store::Config, key: &str, value: Option<&str>) -> Result<()> {
-    match config.remove_multivar(key, ".*") {
+    match when_free(|| config.remove_multivar(key, ".*")) {
         Err(e) if e.code() == store::ErrorCode::NotFound => {}
         other => other?,
     }
     if let Some(value) = value {
-        config.set_str(key, value)?;
+        when_free(|| config.set_str(key, value))?;
     }
     Ok(())
 }

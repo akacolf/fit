@@ -31,6 +31,7 @@ mod journal;
 mod known;
 mod limit;
 mod listings;
+mod lockfile;
 mod merge;
 mod names;
 mod needles;
@@ -1615,6 +1616,7 @@ fn fit() -> ExitCode {
     // What reads the JSON may take standard error for part of it.
     let notice = !cli.json && !matches!(cli.command, Cmd::Update { .. });
     let outcome = run(cli.command, cli.json);
+    hooks::tell_now();
     running.over(outcome.as_ref().map(|r| &r.json));
     access::end();
     let (mut out, code) = match outcome {

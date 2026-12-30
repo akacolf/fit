@@ -10,6 +10,7 @@ mod conflicts;
 mod copy;
 mod crash;
 mod credential;
+mod deps;
 mod env;
 mod error;
 mod evolve;

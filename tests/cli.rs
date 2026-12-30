@@ -3621,6 +3621,48 @@ fn check_finds_the_landing_that_broke_the_branch() {
 }
 
 #[test]
+fn a_failed_test_says_that_dependencies_are_not_installed() {
+    let s = Sandbox::new();
+    write(&s.repo, ".gitignore", "node_modules/\n");
+    fs::create_dir(s.repo.join("web")).unwrap();
+    write(&s.repo, "web/package.json", "{}\n");
+    git(&s.repo, &["add", "."]);
+    git(&s.repo, &["commit", "-q", "-m", "web"]);
+    let ws = s.spawn("one");
+    write(&ws, "new.txt", "x");
+    let test = "test -e web/node_modules/tool";
+    let land = |command| {
+        fit_err(
+            &ws,
+            &["land", "-m", "x", "--verify", command],
+            "verify_failed",
+        )
+    };
+    let hint = |e: &Value| {
+        let message = e["error"]["message"].as_str().unwrap();
+        let said = message.contains("dependencies are not installed");
+        let missing = e["error"]["details"]["missing_dependencies"].clone();
+        assert_eq!(said, missing != json!([]), "{e}");
+        missing
+    };
+    // Nobody has them, so they cannot be what makes the difference.
+    assert_eq!(hint(&land(test)), json!([]));
+
+    fs::create_dir(ws.join("web/node_modules")).unwrap();
+    write(&ws, "web/node_modules/tool", "");
+    assert_eq!(hint(&land(test)), json!(["web/node_modules"]));
+    let e = fit_err(&ws, &["check", "--verify", test], "verify_failed");
+    assert_eq!(hint(&e), json!(["web/node_modules"]));
+
+    // The command installed them, and fails for another reason.
+    assert_eq!(hint(&land("mkdir web/node_modules && false")), json!([]));
+    let install = "mkdir web/node_modules && touch web/node_modules/tool";
+    let command = format!("{install} && {test}");
+    let out = fit(&ws, &["land", "-m", "x", "--verify", &command]);
+    assert_eq!(out["landed"], true);
+}
+
+#[test]
 fn check_says_what_it_does_not_know() {
     let s = Sandbox::new();
     let first = git(&s.repo, &["rev-parse", "main"]);

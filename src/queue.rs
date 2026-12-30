@@ -23,7 +23,7 @@ use crate::git::{By, Git, oid, renew_file};
 use crate::repo::{Lock, Repo, Verify, Workspace};
 use crate::store;
 use crate::verify::{Outcome, run_logged};
-use crate::{files, journal, worktree};
+use crate::{deps, files, journal, worktree};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -579,7 +579,12 @@ fn run<'a>(
     site.left_running = outcome.left_running;
     let changed = site.changed_files(&commit)?;
     let took = since.elapsed().saturating_sub(outcome.waited);
-    let verdict = judge(command, &outcome, changed, tip);
+    let missing = if outcome.exit_code == 0 {
+        Vec::new()
+    } else {
+        deps::missing(&site.path, &[&request.ws.path])
+    };
+    let verdict = judge(command, &outcome, changed, missing, tip);
     let test = journal::Test {
         passed: verdict.is_ok(),
         timed_out: outcome.timed_out,
@@ -590,7 +595,13 @@ fn run<'a>(
     Ok(verdict)
 }
 
-fn judge(command: &str, outcome: &Outcome, changed: Vec<String>, tip: &str) -> Verdict {
+fn judge(
+    command: &str,
+    outcome: &Outcome,
+    changed: Vec<String>,
+    missing: Vec<String>,
+    tip: &str,
+) -> Verdict {
     let details = json!({
         "command": command,
         "exit_code": outcome.exit_code,
@@ -600,6 +611,7 @@ fn judge(command: &str, outcome: &Outcome, changed: Vec<String>, tip: &str) -> V
         "log": outcome.log,
         "target_commit": tip,
         "files": changed,
+        "missing_dependencies": missing,
     });
     if outcome.exit_code != 0 || outcome.timed_out {
         let how = if outcome.timed_out {
@@ -608,8 +620,9 @@ fn judge(command: &str, outcome: &Outcome, changed: Vec<String>, tip: &str) -> V
             format!("exited with {}", outcome.exit_code)
         };
         let message = format!(
-            "nothing was landed: merged onto {}, `{command}` {how}",
-            short(tip)
+            "nothing was landed: merged onto {}, `{command}` {how}{}",
+            short(tip),
+            deps::hint(&missing, "start the next workspace with")
         );
         return Err(Error::new("verify_failed", message).with(details));
     }

@@ -153,7 +153,9 @@ the same time, so they should not need the same port or database: use `$FIT_PORT
 
 - The checkout has only committed files and copies of the paths given to
   `spawn --warm` or in `fit.warm` when the workspace was made, taken from the main working tree. If a change adds a dependency,
-  let the command install it: `--verify "npm ci && npm test"`.
+  let the command install it: `--verify "npm ci && npm test"`. If a test fails and the checkout lacks
+  dependencies that the workspace has, such as `node_modules` or `.venv`, the error says so and
+  `error.details.missing_dependencies` lists them. `check` does the same.
 - The checkout is kept for the next landing, in `../<repo>.fit/_verify-*`, because
   writing all files again is slow. Before every run it is cleaned and all files get a
   new time, so build tools cannot mistake old output for current. Dropping the last

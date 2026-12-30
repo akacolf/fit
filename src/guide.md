@@ -65,7 +65,8 @@ fit drop                                # when done; deletes git-ignored directo
 - Dependencies are git-ignored, so a new workspace lacks them. Copy them with `--warm node_modules`,
   or run an install with `--setup "npm ci"`. Both work with `start` and `spawn`.
 - `--verify` runs the command on the merged result, in a clean checkout. If it fails, nothing
-  lands and the exit code is 4: repair it in the workspace and land again.
+  lands and the exit code is 4: repair it in the workspace and land again. What you or `--setup`
+  installed in the workspace is not there: use `--verify "npm ci && npm test"`, or `--warm`.
 - After landing you can go on in the same workspace and land again.
 - For several commits, land a part at a time: `fit land -m "<message>" --path <file or directory>`.
 - If the user wants a plain commit of what is in the main working tree:

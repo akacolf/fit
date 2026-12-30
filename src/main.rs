@@ -42,6 +42,7 @@ mod refs;
 mod remote;
 mod repo;
 mod retro;
+mod rewritten;
 mod rules;
 mod search;
 mod settings;

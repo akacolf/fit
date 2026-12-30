@@ -906,9 +906,18 @@ impl Git {
         })
     }
 
-    /// Every stored version of the files that conflict when merging.
-    pub fn conflict_stages(&self, ours: &str, theirs: &str) -> Result<Vec<Stage>> {
+    /// Every stored version of the files that conflict when merging, commits as in `merge`, or
+    /// with a `base` as in `merge_trees`.
+    pub fn conflict_stages(
+        &self,
+        base: Option<&str>,
+        ours: &str,
+        theirs: &str,
+    ) -> Result<Vec<Stage>> {
         self.with(|r| {
+            if let Some(base) = base {
+                return Ok(merge_files(r, base, ours, theirs)?.stages);
+            }
             let (one, two) = (r.find_commit(oid(ours)?)?, r.find_commit(oid(theirs)?)?);
             Ok(merge_commits(r, &one, &two)?.stages)
         })
@@ -916,11 +925,7 @@ impl Git {
 
     /// Three-way merge of trees, or the trees of commits, whatever their history.
     pub fn merge_trees(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
-        self.with(|r| {
-            let (b, o, t) = (tree_at(r, base)?, tree_at(r, ours)?, tree_at(r, theirs)?);
-            let index = r.merge_trees(&b, &o, &t, Some(&merge_options()))?;
-            Ok(simple(settle_index(r, index, ours, theirs)?))
-        })
+        self.with(|r| Ok(simple(merge_files(r, base, ours, theirs)?)))
     }
 
     /// A copy of `tree` with changes, each a mode, an id and a path. A mode of `0` removes
@@ -1369,6 +1374,12 @@ fn simple(merged: Merged) -> Merge {
         tree: merged.tree.to_string(),
         conflicts: paths.into_iter().collect(),
     }
+}
+
+fn merge_files(r: &Repository, base: &str, ours: &str, theirs: &str) -> Result<Merged> {
+    let (b, o, t) = (tree_at(r, base)?, tree_at(r, ours)?, tree_at(r, theirs)?);
+    let index = r.merge_trees(&b, &o, &t, Some(&merge_options()))?;
+    settle_index(r, index, ours, theirs)
 }
 
 fn merge_commits(r: &Repository, ours: &Commit, theirs: &Commit) -> Result<Merged> {

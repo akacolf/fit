@@ -205,21 +205,62 @@ fn uncommitted(r: &store::Repository, listings: Option<Listings>) -> Result<Vec<
         let how = files::Look::Closely(index.stamp);
         let ignored = |path: &Path| Ok(r.is_path_ignored(path)?);
         let places = index.scan(top, how, listings, ignored)?;
-        let places = places.map(files::Suspects::all);
-        let found = match &places {
-            Some(places) if places.is_empty() => Vec::new(),
-            _ => {
-                let index = files::index_of(r)?;
-                states(r, &index, store::StatusShow::Workdir, places.as_deref())?
+        let plain = match &places {
+            Some(places) => plain_states(r, top, &index, places, ignored)?,
+            None => None,
+        };
+        // The one we have may do without its index now.
+        let again = || Git::at(top).open();
+        let found = match plain {
+            Some(found) => found,
+            None => {
+                let again = again()?;
+                let index = files::index_of(&again)?;
+                let places = places.map(files::Suspects::all);
+                let show = store::StatusShow::Workdir;
+                states(&again, &index, show, places.as_deref())?
             }
         };
         // Someone may have staged something in the meantime.
         if clean_index().is_some() {
             return Ok(found);
         }
+        let again = again()?;
+        let index = files::index_of(&again)?;
+        return states(&again, &index, store::StatusShow::IndexAndWorkdir, None);
     }
     let index = files::index_of(r)?;
     states(r, &index, store::StatusShow::IndexAndWorkdir, None)
+}
+
+/// `states` at some places, without having libgit2 read the index. `None` if it has to.
+fn plain_states(
+    r: &store::Repository,
+    top: &Path,
+    index: &IndexFile,
+    places: &files::Suspects,
+    ignored: impl Fn(&Path) -> Result<bool>,
+) -> Result<Option<Vec<(String, String)>>> {
+    let Some(found) = places.by_file(top, ignored)? else {
+        return Ok(None);
+    };
+    if !found.changed.is_empty() {
+        // It would read all of it for attributes that are not on disk, but these all are.
+        r.set_index(&mut store::Index::new()?)?;
+    }
+    // A file that only has a new time is left to libgit2, which notes that.
+    let edited = |path: &Vec<u8>| index.is_edited(r, top, path) == Some(true);
+    if !found.changed.iter().all(edited) || !found.gone.iter().all(|path| index.has_file(path)) {
+        return Ok(None);
+    }
+    let named = |letter: &'static str| {
+        move |path: &Vec<u8>| (letter.to_string(), crate::names::shown(path))
+    };
+    let mut all: Vec<_> = found.changed.iter().map(named("M")).collect();
+    all.extend(found.new.iter().map(named("A")));
+    all.extend(found.gone.iter().map(named("D")));
+    all.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(Some(all))
 }
 
 /// What libgit2 finds at some places, or anywhere.
@@ -840,7 +881,9 @@ pub mod tests {
         assert!(files::staged_tree(&r.path().join("index")).is_some());
         let everywhere = states(r, &index, store::StatusShow::IndexAndWorkdir, None);
         let listings = Listings::eager(r.path().join("listings"), r.workdir().unwrap());
-        let [none, some] = [None, listings].map(|l| uncommitted(r, l).unwrap());
+        // Each may leave its repository without an index.
+        let fresh = || Git::at(r.workdir().unwrap()).open().unwrap();
+        let [none, some] = [None, listings].map(|l| uncommitted(&fresh(), l).unwrap());
         [none, some, everywhere.unwrap()]
     }
 }

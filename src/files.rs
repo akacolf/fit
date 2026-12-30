@@ -27,7 +27,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const LINK: u32 = 0o120000;
+pub const LINK: u32 = 0o120000;
 const MODULE: u32 = 0o160000;
 
 /// Below this many files, more threads cost more than they save.
@@ -140,7 +140,7 @@ fn unchanged(repo: &Repository, top: &Path, entry: &IndexEntry, stamp: (i32, u32
 }
 
 /// The id that a file would have if it were stored now.
-fn id_on_disk(repo: &Repository, full: &Path, path: &[u8]) -> Result<Oid> {
+pub fn id_on_disk(repo: &Repository, full: &Path, path: &[u8]) -> Result<Oid> {
     if fs::symlink_metadata(full)?.is_symlink() {
         let target = fs::read_link(full)?;
         let format = repo.object_format();
@@ -739,20 +739,113 @@ pub enum Look {
 pub struct Suspects {
     /// Files of the index that are there.
     pub changed: Vec<Vec<u8>>,
-    /// What is new or gone.
-    pub others: Vec<Vec<u8>>,
+    /// What the index does not have: files, or directories with all that is in them.
+    pub new: Vec<Vec<u8>>,
+    /// Files of the index that are not there.
+    pub gone: Vec<Vec<u8>>,
+    /// Something that the index has is there under a name that differs, such as in capitals.
+    pub renamed: bool,
+}
+
+/// The files that differ from an index, each on its own and in order. Those that changed may
+/// only have another time.
+#[derive(Default)]
+pub struct Differing {
+    pub changed: Vec<Vec<u8>>,
+    pub new: Vec<Vec<u8>>,
+    pub gone: Vec<Vec<u8>>,
+}
+
+impl Differing {
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.new.is_empty() && self.gone.is_empty()
+    }
 }
 
 impl Suspects {
     pub fn is_empty(&self) -> bool {
-        self.changed.is_empty() && self.others.is_empty()
+        self.changed.is_empty() && self.new.is_empty() && self.gone.is_empty()
     }
 
     pub fn all(self) -> Vec<Vec<u8>> {
-        let mut all = self.changed;
-        all.extend(self.others);
-        all
+        [self.changed, self.new, self.gone].concat()
     }
+
+    /// Look into new directories, and say which files differ. `None` if there is something that
+    /// only libgit2 can judge.
+    pub fn by_file(
+        &self,
+        top: &Path,
+        ignored: impl Fn(&Path) -> Result<bool>,
+    ) -> Result<Option<Differing>> {
+        // While these are gone, what they say about other files is taken from the index.
+        let rules = |path: &Vec<u8>| path.ends_with(b".gitattributes");
+        if self.renamed || self.gone.iter().any(rules) {
+            return Ok(None);
+        }
+        let mut new = Vec::new();
+        for path in &self.new {
+            if !files_at(top, path, &ignored, &mut new)? {
+                return Ok(None);
+            }
+        }
+        let sorted = |mut all: Vec<Vec<u8>>| {
+            all.sort_unstable();
+            all.dedup();
+            all
+        };
+        Ok(Some(Differing {
+            changed: sorted(self.changed.clone()),
+            new: sorted(new),
+            gone: sorted(self.gone.clone()),
+        }))
+    }
+}
+
+/// Add the files at a place where the index has none. `false` if libgit2 has to look.
+fn files_at(
+    top: &Path,
+    path: &[u8],
+    ignored: &impl Fn(&Path) -> Result<bool>,
+    all: &mut Vec<Vec<u8>>,
+) -> Result<bool> {
+    // macOS has more than one way to write an accent, and git can be told to store just one.
+    if all.len() > MANY || (cfg!(target_os = "macos") && !path.is_ascii()) {
+        return Ok(false);
+    }
+    let full = top.join(as_path(path));
+    let Ok(meta) = fs::symlink_metadata(&full) else {
+        return Ok(false);
+    };
+    if meta.is_file() || (meta.is_symlink() && !cfg!(windows)) {
+        all.push(path.to_vec());
+        return Ok(true);
+    }
+    // What is neither, such as a pipe, git does not see.
+    let names = match meta.is_dir() {
+        true => fs::read_dir(&full).and_then(|names| names.collect::<std::io::Result<Vec<_>>>()),
+        false => return Ok(false),
+    };
+    let Ok(names) = names else {
+        return Ok(false);
+    };
+    for child in names {
+        let name = sys::git_path(Path::new(&child.file_name()));
+        // Another repository.
+        if name.eq_ignore_ascii_case(b".git") {
+            return Ok(false);
+        }
+        let path = [path, b"/", &name].concat();
+        if ignored(as_path(&path))? {
+            // Rules for directories do not hold for links to them, but this says they do.
+            if child.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                return Ok(false);
+            }
+        } else if !files_at(top, &path, ignored, all)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// What a look at one directory found.
@@ -763,6 +856,8 @@ struct Seen {
     /// What the index does not have. It may be ignored.
     new: Vec<Vec<u8>>,
     missing: Vec<Vec<u8>>,
+    /// Something is there, but not under the name that the index has.
+    renamed: bool,
     /// There is something here that only libgit2 can judge.
     unclear: bool,
     /// What to remember of directories that were read.
@@ -861,13 +956,20 @@ fn look_at<T>(
             }
         }
     }
+    let is_there = |name: &[u8]| is_dir && fs::symlink_metadata(full.join(as_path(name))).is_ok();
     if seen < known.files.len() {
+        let mut there = 0;
         for (name, file) in &known.files {
-            let gone = || fs::symlink_metadata(full.join(as_path(name))).is_err();
-            if !noted(file).absent && (!is_dir || gone()) {
+            if is_there(name) {
+                there += 1;
+            } else if !noted(file).absent {
                 found.missing.push(at(name));
             }
         }
+        found.renamed |= there > seen;
+    }
+    if dirs < known.dirs.len() && !others.is_empty() {
+        found.renamed |= known.dirs.iter().filter(|name| is_there(name)).count() > dirs;
     }
     as_known &= seen == known.files.len() && dirs == known.dirs.len() && !found.unclear;
     if let Some((listings, state, known)) = state
@@ -1018,6 +1120,7 @@ pub fn scan<'a, T: Sync>(
         if look.unclear {
             return Ok(None);
         }
+        found.renamed |= look.renamed;
         missing.extend(look.missing);
         found.changed.extend(look.changed);
         new.extend(look.new);
@@ -1038,10 +1141,10 @@ pub fn scan<'a, T: Sync>(
             if missing.iter().any(|old| may_be_called(old, &path)) {
                 return Ok(None);
             }
-            found.others.push(path);
+            found.new.push(path);
         }
     }
-    found.others.extend(missing);
+    found.gone = missing;
     Ok(Some(found))
 }
 

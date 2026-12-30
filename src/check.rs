@@ -6,6 +6,7 @@
 //! culprit is in between, and halving finds it in a few runs.
 
 use crate::commands::{Report, check_warm, report, short};
+use crate::deps;
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::git::{By, Expect};
@@ -36,6 +37,8 @@ struct Failure {
     /// Tracked files that the command changed. If it repairs what it tests, then
     /// passing says nothing about the commit.
     changed: Vec<String>,
+    /// Dependencies that are installed elsewhere, but not where it ran.
+    missing: Vec<String>,
 }
 
 struct Tester<'a> {
@@ -66,12 +69,17 @@ impl Tester<'_> {
                 &self.repo.state.join("logs"),
             )?;
             let changed = site.changed_files(commit)?;
+            let passed = outcome.exit_code == 0 && !outcome.timed_out;
+            let missing = if passed {
+                Vec::new()
+            } else {
+                deps::missing(&site.path, &[&self.repo.cwd_top, &self.repo.root])
+            };
             // What it left running could disturb the next run.
             if quiet && outcome.quiet {
                 site.quiet = true;
                 self.site = Some(site);
             }
-            let passed = outcome.exit_code == 0 && !outcome.timed_out;
             if passed && changed.is_empty() {
                 return Ok(None);
             }
@@ -79,7 +87,11 @@ impl Tester<'_> {
             // Changing files is no accident, and running out of time again would
             // take as long again.
             if passed || outcome.timed_out || failures > self.args.reruns {
-                return Ok(Some(Failure { outcome, changed }));
+                return Ok(Some(Failure {
+                    outcome,
+                    changed,
+                    missing,
+                }));
             }
         }
     }
@@ -237,7 +249,11 @@ pub fn check(repo: &Repo, args: &Check) -> Result<Report> {
         }
     }
 
-    let Failure { outcome, changed } = failure;
+    let Failure {
+        outcome,
+        changed,
+        missing,
+    } = failure;
     let mut code = "verify_failed";
     let how = if outcome.timed_out {
         format!("takes too long{}", outcome.leftovers())
@@ -309,6 +325,7 @@ pub fn check(repo: &Repo, args: &Check) -> Result<Report> {
     } else {
         message += "\n  no commit is known to pass; name one with --good to find the culprit";
     }
+    message += &deps::hint(&missing, "add");
     Err(Error::new(code, message).with(json!({
         "branch": branch,
         "commit": tip,
@@ -321,6 +338,7 @@ pub fn check(repo: &Repo, args: &Check) -> Result<Report> {
         "timed_out": outcome.timed_out,
         "left_running": outcome.left_running,
         "files": changed,
+        "missing_dependencies": missing,
         "output": outcome.output,
         "log": outcome.log,
     })))

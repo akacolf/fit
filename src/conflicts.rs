@@ -10,6 +10,7 @@ use crate::git::{Git, Merge, Stage};
 use crate::limit;
 use crate::names::Name;
 use crate::repo::{Repo, Workspace};
+use crate::rewritten::Start;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -81,7 +82,7 @@ pub fn show(
     let tip = repo.branch_tip(&ws.target)?;
     if let Some(rev) = with {
         let theirs = Git::at(&ws.path).commit_id(rev)?;
-        let (files, parts) = versions(repo, (&tip, TARGET), (&theirs, INCOMING), only)?;
+        let (files, parts) = versions(repo, None, (&tip, TARGET), (&theirs, INCOMING), only)?;
         let end = if files.is_empty() {
             format!("no conflicts between {} and {rev}", ws.target)
         } else {
@@ -100,11 +101,11 @@ pub fn show(
             end,
         );
     }
-    let base = repo.head(ws)?.meta.base;
+    let start = Start::now(repo, ws, &repo.head(ws)?)?;
     let tree = repo.snapshot(ws)?;
-    let change = repo.as_change(&tree, &base)?;
-    let (files, parts) = versions(repo, (&tip, TARGET), (&change, WORKSPACE), only)?;
-    let end = if files.is_empty() {
+    let base = Some(start.from.as_str());
+    let (files, parts) = versions(repo, base, (&tip, TARGET), (&tree, WORKSPACE), only)?;
+    let mut end = if files.is_empty() {
         format!("no conflicts with {}", ws.target)
     } else {
         format!(
@@ -113,8 +114,9 @@ pub fn show(
             short(&tip)
         )
     };
+    end += &start.text();
     finish(
-        json!({ "target": ws.target, "target_commit": tip }),
+        json!({ "target": ws.target, "target_commit": tip, "rewritten": start.json() }),
         files,
         [TARGET, WORKSPACE],
         parts,
@@ -123,14 +125,19 @@ pub fn show(
 }
 
 /// Every version of the files that conflict between two commits, each given with
-/// the name of its side, and as text. If `only` names files, just those.
+/// the name of its side, and as text. If `only` names files, just those. With a
+/// `base`, that is what both are compared with, and they can be trees.
 pub fn versions(
     repo: &Repo,
+    base: Option<&str>,
     (ours, our_name): (&str, &str),
     (theirs, their_name): (&str, &str),
     only: &[String],
 ) -> Result<(Vec<Value>, Vec<String>)> {
-    let merge = repo.git.merge(ours, theirs)?;
+    let merge = match base {
+        Some(base) => repo.merge_change(ours, theirs, base)?,
+        None => repo.git.merge(ours, theirs)?,
+    };
     if let Some(file) = only.iter().find(|f| !merge.conflicts.contains(f)) {
         return Err(
             Error::new("not_in_conflict", format!("{file} is not in conflict"))
@@ -144,7 +151,7 @@ pub fn versions(
         .map(|path| (path.clone(), [None, None, None]))
         .collect();
     if !versions.is_empty() {
-        for s in repo.git.conflict_stages(ours, theirs)? {
+        for s in repo.git.conflict_stages(base, ours, theirs)? {
             if let Some(slot) = versions.get_mut(&s.path)
                 && (1..=3).contains(&s.stage)
             {
@@ -328,7 +335,17 @@ pub fn resolve(repo: &Repo, ws: &Workspace, at: &str, files: &[String]) -> Resul
     let (head, _) = repo.autosave(ws)?;
     let base = &head.meta.base;
     let tip = repo.branch_tip(&ws.target)?;
-    if !repo.git.is_ancestor(base, &at)? || !repo.git.is_ancestor(&at, &tip)? {
+    let start = Start::now(repo, ws, &head)?;
+    // If the target was rewritten, it has only a part of what the base has.
+    let mut shared = match start.is_rewritten() {
+        true => repo.git.merge_bases(base, &tip)?,
+        false => vec![base.clone()],
+    };
+    let mut fits = repo.git.is_ancestor(&at, &tip)?;
+    while let Some(commit) = shared.pop().filter(|_| fits) {
+        fits = repo.git.is_ancestor(&commit, &at)?;
+    }
+    if !fits {
         return Err(Error::new(
             "wrong_target_commit",
             format!(
@@ -341,6 +358,7 @@ pub fn resolve(repo: &Repo, ws: &Workspace, at: &str, files: &[String]) -> Resul
         .with(json!({ "target_commit": tip })));
     }
 
+    let base = &start.from;
     let merge = repo.merge_change(&at, &head.tree, base)?;
     for file in files.iter().filter(|f| !merge.conflicts.contains(f)) {
         // Settling a conflict can make it vanish, for example by taking the
@@ -372,8 +390,7 @@ pub fn resolve(repo: &Repo, ws: &Workspace, at: &str, files: &[String]) -> Resul
     let stages = if merge.conflicts.is_empty() {
         Vec::new()
     } else {
-        repo.git
-            .conflict_stages(&at, &repo.as_change(&head.tree, base)?)?
+        repo.git.conflict_stages(Some(base), &at, &head.tree)?
     };
     let mut updates = Vec::new();
     for file in files {
@@ -409,8 +426,12 @@ pub fn resolve(repo: &Repo, ws: &Workspace, at: &str, files: &[String]) -> Resul
             repo.flag(ws)
         );
     }
+    text += &start.text();
     report(
-        json!({ "base": at, "head": new.id, "resolved": files, "behind": behind }),
+        json!({
+            "base": at, "head": new.id, "resolved": files, "behind": behind,
+            "rewritten": start.json(),
+        }),
         text,
     )
 }

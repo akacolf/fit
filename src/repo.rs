@@ -1278,7 +1278,8 @@ impl Repo {
         self.git.merge_trees(base, ours, theirs)
     }
 
-    /// Merge the change from `base` to `tree` into `tip`.
+    /// Merge the change from `base` to `tree` into `tip`, and nothing else that `base` has, should
+    /// `tip` not be based on it. See `rewritten` for what `base` is then.
     pub fn merge_change(&self, tip: &str, tree: &str, base: &str) -> Result<Merge> {
         if tip == base {
             return Ok(Merge {
@@ -1286,11 +1287,7 @@ impl Repo {
                 conflicts: Vec::new(),
             });
         }
-        // Normally the base is where the two parted, so that no commit has to be made up.
-        if self.git.is_ancestor(base, tip)? {
-            return self.git.merge_trees(base, tip, tree);
-        }
-        self.git.merge(tip, &self.as_change(tree, base)?)
+        self.git.merge_trees(base, tip, tree)
     }
 }
 

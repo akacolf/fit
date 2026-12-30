@@ -796,8 +796,10 @@ mod tests {
                         Git::at(at).pack_refs().unwrap();
                     }
                 });
+                // Git gives up after a second if others keep taking the lock.
+                let patient = ["-c", "core.packedRefsTimeout=60000"];
                 while busy() {
-                    git(at, &["pack-refs", "--all"]);
+                    git(at, &[&patient[..], &["pack-refs", "--all"]].concat());
                 }
             });
         });

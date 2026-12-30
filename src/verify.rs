@@ -101,7 +101,7 @@ pub fn run_logged(
         sys::start(&mut cmd)?
     };
     let start = Instant::now();
-    let mut pause = Duration::from_millis(5);
+    let ended = sys::ended(&child);
     let mut all_stopped = true;
     let (status, timed_out) = loop {
         if let Some(status) = child.try_wait()? {
@@ -111,19 +111,19 @@ pub fn run_logged(
             all_stopped = family.kill();
             // Not for longer: if it may not be killed, it ends whenever it wants to.
             let mut status = None;
-            soon(|| {
+            soon(PROMPT, || {
                 status = child.try_wait()?;
                 Ok(status.is_some())
             })?;
             break (status, true);
         }
-        std::thread::sleep(pause);
-        pause = (pause * 2).min(Duration::from_millis(100));
+        ended.wait(&child, limit.saturating_sub(start.elapsed()));
     };
     let output = tail(log)?;
-    let left_running =
-        timed_out && !(all_stopped && status.is_some() && soon(|| Ok(family.is_gone(log)?))?);
-    let quiet = !timed_out && family.is_gone(log)?;
+    let left_running = timed_out
+        && !(all_stopped && status.is_some() && soon(PROMPT, || Ok(family.is_gone(log)?))?);
+    // Helpers of build tools often end a moment after the command.
+    let quiet = !timed_out && soon(MOMENT, || Ok(family.is_gone(log)?))?;
     let failed = timed_out || !status.is_some_and(|s| s.success());
     if failed {
         forget_old(logs);
@@ -141,14 +141,20 @@ pub fn run_logged(
     })
 }
 
-/// Whether something becomes true. Killed processes take a moment to go.
-fn soon(mut check: impl FnMut() -> Result<bool>) -> Result<bool> {
+/// How long killed processes may take to go.
+const PROMPT: Duration = Duration::from_secs(2);
+
+/// How long to wait for what a command left behind, before its checkout is given up.
+const MOMENT: Duration = Duration::from_millis(100);
+
+/// Whether something becomes true within `limit`.
+fn soon(limit: Duration, mut check: impl FnMut() -> Result<bool>) -> Result<bool> {
     let start = Instant::now();
     loop {
         if check()? {
             return Ok(true);
         }
-        if start.elapsed() >= Duration::from_secs(2) {
+        if start.elapsed() >= limit {
             return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -176,4 +182,32 @@ fn tail(log: &Path) -> Result<String> {
     let mut bytes = Vec::new();
     file.take(TAIL).read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).trim_end().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_end_of_a_command_is_told_and_its_exit_code_is_left() {
+        let (mut child, _family) = sys::start(&mut sys::shell("exit 3")).unwrap();
+        let ended = sys::ended(&child);
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            ended.wait(&child, Duration::from_secs(600));
+        }
+        assert!(start.elapsed() < Duration::from_secs(300));
+        assert_eq!(code(child.wait().unwrap()), 3);
+        // It can be asked again, and comes back in time.
+        ended.wait(&child, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn waiting_for_a_command_has_a_limit() {
+        let (mut child, family) = sys::start(&mut sys::shell("sleep 600")).unwrap();
+        sys::ended(&child).wait(&child, Duration::from_millis(20));
+        assert!(child.try_wait().unwrap().is_none());
+        family.kill();
+        child.wait().unwrap();
+    }
 }

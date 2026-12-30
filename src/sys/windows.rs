@@ -39,7 +39,7 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
     GetExitCodeProcess, GetSystemTimes, OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION,
-    ResumeThread, THREAD_SUSPEND_RESUME,
+    ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
 };
 
 /// Programs that come with git set the first.
@@ -656,6 +656,24 @@ pub fn prepare(cmd: &mut Command) -> &mut Command {
 /// Let other programs go first when there is not enough for all.
 pub fn yielding(cmd: &mut Command) -> &mut Command {
     cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS)
+}
+
+/// Tells when a child has ended.
+pub struct Ended;
+
+pub fn ended(_: &Child) -> Ended {
+    Ended
+}
+
+impl Ended {
+    /// Return once it has ended, or after `limit`. This can also be earlier, so look again.
+    pub fn wait(&self, child: &Child, limit: Duration) {
+        // The largest number stands for no limit at all.
+        let ms =
+            u32::try_from(limit.as_millis() + 1).map_or(u32::MAX - 1, |ms| ms.min(u32::MAX - 1));
+        // SAFETY: the handle is open for as long as the child is there.
+        unsafe { WaitForSingleObject(child.as_raw_handle(), ms) };
+    }
 }
 
 /// A process and all that it started, which Windows calls a job. They are not ended with us,

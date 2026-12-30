@@ -97,9 +97,17 @@ trust the Linux columns more.
 **What this does not show:** the agents are scripts, both test suites are short and need no
 build or installed packages, and merge queues such as GitHub's, which can also test changes together, were not measured.
 
-**Where fit is slower:** a single agent, by 0.1 to 0.2 seconds here, because fit makes a clean
-checkout for the tests while the others test in the agent's own directory. Every failing change also
-costs extra runs, so the more changes fail, the smaller the gain.
+**Where fit is slower:** a single agent, in these tables by 0.1 to 0.2 seconds. Most of that was not
+the clean checkout for the tests: fit looked only ten times a second whether they were over. After
+0.17.5 it is told at once. On Linux, a landing then took 32 to 36 ms besides the tests, and git, which
+tests in the agent's own directory, 14 to 15 ms, whether the tests took 0, 0.3 or 1 second (medians of
+10 or 20 landings in [this run](https://github.com/akacolf/fit/actions/runs/52795034693), with `what` set
+to `profile` and `only` to `land`).
+
+Every failing change also costs extra runs, so the more changes fail, the smaller the gain. Testing in
+bigger groups after a culprit was tried and left out: a simulation of 19 waiting changes saved about half a
+run, and [five landings of 20 on each system](https://github.com/akacolf/fit/actions/runs/52795873804) showed
+no gain. If tests can run side by side, `--jobs 4` helps more.
 
 ## Everyday steps
 

@@ -1050,6 +1050,19 @@ impl Git {
     /// Only one line is wanted, so there is no need to blame the whole file: most
     /// commits leave the file alone, which its id tells without reading it.
     pub fn blame(&self, rev: Option<&str>, path: &str, line: usize) -> Result<Blame> {
+        let mut found = self.blame_all(rev, path, line..=line)?;
+        found
+            .pop()
+            .ok_or_else(|| Error::new("git_failed", "no line was asked for"))
+    }
+
+    /// `blame` for several lines, in their order. It goes back only once for all of them.
+    pub fn blame_all(
+        &self,
+        rev: Option<&str>,
+        path: &str,
+        lines: std::ops::RangeInclusive<usize>,
+    ) -> Result<Vec<Blame>> {
         self.with(|r| {
             let (mut commit, mut blob) = match rev {
                 Some(rev) => {
@@ -1066,17 +1079,28 @@ impl Git {
             };
             let id = blob.ok_or_else(|| Error::new("git_failed", format!("no file {path}")))?;
             let content = r.find_blob(id)?;
-            let mut lines = content.content().split_inclusive(|b| *b == b'\n');
-            let text_of = lines.nth(line - 1).ok_or_else(|| {
+            let mut found: Vec<Blame> = content
+                .content()
+                .split_inclusive(|b| *b == b'\n')
+                .zip(1..)
+                .filter(|(_, line)| lines.contains(line))
+                .map(|(text_of, line)| Blame {
+                    commit: String::new(),
+                    path: String::new(),
+                    line,
+                    text: text(text_of),
+                })
+                .collect();
+            if found.len() < lines.clone().count() {
                 let has = content.content().split_inclusive(|b| *b == b'\n').count();
-                Error::new("git_failed", format!("the file has only {has} lines"))
-            })?;
-            let mut found = Blame {
-                commit: String::new(),
-                path: path.to_string(),
-                line,
-                text: text(text_of),
-            };
+                return Err(Error::new(
+                    "git_failed",
+                    format!("the file has only {has} lines"),
+                ));
+            }
+            let mut path = path.to_string();
+            // Those whose commit is not known yet, by their place in `found`.
+            let mut open: Vec<usize> = (0..found.len()).collect();
             loop {
                 let before = match &commit {
                     // At the end of a shallow clone, the parent is not there.
@@ -1092,28 +1116,43 @@ impl Git {
                 let here = commit
                     .as_ref()
                     .map_or("0".repeat(40), |c| c.id().to_string());
+                let path_here = path.clone();
+                let ended = |found: &mut Blame| {
+                    found.commit.clone_from(&here);
+                    found.path.clone_from(&path_here);
+                };
                 let Some(before) = before else {
-                    found.commit = here;
+                    open.iter().for_each(|i| ended(&mut found[*i]));
                     return Ok(found);
                 };
-                let mut old = file_in(&before, &found.path)?;
+                let mut old = file_in(&before, &path)?;
                 if old.is_none()
                     && let Some(c) = &commit
-                    && let Some(name) = old_name(r, &before, c, &found.path)?
+                    && let Some(name) = old_name(r, &before, c, &path)?
                 {
                     old = file_in(&before, &name)?;
-                    found.path = name;
+                    path = name;
                 }
-                let moved = match (old, blob) {
-                    (Some(old), Some(new)) if old == new => Some(found.line),
-                    (Some(old), Some(new)) => line_before(r, old, new, found.line)?,
-                    _ => None,
-                };
-                let Some(line) = moved else {
-                    found.commit = here;
+                match (old, blob) {
+                    (Some(old), Some(new)) if old == new => {}
+                    (Some(old), Some(new)) => {
+                        let hunks = hunks(r, old, new)?;
+                        open.retain(|i| match line_before(&hunks, found[*i].line) {
+                            Some(line) => {
+                                found[*i].line = line;
+                                true
+                            }
+                            None => {
+                                ended(&mut found[*i]);
+                                false
+                            }
+                        });
+                    }
+                    _ => open.drain(..).for_each(|i| ended(&mut found[i])),
+                }
+                if open.is_empty() {
                     return Ok(found);
-                };
-                found.line = line;
+                }
                 blob = old;
                 commit = Some(before);
             }
@@ -1323,16 +1362,35 @@ fn old_name(r: &Repository, before: &Commit, after: &Commit, path: &str) -> Resu
         .and_then(|d| Some(names::shown(d.old_file().path_bytes()?))))
 }
 
-/// Where a line of `new` was in `old`, or `None` if it was not there.
-fn line_before(r: &Repository, old: Oid, new: Oid, line: usize) -> Result<Option<usize>> {
+/// A part of a file that changed.
+struct Hunk {
+    /// The first line that is new, or the one after those that went away.
+    first: usize,
+    old_lines: usize,
+    new_lines: usize,
+}
+
+/// Where a line was before these changes, or `None` if it was not there.
+fn line_before(hunks: &[Hunk], line: usize) -> Option<usize> {
+    let mut at = line;
+    for hunk in hunks.iter().take_while(|hunk| line >= hunk.first) {
+        if line < hunk.first + hunk.new_lines {
+            return None;
+        }
+        at = at + hunk.old_lines - hunk.new_lines;
+    }
+    Some(at)
+}
+
+/// What changed between two versions of a file, in the order of its lines.
+fn hunks(r: &Repository, old: Oid, new: Oid) -> Result<Vec<Hunk>> {
     let (old, new) = (r.find_blob(old)?, r.find_blob(new)?);
     let mut options = DiffOptions::new();
     options
         .context_lines(0)
         .indent_heuristic(true)
         .force_text(true);
-    let mut shift = 0i64;
-    let mut changed = false;
+    let mut all = Vec::new();
     r.diff_blobs(
         Some(&old),
         None,
@@ -1345,16 +1403,16 @@ fn line_before(r: &Repository, old: Oid, new: Oid, line: usize) -> Result<Option
             let (start, lines) = (hunk.new_start() as usize, hunk.new_lines() as usize);
             // Where only lines went away, the hunk starts at the line before.
             let first = if lines == 0 { start + 1 } else { start };
-            if line >= first + lines {
-                shift += i64::from(hunk.old_lines()) - i64::from(hunk.new_lines());
-            } else if line >= first {
-                changed = true;
-            }
+            all.push(Hunk {
+                first,
+                old_lines: hunk.old_lines() as usize,
+                new_lines: lines,
+            });
             true
         }),
         None,
     )?;
-    Ok((!changed).then(|| (line as i64 + shift) as usize))
+    Ok(all)
 }
 
 fn merge_options() -> MergeOptions {

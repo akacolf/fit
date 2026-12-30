@@ -59,8 +59,10 @@ pub fn why(repo: &Repo, cwd: &Path, spot: &str) -> Result<Report> {
     })?;
     let path = names::shown(&crate::sys::git_path(path));
 
+    let mut found = trace(repo, &path, first, last)?.into_iter();
     if !lines.contains('-') {
-        let Origin { text, facts, rows } = origin(repo, &path, first)?;
+        let (blame, trail) = found.next().ok_or_else(usage)?;
+        let Origin { text, facts, rows } = origin(repo, blame, trail)?;
         let mut all = json!({ "file": path, "line": first, "text": text });
         if let (Some(all), Value::Object(facts)) = (all.as_object_mut(), facts) {
             all.extend(facts);
@@ -70,8 +72,8 @@ pub fn why(repo: &Repo, cwd: &Path, spot: &str) -> Result<Report> {
 
     // Lines that came in together are explained together.
     let mut parts: Vec<(usize, Vec<String>, Value, String)> = Vec::new();
-    for line in first..=last {
-        let Origin { text, facts, rows } = origin(repo, &path, line)?;
+    for (line, (blame, trail)) in (first..=last).zip(found) {
+        let Origin { text, facts, rows } = origin(repo, blame, trail)?;
         match parts.last_mut() {
             Some((_, texts, same, _)) if *same == facts => texts.push(text),
             _ => parts.push((line, vec![text], facts, rows)),
@@ -107,8 +109,7 @@ struct Origin {
     rows: String,
 }
 
-fn origin(repo: &Repo, path: &str, line: usize) -> Result<Origin> {
-    let (found, trail) = trace(repo, path, line)?;
+fn origin(repo: &Repo, found: Blame, trail: Trail) -> Result<Origin> {
     let commit_message = match &trail.commit {
         Some(id) => repo
             .git
@@ -227,13 +228,8 @@ fn absent(repo: &Repo, cwd: &Path, file: &str) -> Result<Option<PathBuf>> {
     Ok(known.then_some(full))
 }
 
-fn trace(repo: &Repo, path: &str, line: usize) -> Result<(Blame, Trail)> {
-    let mut trail = Trail {
-        commit: None,
-        landing: None,
-        checkpoint: None,
-        end: None,
-    };
+/// Find out about these lines. The working tree is looked at once for all of them.
+fn trace(repo: &Repo, path: &str, first: usize, last: usize) -> Result<Vec<(Blame, Trail)>> {
     let current = repo.current()?;
     let start = match &current {
         Some(ws) => {
@@ -248,20 +244,44 @@ fn trace(repo: &Repo, path: &str, line: usize) -> Result<(Blame, Trail)> {
     };
     let here = Git::at(&repo.cwd_top);
     let rev = start.as_ref().map(|(rev, _, _)| rev.as_str());
-    let found = here.blame(rev, path, line).map_err(|e| {
+    let found = here.blame_all(rev, path, first..=last).map_err(|e| {
+        let lines = match first == last {
+            true => first.to_string(),
+            false => format!("{first}-{last}"),
+        };
         Error::new(
             "unknown_line",
-            format!("cannot trace {path}:{line}: {}", e.message),
+            format!("cannot trace {path}:{lines}: {}", e.message),
         )
     })?;
+    (first..)
+        .zip(found)
+        .map(|(line, found)| follow(repo, start.as_ref(), path, line, found))
+        .collect()
+}
 
-    let mine = match &start {
+/// Go on from the commit that a line is from. `start` is the workspace we are in: a commit
+/// with its files, their tree, and its newest checkpoint.
+fn follow(
+    repo: &Repo,
+    start: Option<&(String, String, Checkpoint)>,
+    path: &str,
+    line: usize,
+    found: Blame,
+) -> Result<(Blame, Trail)> {
+    let mut trail = Trail {
+        commit: None,
+        landing: None,
+        checkpoint: None,
+        end: None,
+    };
+    let mine = match start {
         Some((rev, _, _)) => found.commit == *rev,
         // Git's way to say "not committed yet".
         None => found.commit.bytes().all(|b| b == b'0'),
     };
     if mine {
-        if let Some((_, tree, head)) = &start {
+        if let Some((_, tree, head)) = start {
             let rev = repo.as_change(tree, &head.id)?;
             trail.checkpoint = through_checkpoints(repo, &rev, path, line)?;
             trail.end = Some(head.id.clone());

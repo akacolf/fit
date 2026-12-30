@@ -291,6 +291,185 @@ fn remotes_work_over_http() {
     s.try_all(&format!("{url}/hub.git"), &|_| {});
 }
 
+/// Commits of agents, which no server knows, and newer than all others.
+fn many_checkpoints(dir: &Path) {
+    let mut all = String::new();
+    for i in 0..300 {
+        all += &format!(
+            "commit refs/fit/ws/x\ncommitter T <t@example.com> {} +0000\ndata 2\nc\n",
+            4_000_000_000u64 + i
+        );
+        if i == 0 {
+            all += "from refs/heads/main^0\n";
+        }
+        all += &format!("M 100644 inline c\ndata 4\n{i:03}\n\n");
+    }
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(all.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+/// The objects in the newest pack.
+fn received(dir: &Path) -> usize {
+    let packs = fs::read_dir(dir.join(".git/objects/pack")).unwrap();
+    let packs = packs.map(|p| p.unwrap().path());
+    let newest = packs
+        .filter(|p| p.extension().is_some_and(|e| e == "idx"))
+        .max_by_key(|p| p.metadata().unwrap().modified().unwrap())
+        .unwrap();
+    let shown = git(dir, &["verify-pack", "-v", newest.to_str().unwrap()]);
+    let object = |line: &&str| line.len() > 41 && line.as_bytes()[40] == b' ';
+    shown.lines().filter(object).count()
+}
+
+#[test]
+fn only_what_is_new_is_asked_for_and_only_once() {
+    let s = Site::new();
+    let work = s.home.join("work");
+    // A big file that changes a little comes as a difference to what is here.
+    let mut text: String = (0..5000).map(|i| format!("line {}\n", i * 7919)).collect();
+    fs::write(work.join("big.txt"), &text).unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-qm", "big"]);
+    let hub = s.hub();
+    git(&work, &["push", "-q", hub.to_str().unwrap(), "main"]);
+    let (url, seen) = serve(s.home.clone(), false);
+    let url = format!("{url}/hub.git");
+    let ok = |dir: &Path, args: &[&str]| {
+        let before = seen.lock().unwrap().len();
+        let out = s.command(dir, args).output().unwrap();
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["ok"], true, "fit {args:?}: {json}");
+        let asked = seen.lock().unwrap()[before..].to_vec();
+        (json, asked)
+    };
+    ok(&s.home, &["clone", &url, "ours"]);
+    git(&s.home, &["clone", "-q", &url, "theirs"]);
+    let (ours, theirs) = (s.home.join("ours"), s.home.join("theirs"));
+    many_checkpoints(&ours);
+
+    text += "one more\n";
+    fs::write(work.join("big.txt"), &text).unwrap();
+    git(&work, &["commit", "-qam", "more"]);
+    git(&work, &["tag", "light"]);
+    git(&work, &["tag", "-a", "-m", "v1", "v1"]);
+    git(&work, &["branch", "topic", "HEAD~2"]);
+    git(&work, &["push", "-q", "--all", hub.to_str().unwrap()]);
+    git(&work, &["push", "-q", "--tags", hub.to_str().unwrap()]);
+    let (_, asked) = ok(&ours, &["fetch"]);
+    assert_eq!(
+        asked,
+        ["GET /hub.git/info/refs ", "POST /hub.git/git-upload-pack "]
+    );
+    // A commit, its tree, the file, the tag, and at most what the file is made from.
+    assert!(received(&ours) <= 5, "{}", received(&ours));
+    git(&ours, &["fsck", "--strict"]);
+    git(&theirs, &["fetch", "-q"]);
+    let refs = |dir: &Path| {
+        let places = ["refs/remotes", "refs/tags", "refs/heads"];
+        git(dir, &[&["for-each-ref"], &places[..]].concat())
+    };
+    assert_eq!(refs(&ours), refs(&theirs));
+
+    // Nothing new needs no more than the list, in both directions.
+    let (_, asked) = ok(&ours, &["fetch"]);
+    assert_eq!(asked, ["GET /hub.git/info/refs "]);
+    ok(&ours, &["pull"]);
+    let (json, asked) = ok(&ours, &["push"]);
+    assert_eq!(json["pushed"], false);
+    assert_eq!(asked, ["GET /hub.git/info/refs "]);
+
+    // The branch was written anew there, so that its newest commit here is not in it.
+    git(&work, &["checkout", "-q", "topic"]);
+    fs::write(work.join("n.txt"), "other").unwrap();
+    git(&work, &["commit", "-qam", "other"]);
+    git(&work, &["push", "-qf", hub.to_str().unwrap(), "topic:main"]);
+    ok(&ours, &["fetch"]);
+    git(&theirs, &["fetch", "-q"]);
+    assert_eq!(
+        refs(&ours).replace("refs/heads", ""),
+        refs(&theirs).replace("refs/heads", "")
+    );
+}
+
+#[test]
+fn a_clone_on_the_same_computer_takes_the_packs() {
+    let s = Site::new();
+    let work = s.home.join("work");
+    git(&work, &["gc", "-q"]);
+    fs::write(work.join("loose.txt"), "loose").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-qm", "loose"]);
+    git(&work, &["tag", "-a", "-m", "v1", "v1"]);
+    let clone = |to: &str| {
+        let trace = s.home.join(format!("trace-{to}"));
+        let mut cmd = s.command(&s.home, &["clone", "work", to]);
+        let out = cmd.env("FIT_TRACE", &trace).output().unwrap();
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let quick = fs::read_to_string(trace).is_ok_and(|t| t.contains("took the packs"));
+        (json, quick)
+    };
+    let same = |to: &str| {
+        let new = s.home.join(to);
+        git(&new, &["fsck", "--strict"]);
+        for name in ["HEAD", "v1", "HEAD~3"] {
+            assert_eq!(
+                git(&new, &["rev-parse", name]),
+                git(&work, &["rev-parse", name])
+            );
+        }
+        assert_eq!(git(&new, &["status", "--porcelain"]), "");
+    };
+    let (json, quick) = clone("one");
+    assert!(json["ok"] == true && quick, "{json}");
+    same("one");
+
+    // What agents did stays where it is.
+    many_checkpoints(&work);
+    let secret = git(&work, &["rev-parse", "refs/fit/ws/x"]);
+    let (json, quick) = clone("two");
+    assert!(json["ok"] == true && !quick, "{json}");
+    same("two");
+    let known = Command::new("git")
+        .arg("-C")
+        .arg(s.home.join("two"))
+        .args(["cat-file", "-e", &secret])
+        .output();
+    assert!(!known.unwrap().status.success());
+    git(&work, &["update-ref", "-d", "refs/fit/ws/x"]);
+
+    // An object that is missing there is noticed, although nothing here needs it yet.
+    let old = git(&work, &["rev-parse", "HEAD~1^{tree}"]);
+    git(&work, &["gc", "-q", "--prune=now"]);
+    let pack = fs::read_dir(work.join(".git/objects/pack")).unwrap();
+    let packs: Vec<_> = pack.map(|p| p.unwrap().path()).collect();
+    for path in packs {
+        let moved = s.home.join(path.file_name().unwrap());
+        fs::rename(&path, &moved).unwrap();
+        if moved.extension().is_some_and(|e| e == "pack") {
+            let input = fs::File::open(&moved).unwrap();
+            let mut unpack = Command::new("git");
+            unpack.arg("-C").arg(&work).args(["unpack-objects", "-q"]);
+            assert!(unpack.stdin(input).status().unwrap().success());
+        }
+    }
+    let (json, quick) = clone("three");
+    assert!(json["ok"] == true && quick, "{json}");
+    same("three");
+    fs::remove_file(work.join(".git/objects").join(&old[..2]).join(&old[2..])).unwrap();
+    let (json, _) = clone("four");
+    assert_eq!(json["ok"], false, "{json}");
+    assert!(!s.home.join("four").exists());
+}
+
 #[test]
 fn passwords_come_from_helpers_and_stay_secret() {
     let s = Site::new();

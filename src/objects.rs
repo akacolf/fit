@@ -125,6 +125,13 @@ impl Objects {
         }
     }
 
+    /// Whether the object is there. Its content is not looked at.
+    pub fn has(&self, id: Oid) -> bool {
+        let hex = id.to_string();
+        let loose = |dir: &PathBuf| dir.join(&hex[..2]).join(&hex[2..]).is_file();
+        matches!(self.in_packs(id), Ok(Some(_))) || self.dirs.iter().any(loose)
+    }
+
     /// Whether the content is not damaged. libgit2 also looks for contents that were made to
     /// have the id of another, which takes several times as long. It does so when objects come
     /// in, and what is here already only has to be what came in.

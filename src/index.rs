@@ -903,6 +903,61 @@ mod tests {
         }
     }
 
+    /// What git finds changed when it goes by this index and reads every file again, as it does
+    /// with those that are as new as the index. Most builds of it compare whole seconds. By then
+    /// other rules may hold for line endings, so only the index of libgit2 tells what is right.
+    #[cfg(unix)]
+    fn judged(dir: &Path, index: &Path) -> String {
+        let old = index.with_extension("old");
+        fs::copy(index, &old).unwrap();
+        let file = fs::File::options().write(true).open(&old).unwrap();
+        let long_ago = std::time::Duration::from_secs(1_000_000_000);
+        file.set_modified(std::time::UNIX_EPOCH + long_ago).unwrap();
+        let mut command = Command::new("git");
+        command.arg("-C").arg(dir).arg("diff-files");
+        let out = command.env("GIT_INDEX_FILE", &old).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim_end().into()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_rules_for_line_endings_count_as_with_libgit2() {
+        let tmp = sample();
+        let dir = tmp.path();
+        fs::write(dir.join("a"), "70\r\n").unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["write-tree"]);
+        let side = tempfile::tempdir().unwrap();
+        let (own, slow) = (side.path().join("own"), side.path().join("slow"));
+        fs::copy(dir.join(".git/index"), &own).unwrap();
+        fs::copy(&own, &slow).unwrap();
+        assert_eq!(judged(dir, &own), "");
+        fs::write(dir.join(".gitattributes"), "a text eol=crlf\n").unwrap();
+
+        let guard = fs::File::create(side.path().join("lock")).unwrap();
+        let repo = Git::at(dir).with_index(slow.clone(), guard).unwrap();
+        let repo = repo.open().unwrap();
+        files::add_all(&repo).unwrap();
+        let mut index = repo.index().unwrap();
+        let expected = index.write_tree_to(&repo).unwrap();
+        index.write().unwrap();
+
+        let repo = Repository::open(dir).unwrap();
+        store::use_index(&repo, &mut Index::new().unwrap()).unwrap();
+        let index = IndexFile::read(&own, ObjectFormat::Sha1).unwrap();
+        let found = Differing {
+            new: vec![b".gitattributes".to_vec()],
+            ..Differing::default()
+        };
+        let (tree, edits) = index.take_in(&repo, dir, &found).unwrap().unwrap();
+        index.write(&edits, &own).unwrap();
+        assert_eq!(tree, expected);
+        let ours = judged(dir, &own);
+        assert!(ours.ends_with(" M\ta"), "{ours}");
+        assert_eq!(ours, judged(dir, &slow));
+    }
+
     /// Files come and go in all ways, under all kinds of rules. What is found without libgit2 is
     /// what it finds when it looks everywhere, and git takes the index and the trees.
     #[cfg(unix)]
@@ -1080,8 +1135,8 @@ mod tests {
                     let tree = [&["diff-tree", "-r"], &names[..], &[tree.as_str()]].concat();
                     assert_eq!(staged, git(dir, &tree), "round {round}");
                     assert_eq!(
-                        with_index(&own, &["diff-files"]),
-                        "",
+                        judged(dir, &own),
+                        judged(dir, &slow),
                         "round {round}: {done:?}"
                     );
                 }

@@ -4675,6 +4675,7 @@ fn quick_looks_find_what_git_finds() {
     let noted = fs::read_to_string(&trace).unwrap();
     assert!(noted.contains("noted edits"), "{noted}");
     // Files that come, move and go need no other way than edits.
+    fs::create_dir_all(ws.join("d0/new")).unwrap();
     write(&ws, "d0/new/one", "one\n");
     write(&ws, "d0/new/two", "two\n");
     fit(&ws, &["checkpoint"]);

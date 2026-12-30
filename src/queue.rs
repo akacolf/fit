@@ -8,7 +8,7 @@
 //!
 //! A batch is merged into one candidate and tested once, in a checkout of its
 //! own. If that fails, the first half is tried, and so on, which singles out the
-//! bad change in a few runs and lands the others. With `jobs`, several beginnings
+//! bad change in a few runs. Then all that are left are tried together again. With `jobs`, several beginnings
 //! of the batch are tried at once, each in a checkout of its own.
 //!
 //! A request file stays locked while its process lives, so requests of killed
@@ -258,6 +258,8 @@ fn serve(repo: &Repo, target: &str) -> Result<()> {
         request,
         known: HashMap::new(),
         failed: false,
+        decided: 0,
+        refused: 0,
     };
     round.settle(batch)
 }
@@ -286,6 +288,9 @@ struct Round<'a> {
     known: HashMap<String, Tested>,
     /// Something failed, so more may.
     failed: bool,
+    /// How many were landed or refused after tests, and how many of them were refused.
+    decided: usize,
+    refused: usize,
 }
 
 /// Why the tests did not pass, if they did not.
@@ -309,26 +314,32 @@ impl Round<'_> {
     /// Land or refuse every request in `list`.
     fn settle(&mut self, mut list: Vec<Waiting>) -> Result<()> {
         let mut outdated = 0;
-        while outdated < ATTEMPTS {
+        // How many of them, from the first, are known to fail together.
+        let mut suspects = None;
+        loop {
             list.retain(|w| !w.answered());
             if list.is_empty() {
                 return Ok(());
             }
+            let size = suspects.take().unwrap_or_else(|| self.promising());
+            let untouched = list.split_off(size.min(list.len()));
             let tip = self.repo.branch_tip(&self.request.ws.target)?;
-            let (mut chosen, mut later) = self.combine(&tip, list)?;
+            let (mut chosen, later) = self.combine(&tip, list)?;
             if chosen.is_empty() {
-                return Ok(()); // each was answered without a test
+                list = untouched; // each was answered without a test
+                continue;
             }
 
             // How many of them, from the first, pass together, and with how many they fail.
             let (passed, failing) = self.search(&tip, &chosen)?;
+            let alone = chosen.len() == 1;
             let mut rest = chosen.split_off(passed);
             if let Some(last) = chosen.last() {
                 let failed_before = self.known.get(&last.tree).map_or(0, |t| t.failures);
                 match self.advance(&tip, &chosen, failed_before)? {
                     Advance::Done(commits) => {
-                        outdated = 0;
                         let batch = chosen.len();
+                        self.decided += batch;
                         for (c, commit) in chosen.into_iter().zip(commits) {
                             c.waiting.reply(&Answer::Landed {
                                 commit,
@@ -342,7 +353,15 @@ impl Round<'_> {
                         outdated += 1;
                         list = requests(chosen);
                         list.extend(requests(rest));
-                        list.append(&mut later);
+                        list.extend(later);
+                        if outdated == ATTEMPTS {
+                            self.give_up(&list)?;
+                            list.clear();
+                            outdated = 0;
+                        } else {
+                            suspects = Some(list.len());
+                        }
+                        list.extend(untouched);
                         continue;
                     }
                     Advance::Blocked(e) if passed == 1 => {
@@ -354,7 +373,7 @@ impl Round<'_> {
                         self.settle(requests(second))?;
                     }
                 }
-            } else if failing == 1 {
+            } else if alone {
                 // On its own, on top of the real target: this one is to blame.
                 let first = rest.remove(0);
                 let verdict = self.known.get(&first.tree).map(|t| t.verdict.clone());
@@ -362,17 +381,33 @@ impl Round<'_> {
                     return Err(Error::new("io", "the result of a test disappeared"));
                 };
                 first.waiting.reply(&Answer::refuse(e))?;
-                list = requests(rest);
-                list.append(&mut later);
-                continue;
+                self.decided += 1;
+                self.refused += 1;
             }
-            // Those up to the failure are few, and what comes after may be fine.
-            let after = rest.split_off(failing - passed);
-            self.settle(requests(rest))?;
-            list = requests(after);
-            list.append(&mut later);
+            outdated = 0;
+            // Look for the culprit among those up to the failure. Once it is refused, the
+            // others there are no more likely to fail than those that come after.
+            suspects = Some(failing - passed).filter(|_| !rest.is_empty());
+            list = requests(rest);
+            // They are older than those not looked at yet.
+            list.extend(later);
+            list.extend(untouched);
         }
-        for w in list.iter().filter(|w| !w.answered()) {
+    }
+
+    /// How many to test together if nothing is known about them: at first all, as mostly none
+    /// is bad, and later as many as had one bad change among them so far. The 5 stands for
+    /// good ones seen before, as one culprit alone says little about the others. This is meant
+    /// for few culprits: if about half of a small batch is bad, it takes a run more than halving.
+    fn promising(&self) -> usize {
+        match self.refused {
+            0 => usize::MAX,
+            n => ((self.decided + 5) / n).max(1),
+        }
+    }
+
+    fn give_up(&self, list: &[Waiting]) -> Result<()> {
+        for w in list {
             w.reply(&Answer::refuse(Error::new(
                 "target_busy",
                 format!(

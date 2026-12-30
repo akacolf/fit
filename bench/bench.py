@@ -1239,7 +1239,7 @@ def summary_agents(files):
         for (agents, _), runs in sorted(ways.items()):
             def of(key):
                 values = [r[key] for r in runs if r[key] is not None]
-                return f"{statistics.median(values):g} ({min(values):g}-{max(values):g})" if values else "-"
+                return f"{round(statistics.median(values), 2):g} ({min(values):g}-{max(values):g})" if values else "-"
 
             total = lambda key: sum(r[key] for r in runs)
             rows.append([

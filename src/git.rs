@@ -766,7 +766,7 @@ impl Git {
                 }
                 Some(item) if parts.peek().is_none() && !item.is_dir() => {
                     // A submodule is none.
-                    return Ok(Some(item.id).filter(|_| item.mode & KIND != 0o160000));
+                    return Ok((item.mode & KIND != 0o160000).then_some(item.id));
                 }
                 _ => return Ok(None),
             }

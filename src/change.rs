@@ -62,7 +62,7 @@ pub fn transfer(
             Ok(tree) => tree,
             Err(open) => {
                 let (mut files, _) =
-                    versions(repo, (&ours, WORKSPACE), (&theirs, INCOMING), &open)?;
+                    versions(repo, None, (&ours, WORKSPACE), (&theirs, INCOMING), &open)?;
                 let omitted = limit::versions(&mut files, [WORKSPACE, INCOMING]);
                 let mut details = json!({ "commit": id, "files": open, "versions": files });
                 limit::note(

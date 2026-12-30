@@ -453,6 +453,16 @@ fit reset <commit>                    # and forward again
 
 - `reset` saves your files first and leaves edits alone. If one is in the way, it stops
   and changes nothing. Workspaces stay as they are.
+- If a branch lost commits, by `reset` or because a remote was force-pushed and you followed, they
+  do not come back with the next landing: `sync` and `land` only take what a workspace changed
+  since its base. They say which commits are gone, in JSON in `rewritten`, which is `null` if none
+  are. If two edits of the same lines meet there, `conflicts` and `resolve` work as always.
+- Commits that landed from the same workspace are the exception. They are its own work, so they
+  stay in it and land again (`"kept": true`). So you can amend what you landed: `fit reset main~1`,
+  edit in the workspace, then `fit land` once more. If you do not want them back, take their files
+  out with `fit sync`, then `fit restore <files>`.
+- To follow a force push: `fit fetch`, then `fit reset origin/main`. `fit pull` would merge both
+  sides and keep what the others dropped.
 - `gc` runs by itself after a landing when there are many loose objects, at the limit of
   git's setting `gc.auto`. It never deletes a commit, so what `moves` and `log --all` show
   can be brought back. Git's own `git gc` does delete old commits that nothing refers to.

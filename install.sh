@@ -50,7 +50,7 @@ find_target() {
     case "$arch" in
         x86_64 | amd64) arch=x86_64 ;;
         arm64 | aarch64) arch=aarch64 ;;
-        *) fail "there is no binary for $os on $arch; build it with: cargo install --git $repo" ;;
+        *) fail "there is no binary for $os on $arch; build it with: cargo install --locked fit-vcs" ;;
     esac
     target="$arch-$suffix"
 }
@@ -136,7 +136,7 @@ main() {
     cp "$tmp/$name/fit" "$staged"
     chmod 755 "$staged"
     "$staged" --version >/dev/null ||
-        fail "the binary does not run on this system; build it with: cargo install --git $repo"
+        fail "the binary does not run on this system; build it with: cargo install --locked fit-vcs"
     mv -f "$staged" "$dir/fit"
     staged=
 

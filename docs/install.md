@@ -60,7 +60,7 @@ New sessions know it by themselves: see [For agents](agents.md#for-agents).
 | Scoop, on Windows | `scoop install https://github.com/akacolf/fit/releases/latest/download/fit.json` | `scoop update fit` |
 | Debian, Ubuntu | download the `.deb` for your computer, then `sudo apt install ./fit-vcs_*.deb` | the same again |
 | Fedora, RHEL | `sudo dnf install <address of the .rpm>` | the same again |
-| cargo, with Rust 1.89 or newer and a C compiler | `cargo install --git https://github.com/akacolf/fit` | see `fit update` |
+| cargo, with Rust 1.89 or newer and a C compiler | `cargo install --locked fit-vcs` | see `fit update` |
 
 The packages, and binaries to download, are on the
 [releases page](https://github.com/akacolf/fit/releases). The Linux binaries for `musl` run on every

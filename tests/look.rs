@@ -226,3 +226,48 @@ fn what_changes_something_stops_before_it_begins() {
     }
     assert_eq!(contents(place.tmp.path()), before);
 }
+
+/// Lines from many commits, some moved, some in a file that was renamed.
+#[test]
+fn several_lines_are_explained_as_each_of_them_is() {
+    let place = Place::new();
+    let repo = place.repo();
+    let write = |name: &str, lines: &[String]| fs::write(repo.join(name), lines.concat()).unwrap();
+    let mut lines: Vec<String> = (0..12).map(|i| format!("{i}\n")).collect();
+    write("old.txt", &lines);
+    place.ok(&repo, "commit -m start");
+    for i in 0..8 {
+        let at = (i * 5) % lines.len();
+        match i % 4 {
+            0 => lines.insert(at, format!("new {i}\nand {i}\n")),
+            1 => lines[at] = format!("changed {i}\n"),
+            2 => drop(lines.remove(at)),
+            _ => lines.push(format!("last {i}\n")),
+        }
+        let name = if i < 4 { "old.txt" } else { "new.txt" };
+        write(name, &lines);
+        if i == 4 {
+            fs::remove_file(repo.join("old.txt")).unwrap();
+        }
+        place.ok(&repo, &format!("commit -m {i}"));
+    }
+    lines.insert(3, "not saved\n".into());
+    write("new.txt", &lines);
+
+    let count = lines.concat().lines().count();
+    let all = place.ok(&repo, &format!("why new.txt:1-{count}"));
+    let ranges = all["ranges"].as_array().unwrap();
+    assert!(ranges.len() > 5, "{all}");
+    for range in ranges {
+        let from = range["from"].as_u64().unwrap();
+        for (text, line) in range["lines"].as_array().unwrap().iter().zip(from..) {
+            let one = place.ok(&repo, &format!("why new.txt:{line}"));
+            assert_eq!(one["text"], *text);
+            for fact in ["status", "commit", "commit_message", "workspace", "agent"] {
+                assert_eq!(one[fact], range[fact], "{fact} of line {line}");
+            }
+        }
+    }
+    let error = place.run(&repo, &format!("why new.txt:2-{}", count + 1));
+    assert_eq!(error["error"]["code"], "unknown_line");
+}

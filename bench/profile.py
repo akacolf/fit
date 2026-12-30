@@ -16,7 +16,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from bench import ROOT, FitVerify, GitLock, Setup, big_repo, run
+from bench import ROOT, FitVerify, GitLock, Setup, big_repo, git, run
 
 COMMANDS = [["--version"], ["history", "--limit", "20"], ["files"], ["status"], ["diff"],
             ["grep", "value 77$"]]
@@ -71,6 +71,93 @@ def making(home, repo, fit, data, rounds=9):
     print("\n".join(l[:170] for l in waits.stderr.splitlines() if "/p" not in l), flush=True)
     for name in ("perf", "traced", "waits"):
         shutil.rmtree(home / "proj.fit" / name)
+
+
+def with_branches(home, repo):
+    """Two branches with 50 files that differ, and a file that many commits changed."""
+    commits, parent, lines = [], "refs/heads/main^0", [f"line {n}" for n in range(200)]
+    for k in range(1000):
+        path, text = "p0/m0/0.txt", f"change {k}\n"
+        if k % 5 == 0:
+            lines[k // 5] = f"line {k // 5}, change {k}"
+            path, text = "p0/m0/story.txt", "\n".join(lines) + "\n"
+        commits.append(("main", f"change {k}", {path: text}))
+    for side in ("left", "right"):
+        texts = {f"p{i // 5000}/m{i // 100 % 50}/{i}.txt": f"{side} side\n" + f"value {i}\n" * 170
+                 for i in range(3, 10000, 200)}
+        commits.append((side, side, texts))
+    out = []
+    for n, (branch, message, texts) in enumerate(commits):
+        out.append(f"commit refs/heads/{branch}\nmark :{n + 1}\n"
+                   f"committer Bench <bench@example.com> {1000 + n} +0000\n"
+                   f"data {len(message)}\n{message}\nfrom {parent}\n")
+        out += [f"M 100644 inline {path}\ndata {len(text)}\n{text}\n" for path, text in texts.items()]
+        parent = f":{min(n + 1, 1000)}"
+    run(repo, "git", "checkout", "-q", "--detach")
+    subprocess.run(["git", "fast-import", "--quiet"], cwd=repo, input="".join(out).encode(), check=True)
+    run(repo, "git", "checkout", "-q", "main")
+    git(home, "clone", "-q", "--bare", repo, "hub.git")
+    git(home / "hub.git", "repack", "-adq")
+
+
+def other_steps(home, fit, data, only, runs=20):
+    """What is done with other branches and other repositories, compared with git."""
+    hub = home / "hub.git"
+    steps = {
+        "clone": ([fit, "clone", hub, "{to}"], ["git", "clone", "-q", hub, "{to}"]),
+        "switch": ([fit, "switch", "{side}"], ["git", "switch", "-q", "{side}"]),
+        "why": ([fit, "why", "p0/m0/story.txt:60"], ["git", "blame", "-L60,60", "p0/m0/story.txt"]),
+        "compare": ([fit, "diff", "--all", "left", "right"], ["git", "diff", "left", "right"]),
+    }
+    trees = {"fit": home / "hub-fit", "git": home / "hub-git"}
+    for tree in trees.values():
+        git(home, "clone", "-q", hub, tree)
+        for side in ("left", "right"):
+            git(tree, "branch", "-q", side, f"origin/{side}")
+    count = 0
+
+    def line(command, tool):
+        nonlocal count
+        count += 1
+        to, side = home / f"new-{count}", ("left", "right")[count // 2 % 2]
+        return [str(a).format(to=to, side=side) for a in command], home if "{to}" in command else trees[tool]
+
+    for name, (ours, theirs) in steps.items():
+        if only and name not in only:
+            continue
+        print(f"\n==== {name}", flush=True)
+        took = {"fit": [], "git": []}
+        for i in range(runs + 1):
+            for tool, command in (("fit", ours), ("git", theirs)):
+                args, cwd = line(command, tool)
+                start = time.monotonic()
+                subprocess.run(args, cwd=cwd, stdout=subprocess.DEVNULL, check=True)
+                took[tool].append(time.monotonic() - start)
+                if name == "clone":
+                    shutil.rmtree(args[-1])
+        for tool, all_of in took.items():
+            print(f"{name}, {tool}: {statistics.median(all_of[1:]) * 1000:.1f} ms", flush=True)
+        # One recording of several runs, as each is short.
+        script, cwd = "", None
+        for _ in range(4 if name == "clone" else 20):
+            args, cwd = line(ours, "fit")
+            count += 1  # the other side next time
+            script += " ".join(map(str, args)) + " >/dev/null\n"
+        subprocess.run(["perf", "record", "-q", "-F", "9999", "-g", "-o", data, "sh", "-c", script],
+                       cwd=cwd, check=True, stderr=subprocess.DEVNULL)
+        hottest(data, 60)
+        for tool, command in (("fit", ours), ("git", theirs)):
+            args, cwd = line(command, tool)
+            calls = subprocess.run(["strace", "-f", "-c", "-U", "calls,name", *args], cwd=cwd,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            print(f"-- calls of {tool}\n" + "\n".join(calls.stderr.splitlines()[:18]), flush=True)
+        args, cwd = line(ours, "fit")
+        waits = subprocess.run(["strace", "-f", "-r", "-T", "-e", "trace=fsync,fdatasync,rename", *args],
+                               cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        print("\n".join(l[:170] for l in waits.stderr.splitlines()), flush=True)
+
+
+OTHER = ["clone", "switch", "why", "compare"]
 
 
 def landing(fit, rounds=20):
@@ -163,6 +250,9 @@ def main():
             calls = subprocess.run(["strace", "-f", "-c", "-U", "calls,name", fit, *command], cwd=ws,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
             print("\n".join(calls.stderr.splitlines()[:16]), flush=True)
+        if not opts.only or set(opts.only) & set(OTHER):
+            with_branches(home, repo)
+            other_steps(home, fit, data, opts.only)
     finally:
         shutil.rmtree(home, ignore_errors=True)
 

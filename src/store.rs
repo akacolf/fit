@@ -10,7 +10,7 @@ pub use libgit2_sys as raw;
 // Objects and refs.
 pub use git2::{
     Binding, BranchType, Commit, ObjectFormat, ObjectType, Oid, Repository, RepositoryInitOptions,
-    RepositoryOpenFlags, ResetType, Revwalk, Signature, Sort, Tree, TreeEntry,
+    RepositoryOpenFlags, ResetType, Revwalk, Signature, Sort, Tree,
 };
 
 // The index and the working tree.
@@ -19,7 +19,7 @@ pub use git2::{Index, IndexEntry, IndexTime, Status, StatusOptions, StatusShow};
 // Comparing and merging.
 pub use git2::{
     Delta, Diff, DiffFile, DiffFindOptions, DiffFormat, DiffOptions, DiffStatsFormat,
-    MergeFileInput, MergeFileOptions, MergeOptions, merge_file,
+    MergeFileInput, MergeFileOptions, MergeOptions, Patch, merge_file,
 };
 
 // Settings and errors.

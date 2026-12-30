@@ -769,7 +769,10 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
     // What a workspace did itself can be more than what differs from its base.
     let ends = (own.as_deref().unwrap_or(&base), new.as_str());
     git.with(files::spare_index)?;
-    let files = git.compare(ends.0, ends.1, &args.paths, false, letters)?;
+    let files = match args.paths.is_empty() {
+        true => git.changes(ends.0, ends.1)?,
+        false => git.compare(ends.0, ends.1, &args.paths, false, letters)?,
+    };
     let files = names_of(files);
     let mut facts = json!({ "base": base, "files": &files });
     if !notes.is_empty() {

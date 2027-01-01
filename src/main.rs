@@ -162,6 +162,7 @@ struct EvolveArgs {
 
 #[derive(Args)]
 struct StartArgs {
+    /// Name of the branch, such as `fix/login`; its workspace is then `fix-login`
     name: String,
     /// Where the branch starts [default: the branch you are on or land on]
     #[arg(long, value_name = "COMMIT")]
@@ -183,6 +184,7 @@ struct StartArgs {
 
 #[derive(Args)]
 struct SpawnArgs {
+    /// Name of the workspace; slashes become dashes
     name: String,
     /// Branch to start from and land on [default: current branch]
     #[arg(long)]

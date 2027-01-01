@@ -536,7 +536,7 @@ impl Repo {
     /// The named workspace, or the one we are standing in.
     pub fn select(&self, name: Option<&str>, outside: Outside) -> Result<Workspace> {
         match name {
-            Some(n) => match self.find(n)? {
+            Some(n) => match self.find(&workspace_name(n)?)? {
                 Some(ws) => Ok(ws),
                 None => {
                     let names = self.names()?;
@@ -1360,6 +1360,17 @@ pub fn read_state<T: serde::de::DeserializeOwned>(
     })
 }
 
+/// What the workspace is called that someone gives the name of a branch, such as `fix/login`:
+/// `fix-login`. Its name is also that of files, a ref and a directory, so it has no slashes.
+/// Not for what can be a path or a commit as well.
+pub fn workspace_name(given: &str) -> Result<String> {
+    let name = given.replace('/', "-");
+    if given.split('/').any(str::is_empty) || validate_name(&name).is_err() {
+        return Err(invalid_name(given));
+    }
+    Ok(name)
+}
+
 pub fn validate_name(name: &str) -> Result<()> {
     let ok = name.len() <= 64
         && name.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -1369,12 +1380,12 @@ pub fn validate_name(name: &str) -> Result<()> {
         && !name.contains("..")
         && !name.ends_with('.')
         && !name.ends_with(".lock");
-    if ok {
-        Ok(())
-    } else {
-        Err(Error::new(
-            "invalid_name",
-            format!("'{name}' is not a valid name: use letters, digits, '-', '_' and '.'"),
-        ))
-    }
+    if ok { Ok(()) } else { Err(invalid_name(name)) }
+}
+
+fn invalid_name(name: &str) -> Error {
+    let why = format!(
+        "'{name}' is not a valid name: use at most 64 letters, digits, '-', '_', '.' and '/'"
+    );
+    Error::new("invalid_name", why)
 }

@@ -21,7 +21,7 @@ fit drop                              # remove the workspace, keep its history
 
 | Command | What it does |
 | --- | --- |
-| `start <name>` | Create a branch, and a workspace of the same name that lands on it. |
+| `start <name>` | Create a branch, and a workspace of the same name that lands on it. For the branch `fix/login`, the workspace is `fix-login`. |
 | `spawn <name>` | Create an isolated workspace. `--from <checkpoint>` forks existing work, `--only <dir>` leaves out the rest of a big repository. |
 | `list` | Show workspaces, what they changed and how far behind they are. |
 | `checkpoint` | Save all files, including untracked ones, with optional agent, model, prompt and test result. |

@@ -498,15 +498,23 @@ impl Git {
     fn delete_with(
         &self,
         (name, old): (&str, &str),
-        delete: impl FnMut() -> std::result::Result<(), store::Error>,
+        mut delete: impl FnMut() -> std::result::Result<(), store::Error>,
     ) -> Result<()> {
         let mut out = None;
         if let Some(refs) = self.known_refs() {
             out = Some(refs.take_out(name, old, false)?);
         }
-        match when_free(delete) {
-            // That was all there was of it.
-            Err(e) if e.code() == store::ErrorCode::NotFound && matches!(out, Some((_, true))) => {
+        let mut tries = 0;
+        let done = when_free(|| {
+            tries += 1;
+            delete()
+        });
+        match done {
+            // That was all there was of it, or the last try failed only after it was gone.
+            Err(e)
+                if e.code() == store::ErrorCode::NotFound
+                    && (tries > 1 || matches!(out, Some((_, true)))) =>
+            {
                 Ok(())
             }
             done => Ok(done?),
@@ -523,7 +531,7 @@ impl Git {
     /// Delete a ref, if it is there and still holds what we expect.
     pub fn delete_ref(&self, name: &str, expect: Option<&str>) -> Result<()> {
         self.with(|r| {
-            let mut found = match r.find_reference(name) {
+            let mut found = match when_free(|| r.find_reference(name)) {
                 Err(e) if e.code() == store::ErrorCode::NotFound => return Ok(()),
                 other => other?,
             };
@@ -695,20 +703,40 @@ impl Git {
     /// Rename a branch, along with its settings and wherever it is checked out.
     pub fn rename_branch(&self, name: &str, new: &str) -> Result<()> {
         self.with(|r| {
-            let mut branch = r.find_branch(name, BranchType::Local)?;
+            let full = format!("refs/heads/{name}");
+            // `find_branch` says of any trouble that there is no such branch.
+            let mut branch = match when_free(|| r.find_reference(&full)) {
+                Ok(found) => store::Branch::wrap(found),
+                Err(_) => r.find_branch(name, BranchType::Local)?,
+            };
             let id = branch
                 .get()
                 .target()
                 .map_or(String::new(), |id| id.to_string());
             let none = "0".repeat(id.len());
-            let (from, to) = (format!("refs/heads/{name}"), format!("refs/heads/{new}"));
+            let (from, to) = (full, format!("refs/heads/{new}"));
             let changes = [(&*from, id.clone(), none.clone()), (&*to, none, id.clone())];
             hooks::around_refs(r, &changes, || {
                 let refs = self.known_refs();
                 let _alone = refs
                     .map(|refs| refs.take_out(&from, &id, true))
                     .transpose()?;
-                Ok(when_free(|| branch.rename(new, false).map(drop))?)
+                // libgit2 deletes the old name before it has the lock on the new one. If it does
+                // not get that, the branch has to be back, for the next try or for good.
+                let gone = |name: &str| {
+                    // Not knowing it because of a passing trouble would lose the branch.
+                    let found = when_free(|| r.find_reference(name));
+                    found.is_err_and(|e| e.code() == store::ErrorCode::NotFound)
+                };
+                let rename = || {
+                    let done = branch.rename(new, false).map(drop);
+                    if done.is_err() && gone(&from) && gone(&to) {
+                        let id = Oid::from_str_ext(&id, r.object_format())?;
+                        when_free(|| r.reference(&from, id, false, "fit").map(drop))?;
+                    }
+                    done
+                };
+                Ok(when_free(rename)?)
             })
         })
     }
@@ -1804,18 +1832,45 @@ pub fn renew_entries(
 
 /// Try again while another program has the lock on a ref or on the settings. Nothing was changed
 /// then. `fit gc` and `git pack-refs` take that of each ref for a moment.
-fn when_free<T>(
+pub fn when_free<T>(
     mut change: impl FnMut() -> std::result::Result<T, store::Error>,
 ) -> std::result::Result<T, store::Error> {
     let start = Instant::now();
     loop {
         match change() {
-            Err(e) if e.code() == store::ErrorCode::Locked && start.elapsed() < PATIENCE => {
+            Err(e) if start.elapsed() < PATIENCE && lost_directory(&e) => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) if start.elapsed() < PATIENCE && e.code() == store::ErrorCode::Locked => {
                 std::thread::sleep(Duration::from_millis(5));
             }
             done => return done,
         }
     }
+}
+
+/// Whether the directory for a ref or its log was gone again before there was a file in it, as
+/// whoever deletes or packs refs removes those that are empty. macOS can call that an invalid
+/// argument. Windows also refuses to look at a directory that is about to go, for several reasons
+/// and in the language of the user, so there it is whatever the system says about such a path.
+fn lost_directory(e: &store::Error) -> bool {
+    let what = e.message();
+    // Not the settings: their directory does not come and go.
+    if !what.contains("/refs/") && !what.contains("/logs/") {
+        return false;
+    }
+    if cfg!(windows) && e.class() == store::ErrorClass::Os {
+        return true;
+    }
+    let place = [
+        "failed to create locked file",
+        "cannot access component in path",
+        "could not open",
+    ];
+    place.iter().any(|start| what.starts_with(start))
+        && (e.code() == store::ErrorCode::NotFound
+            || what.contains("No such file or directory")
+            || (cfg!(target_os = "macos") && what.contains("Invalid argument")))
 }
 
 /// Flush refs to disk before they take effect, so that a power cut cannot leave

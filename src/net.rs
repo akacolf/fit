@@ -2,7 +2,7 @@
 
 use crate::crash::note;
 use crate::error::{Error, Result};
-use crate::git::{Git, oid};
+use crate::git::{Git, oid, when_free};
 use crate::objects::{self, Objects};
 use crate::store::{
     self, AutotagOption, FetchOptions, FetchPrune, ObjectType, Oid, PushOptions, RemoteCallbacks,
@@ -614,11 +614,14 @@ fn track(r: &Repository, remote: &store::Remote, name: &str, new: Option<Oid>) -
         let ours = String::from_utf8_lossy(&spec.transform(name)?).into_owned();
         match new {
             Some(new) => {
-                r.reference(&ours, new, true, "update by push")?;
+                when_free(|| r.reference(&ours, new, true, "update by push").map(drop))?;
             }
             None => match r.find_reference(&ours) {
                 Err(e) if e.code() == store::ErrorCode::NotFound => {}
-                other => other?.delete()?,
+                other => {
+                    let mut found = other?;
+                    when_free(|| found.delete())?;
+                }
             },
         }
     }
@@ -698,12 +701,19 @@ fn push_here(
     match (new, old) {
         // Not if someone else moved it since we looked.
         (Some(new), Some(old)) => {
-            there.reference_matching(name, new, true, old, "push")?;
+            when_free(|| {
+                there
+                    .reference_matching(name, new, true, old, "push")
+                    .map(drop)
+            })?;
         }
         (Some(new), None) => {
-            there.reference(name, new, false, "push")?;
+            when_free(|| there.reference(name, new, false, "push").map(drop))?;
         }
-        (None, _) => there.find_reference(name)?.delete()?,
+        (None, _) => {
+            let mut found = there.find_reference(name)?;
+            when_free(|| found.delete())?;
+        }
     }
     hooks::tell(&there, "post-receive", &[], &line);
     hooks::tell(&there, "post-update", &[name], "");

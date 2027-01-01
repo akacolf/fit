@@ -26,7 +26,7 @@ fn loose(r: &Repository) -> Result<Vec<(Oid, PathBuf)>> {
         }
         let files = match fs::read_dir(dir.path()) {
             // Git removes one that is empty.
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound || crate::sys::in_use(&e) => continue,
             other => other?,
         };
         for file in files {
@@ -67,10 +67,13 @@ pub fn run(repo: &Repo) -> Result<Report> {
         if pack.written() < all.len() {
             return Err(Error::new("git_failed", "the pack lacks objects"));
         }
-        // They are safe in the pack now.
+        // They are safe in the pack now. Windows does not delete what someone is reading: that
+        // stays until the next time.
         for (_, path) in &all {
             match fs::remove_file(path) {
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                Err(e) if e.kind() != ErrorKind::NotFound && !crate::sys::in_use(&e) => {
+                    return Err(e.into());
+                }
                 _ => {}
             }
         }

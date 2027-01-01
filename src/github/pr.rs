@@ -76,6 +76,12 @@ enum Cmd {
     Diff {
         /// [default: that of the branch you are on or land on]
         pr: Option<String>,
+        /// Only how many lines changed in each file
+        #[arg(long, conflicts_with = "name_only")]
+        stat: bool,
+        /// Only the names of the files
+        #[arg(long)]
+        name_only: bool,
     },
     /// Get a pull request as a local branch, to try it or to work on it
     Get {
@@ -415,9 +421,16 @@ pub fn run(repo: Option<&Repo>, cwd: &Path, args: Pr) -> Result<Report> {
             open(&context, new)
         }
         Cmd::Show { pr } => show(hub, &context.find(pr)?),
-        Cmd::Diff { pr } => {
+        Cmd::Diff {
+            pr,
+            stat,
+            name_only,
+        } => {
             let pull = context.find(pr)?;
             let at = hub.path(&format!("/pulls/{}", pull["number"]));
+            if stat || name_only {
+                return changed_files(hub, &pull["number"], &at, stat);
+            }
             let patch = hub.text(&at, "application/vnd.github.diff")?;
             done(
                 json!({ "number": pull["number"], "patch": patch }),
@@ -817,6 +830,30 @@ fn show(hub: &Hub, pull: &Value) -> Result<Report> {
     done(json!({ "pull_request": all }), text)
 }
 
+/// The files that a pull request changes. GitHub names up to 3000.
+fn changed_files(hub: &Hub, number: &Value, at: &str, stat: bool) -> Result<Report> {
+    let found = hub.list(&format!("{at}/files"), None, usize::MAX, |_| true)?;
+    let (mut files, mut text) = (Vec::new(), String::new());
+    let (mut added, mut deleted) = (0, 0);
+    for file in &found {
+        let (more, less) = (&file["additions"], &file["deletions"]);
+        added += more.as_u64().unwrap_or_default();
+        deleted += less.as_u64().unwrap_or_default();
+        let name = str_of(&file["filename"]);
+        text += &match stat {
+            true => format!("{name}  +{more} -{less}\n"),
+            false => format!("{name}\n"),
+        };
+        files.push(json!({
+            "path": name, "status": file["status"], "additions": more, "deletions": less,
+        }));
+    }
+    if stat {
+        text += &format!("{} files, +{added} -{deleted}\n", files.len());
+    }
+    done(json!({ "number": number, "files": files }), text)
+}
+
 /// The checks of a commit, and what they amount to: `failed`, `pending`, `passed`,
 /// or `none` if nothing was checked.
 fn checks(hub: &Hub, commit: &str) -> Result<(Vec<Value>, &'static str)> {
@@ -952,6 +989,14 @@ pub fn wait_for_checks(hub: &Hub, pull: &Value, limit: Option<Duration>) -> Resu
     wait_and_show(hub, pull, limit, LOGS)
 }
 
+/// What can come of checks other than that they passed, the worst first.
+const BAD: [&str; 4] = [
+    "checks_failed",
+    "pr_conflict",
+    "checks_pending",
+    "no_checks",
+];
+
 /// The checks of several pull requests, all waited for at the same time. One that failed does
 /// not hide what came of the others.
 fn checks_of_several(
@@ -972,7 +1017,7 @@ fn checks_of_several(
         // They often fail for the same reason, so one log of each has to do.
         match wait_and_show(hub, &pull, limit, 1) {
             Ok(one) => Ok((one.json, format!("#{number} {}", one.text), None)),
-            Err(e) if matches!(e.code, "checks_failed" | "checks_pending" | "no_checks") => Ok((
+            Err(e) if BAD.contains(&e.code) => Ok((
                 e.details,
                 format!("{}\n", e.message.trim_end()),
                 Some(e.code),
@@ -981,7 +1026,7 @@ fn checks_of_several(
         }
     })?;
     // The worst of them is what counts.
-    let code = ["checks_failed", "checks_pending", "no_checks"]
+    let code = BAD
         .into_iter()
         .find(|code| found.iter().any(|(_, _, of_one)| *of_one == Some(*code)));
     let any_pending = found.iter().any(|(json, _, _)| json["state"] == "pending");
@@ -1057,6 +1102,9 @@ fn wait_and_show(hub: &Hub, pull: &Value, limit: Option<Duration>, logs: usize) 
             .with(facts));
         }
         if overall == "none" {
+            if let Some(e) = in_conflict(hub, pull, &facts) {
+                return Err(e);
+            }
             return Err(Error::new(
                 "no_checks",
                 format!(
@@ -1086,6 +1134,30 @@ fn wait_and_show(hub: &Hub, pull: &Value, limit: Option<Duration>, logs: usize) 
         }
         return done(facts, text);
     }
+}
+
+/// Workflows for pull requests do not run on one that conflicts with its base, so that is the
+/// likely reason if nothing has checked it.
+fn in_conflict(hub: &Hub, pull: &Value, facts: &Value) -> Option<Error> {
+    let number = &pull["number"];
+    // Without an answer, it is still true that nothing has checked it.
+    let Ok(now) = hub.get(&hub.path(&format!("/pulls/{number}"))) else {
+        return None;
+    };
+    if now["mergeable"] != false || now["head"]["sha"] != pull["head"]["sha"] {
+        return None;
+    }
+    let base = str_of(&now["base"]["ref"]);
+    let mut facts = facts.clone();
+    facts["state"] = "conflict".into();
+    facts["base"] = base.into();
+    let text = format!(
+        "#{number} conflicts with {base}, so nothing has checked it at {}; bring {base} into its \
+         branch, in the workspace that lands there: fit fetch, then fit merge origin/{base} (or as the remote is called), \
+         which says how to settle the conflict, then fit sync; and push",
+        short(str_of(&pull["head"]["sha"]))
+    );
+    Some(Error::new("pr_conflict", text).with(facts))
 }
 
 fn line_comment(comment: &Value) -> Value {

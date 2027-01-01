@@ -428,7 +428,8 @@ fit pull                                                # get the merged result
 - `pr checks` exits with 4 if a check failed, and shows what failed in the log of up to three failed
   jobs of GitHub Actions. Given several, as in `fit pr checks 12 13 --watch`, it waits for all of them
   at once, and shows one log of each. It exits with 1 and `no_checks` if there are
-  none: that nothing failed does not mean that something was tested. While some are
+  none: that nothing failed does not mean that something was tested. If that is because the pull
+  request conflicts with its base, it exits with 3 and `pr_conflict`, and so does `deliver`. While some are
   still running, `--watch` waits, and without it the `state` is `pending`.
 - `run start <workflow>` starts a workflow that has the trigger `workflow_dispatch`, and says which
   run that is: `fit run start bench --branch faster --input what=land`. Name the workflow by its file or
@@ -463,6 +464,8 @@ fit reset main~1                      # the branch; its files follow
 fit reset <commit>                    # and forward again
 ```
 
+- If `.gitignore` changed and you take that back, what it ignores again stays on disk, such as
+  `node_modules` or `.env`. Everything else that was new in that state goes.
 - `reset` saves your files first and leaves edits alone. If one is in the way, it stops
   and changes nothing. Workspaces stay as they are.
 - If a branch lost commits, by `reset` or because a remote was force-pushed and you followed, they

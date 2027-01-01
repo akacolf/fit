@@ -249,7 +249,11 @@ pub fn staged_tree(index: &Path) -> Option<Oid> {
 /// Change the files of a working tree from those of one tree to those of another, as
 /// far as they differ. Refuses, changing nothing, if a file that would change has edits
 /// that the index does not have.
-pub fn switch(repo: &Repository, from: &Tree, to: &Tree) -> Result<()> {
+///
+/// With `spare`, files that go and are ignored in `to` stay on disk, other than those that
+/// `spare` has: an edit of `.gitignore` made them part of `from`, and they can be all that a
+/// package manager installed.
+pub fn switch(repo: &Repository, from: &Tree, to: &Tree, spare: Option<&Tree>) -> Result<()> {
     let top = top_of(repo)?;
     let mut index = index_of(repo)?;
     let stamp = stamp_of(&index);
@@ -322,10 +326,50 @@ pub fn switch(repo: &Repository, from: &Tree, to: &Tree) -> Result<()> {
     check_names(repo, write.iter().chain(&note))?;
 
     // From here on, files change.
-    let mut gone = remove.iter().filter(|(_, absent)| !absent);
-    let changed = gone
-        .try_for_each(|(path, _)| remove_file(&top, as_path(path)))
-        .and_then(|()| write_all(repo, &top, write));
+    let rules = |path: &[u8]| path == b".gitignore" || path.ends_with(b"/.gitignore");
+    let mut kept = HashSet::new();
+    if let Some(spare) = spare {
+        let taken = taken_by(write.iter().map(|e| folded(&e.path)));
+        for (path, absent) in &remove {
+            if !absent
+                && !rules(path)
+                && !taken.hold(&folded(path))
+                && spare.get_path(as_path(path)).is_err()
+            {
+                kept.insert(path.clone());
+            }
+        }
+    }
+    let change = || -> Result<Vec<IndexEntry>> {
+        let mut written = Vec::new();
+        let mut rest = write;
+        if !kept.is_empty() {
+            // The rules come first, as they say which of these are ignored again.
+            let (first, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|e| rules(&e.path));
+            rest = others;
+            for (path, absent) in &remove {
+                if !absent && rules(path) {
+                    remove_file(&top, as_path(path))?;
+                }
+            }
+            written = write_all(repo, &top, first)?;
+            let mut ignored = HashSet::new();
+            for path in std::mem::take(&mut kept) {
+                if repo.is_path_ignored(as_path(&path))? {
+                    ignored.insert(path);
+                }
+            }
+            kept = ignored;
+        }
+        for (path, absent) in &remove {
+            if !absent && !kept.contains(path) {
+                remove_file(&top, as_path(path))?;
+            }
+        }
+        written.extend(write_all(repo, &top, rest)?);
+        Ok(written)
+    };
+    let changed = change();
     let written = match changed {
         Ok(written) => written,
         Err(mut e) => {
@@ -345,6 +389,33 @@ pub fn switch(repo: &Repository, from: &Tree, to: &Tree) -> Result<()> {
     index.write_tree_to(repo)?; // which the index then keeps
     index.write()?;
     Ok(())
+}
+
+/// Where files are going to be written, and the directories above them.
+struct Taken {
+    files: HashSet<Vec<u8>>,
+    dirs: HashSet<Vec<u8>>,
+}
+
+fn taken_by(paths: impl Iterator<Item = Vec<u8>>) -> Taken {
+    let files: HashSet<Vec<u8>> = paths.collect();
+    let above = |path: &Vec<u8>| -> Vec<Vec<u8>> {
+        let dirs = as_path(path).ancestors().skip(1);
+        dirs.map(|dir| dir.as_os_str().as_bytes().to_vec())
+            .collect()
+    };
+    let dirs = files.iter().flat_map(above).collect();
+    Taken { files, dirs }
+}
+
+impl Taken {
+    /// Whether a file at `path` would be in the way.
+    fn hold(&self, path: &[u8]) -> bool {
+        self.dirs.contains(path)
+            || as_path(path)
+                .ancestors()
+                .any(|at| self.files.contains(at.as_os_str().as_bytes()))
+    }
 }
 
 /// What `switch` found where it is going to change files.

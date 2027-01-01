@@ -698,7 +698,7 @@ impl Repo {
                 let shared = SharedIndex::take(&dir)?;
                 let there = &shared.repo;
                 let (from, to) = (tree_at(there, old)?, tree_at(there, new)?);
-                files::switch(there, &from, &to).map_err(|e| {
+                files::switch(there, &from, &to, None).map_err(|e| {
                     Error::new(
                         "target_busy",
                         format!("{branch} was not moved: {}", e.message),
@@ -706,7 +706,7 @@ impl Repo {
                 })?;
                 let name = format!("refs/heads/{branch}");
                 if let Err(e) = Git::at(&dir).update_ref(&name, new, Expect::Id(old)) {
-                    files::switch(there, &to, &from)?;
+                    files::switch(there, &to, &from, None)?;
                     drop((from, to));
                     shared.finish()?;
                     return Err(e);
@@ -737,9 +737,9 @@ impl Repo {
         let shared = SharedIndex::take(dir)?;
         let there = &shared.repo;
         let (from, to) = (tree_at(there, &old)?, tree_at(there, commit)?);
-        files::switch(there, &from, &to).map_err(|e| Error::new("target_busy", e.message))?;
+        files::switch(there, &from, &to, None).map_err(|e| Error::new("target_busy", e.message))?;
         if let Err(e) = there.set_head(&format!("refs/heads/{branch}")) {
-            files::switch(there, &to, &from)?;
+            files::switch(there, &to, &from, None)?;
             drop((from, to));
             shared.finish()?;
             return Err(e.into());
@@ -1241,8 +1241,20 @@ impl Repo {
     /// Change the workspace's files from one snapshot to another. Refuses, changing
     /// nothing, if a file was modified since `from` was taken.
     pub fn switch_files(&self, ws: &Workspace, from: &str, to: &str) -> Result<()> {
+        self.switch(ws, from, to, None)
+    }
+
+    /// `switch_files`, but files stay that are ignored again in `to`, unless the commit `base`
+    /// has them.
+    pub fn switch_back(&self, ws: &Workspace, from: &str, to: &str, base: &str) -> Result<()> {
+        self.switch(ws, from, to, Some(base))
+    }
+
+    fn switch(&self, ws: &Workspace, from: &str, to: &str, spare: Option<&str>) -> Result<()> {
         let repo = self.ws_git(ws)?.open()?;
-        files::switch(&repo, &tree_at(&repo, from)?, &tree_at(&repo, to)?)
+        let spare = spare.map(|base| tree_at(&repo, base)).transpose()?;
+        let (from, to) = (tree_at(&repo, from)?, tree_at(&repo, to)?);
+        files::switch(&repo, &from, &to, spare.as_ref())
             .map_err(|e| Error::new("workspace_busy", e.message))
     }
 
@@ -1260,7 +1272,22 @@ impl Repo {
             self.git.update_ref(&name, &head.id, Expect::Id(&new.id))?;
             return Err(e);
         }
-        Ok(new)
+        // With other rules, files that were ignored can be part of the workspace now. Without
+        // them in this checkpoint, the next `undo` would take back only that they came.
+        let changed = self.git.changed_files(&head.tree, tree)?;
+        if !changed
+            .iter()
+            .any(|f| f.rsplit('/').next() == Some(".gitignore"))
+        {
+            return Ok(new);
+        }
+        let now = self.snapshot(ws)?;
+        if now == new.tree {
+            return Ok(new);
+        }
+        let name = Self::ws_ref(&ws.name);
+        self.git.update_ref(&name, &head.id, Expect::Id(&new.id))?;
+        self.append(ws, head, &now, new.meta)
     }
 
     /// Point the workspace's own HEAD and staging area at a new base, so that

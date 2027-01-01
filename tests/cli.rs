@@ -165,6 +165,83 @@ fn undo_walks_back_and_can_be_reversed() {
     assert_eq!(read(&ws, "f.txt"), "v1");
 }
 
+/// On Windows, a directory that someone is in cannot be removed.
+#[cfg(unix)]
+#[test]
+fn a_directory_that_is_gone_is_named_with_the_way_out() {
+    let s = Sandbox::new();
+    let ws = s.spawn("one");
+    let fit = env!("CARGO_BIN_EXE_fit");
+    let out = Command::new("sh")
+        .current_dir(&ws)
+        .env("PWD", &ws)
+        .args(["-c", "\"$0\" drop && \"$0\" list", fit])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(said.contains("error[directory_gone]"), "{said}");
+    let main = s.repo.file_name().unwrap().to_str().unwrap();
+    assert!(said.trim_end().ends_with(&format!("/{main}")), "{said}");
+}
+
+#[test]
+fn undo_leaves_files_that_are_ignored_again() {
+    let s = Sandbox::new();
+    write(&s.repo, ".gitignore", "deps/\n*.env\n");
+    git(&s.repo, &["add", "."]);
+    git(&s.repo, &["commit", "-qm", "ignore"]);
+    let ws = s.spawn("one");
+    fs::create_dir_all(ws.join("deps/a")).unwrap();
+    write(&ws, "deps/a/x", "installed");
+    write(&ws, "my.env", "secret");
+
+    // By hand. What was new in that state still goes.
+    fs::remove_file(ws.join(".gitignore")).unwrap();
+    write(&ws, "new.txt", "new");
+    fit(&ws, &["checkpoint"]);
+    let undone = fit(&ws, &["undo"]);
+    assert_eq!(read(&ws, ".gitignore"), "deps/\n*.env\n");
+    assert_eq!(read(&ws, "deps/a/x"), "installed");
+    assert_eq!(read(&ws, "my.env"), "secret");
+    assert!(!ws.join("new.txt").exists());
+    assert_eq!(fit(&ws, &["status"])["changes"], json!([]));
+
+    // There and back again, as long as they are the same.
+    let previous = undone["previous"].as_str().unwrap();
+    fit(&ws, &["undo", "--to", previous]);
+    assert!(!ws.join(".gitignore").exists());
+    assert_eq!(read(&ws, "new.txt"), "new");
+    fit(&ws, &["undo"]);
+    assert_eq!(read(&ws, "deps/a/x"), "installed");
+
+    // Only some of it is ignored again.
+    write(&ws, ".gitignore", "");
+    fit(&ws, &["checkpoint"]);
+    write(&ws, ".gitignore", "deps/\n");
+    fit(&ws, &["checkpoint"]);
+    fit(&ws, &["undo", "--steps", "2"]);
+    assert_eq!(read(&ws, "my.env"), "secret");
+    assert_eq!(read(&ws, "deps/a/x"), "installed");
+
+    // The rules are as before, but what was saved meanwhile is still part of the workspace.
+    fs::remove_file(ws.join(".gitignore")).unwrap();
+    fit(&ws, &["checkpoint"]);
+    write(&ws, ".gitignore", "deps/\n*.env\n");
+    write(&ws, "new.txt", "new");
+    fit(&ws, &["checkpoint"]);
+    fit(&ws, &["undo", "--steps", "2"]);
+    assert_eq!(read(&ws, "deps/a/x"), "installed");
+    assert!(!ws.join("new.txt").exists());
+
+    // A command that changes the rules is one step.
+    fit(&ws, &["revert", "main"]);
+    assert_ne!(read(&ws, ".gitignore"), "deps/\n*.env\n");
+    fit(&ws, &["undo"]);
+    assert_eq!(read(&ws, ".gitignore"), "deps/\n*.env\n");
+    assert_eq!(read(&ws, "deps/a/x"), "installed");
+    assert_eq!(read(&ws, "my.env"), "secret");
+}
+
 #[test]
 fn undo_past_a_sync_never_reverts_landed_work() {
     let s = Sandbox::new();

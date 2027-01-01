@@ -255,6 +255,23 @@ fn a_pull_request_can_be_found_by_its_branch() {
     s.list(&format!("{at}/status"), json!({ "statuses": [] }));
     s.err(&["pr", "checks", "side"], "no_checks");
     s.err(&["pr", "checks", "side", "--watch"], "no_checks");
+    // That is why nothing runs.
+    let mut stuck = pull(2, "side");
+    stuck["mergeable"] = false.into();
+    s.answer("GET repos/o/n/pulls/2", 200, stuck);
+    let why = s.err(&["pr", "checks", "side"], "pr_conflict");
+    assert_eq!(why["error"]["details"]["base"], "main");
+    s.err(&["pr", "checks", "2", "side"], "pr_conflict");
+    s.answer("GET repos/o/n/pulls/2", 200, pull(2, "side"));
+
+    s.list(
+        "repos/o/n/pulls/2/files",
+        json!([{ "filename": "a.txt", "status": "modified", "additions": 3, "deletions": 1 }]),
+    );
+    let files = s.fit(&["pr", "diff", "side", "--stat"]);
+    assert_eq!(files["files"][0]["additions"], 3);
+    let files = s.fit(&["pr", "diff", "2", "--name-only"]);
+    assert_eq!(files["files"][0]["path"], "a.txt");
     // The open one, although it is not the newest.
     let shown = s.fit(&["pr", "show", "side"]);
     assert_eq!(shown["pull_request"]["number"], 2);

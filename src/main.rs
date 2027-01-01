@@ -1003,8 +1003,33 @@ fn landing(repo: &Repo, message: String, how: HowToLand) -> Result<(Workspace, L
     Ok((workspace, args))
 }
 
+/// The current directory. It can be gone, as after `fit drop` in the workspace itself.
+fn current_dir() -> Result<PathBuf> {
+    std::env::current_dir().map_err(|e| {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return e.into();
+        }
+        // The shell still knows where that was.
+        let was = std::env::var_os("PWD").map(PathBuf::from);
+        let main = was.iter().flat_map(|was| was.ancestors()).find_map(|dir| {
+            dir.extension().filter(|e| *e == "fit")?;
+            Some(dir.with_extension("")).filter(|main| main.is_dir())
+        });
+        let to = main.map_or("another directory".into(), |main| {
+            main.display().to_string()
+        });
+        Error::new(
+            "directory_gone",
+            format!(
+                "the directory you are in no longer exists, as after fit drop, so nothing was \
+                 done; first: cd {to}"
+            ),
+        )
+    })
+}
+
 fn run(command: Cmd, as_json: bool) -> Result<Report> {
-    let cwd = std::env::current_dir()?;
+    let cwd = current_dir()?;
     let maybe_repo = || match Repo::discover(&cwd) {
         Ok(repo) => Ok(Some(repo)),
         Err(e) if e.code == "not_a_repo" => Ok(None),

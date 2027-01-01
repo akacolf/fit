@@ -699,7 +699,7 @@ pub fn undo(repo: &Repo, ws: &Workspace, steps: usize, to: Option<String>) -> Re
     let mut meta = Meta::new(ws, Kind::Undo, &goal.meta.base);
     meta.restored = Some(goal.id.clone());
     let new = repo.append(ws, &head, &goal.tree, meta)?;
-    if let Err(e) = repo.switch_files(ws, &head.tree, &goal.tree) {
+    if let Err(e) = repo.switch_back(ws, &head.tree, &goal.tree, &head.meta.base) {
         repo.git
             .update_ref(&Repo::ws_ref(&ws.name), &head.id, Expect::Id(&new.id))?;
         return Err(e);

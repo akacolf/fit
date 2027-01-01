@@ -196,6 +196,9 @@ pub fn deliver(
         Err(e) => {
             let how = match e.code {
                 "checks_failed" => "repair it in this workspace, then run fit deliver again".into(),
+                "pr_conflict" => {
+                    "after that, it goes on with: fit deliver --landed, and the same options".into()
+                }
                 "no_checks" => format!("to merge it untested: fit pr merge {number}"),
                 _ => again.to_string(),
             };

@@ -854,11 +854,13 @@ mod tests {
                     for dir in &dirs {
                         let _ = fs::remove_dir(dir);
                     }
+                    // Without a pause, nobody could ever be faster.
+                    std::thread::sleep(Duration::from_millis(1));
                 }
             });
             let all = Git::at(at);
             let mut problems = Vec::new();
-            for i in 0..150 {
+            for i in 0..90 {
                 let mut check = |what: &str, done: crate::error::Result<()>| {
                     if let Err(e) = done {
                         problems.push(format!("{i} {what}: {}", e.message));

@@ -23,7 +23,7 @@ pub use git2::{
 };
 
 // Settings and errors.
-pub use git2::{Config, ConfigLevel, Error, ErrorCode};
+pub use git2::{Config, ConfigLevel, Error, ErrorClass, ErrorCode};
 
 // Remotes.
 pub use git2::{

@@ -498,15 +498,23 @@ impl Git {
     fn delete_with(
         &self,
         (name, old): (&str, &str),
-        delete: impl FnMut() -> std::result::Result<(), store::Error>,
+        mut delete: impl FnMut() -> std::result::Result<(), store::Error>,
     ) -> Result<()> {
         let mut out = None;
         if let Some(refs) = self.known_refs() {
             out = Some(refs.take_out(name, old, false)?);
         }
-        match when_free(delete) {
-            // That was all there was of it.
-            Err(e) if e.code() == store::ErrorCode::NotFound && matches!(out, Some((_, true))) => {
+        let mut tries = 0;
+        let done = when_free(|| {
+            tries += 1;
+            delete()
+        });
+        match done {
+            // That was all there was of it, or the last try failed only after it was gone.
+            Err(e)
+                if e.code() == store::ErrorCode::NotFound
+                    && (tries > 1 || matches!(out, Some((_, true)))) =>
+            {
                 Ok(())
             }
             done => Ok(done?),
@@ -523,7 +531,7 @@ impl Git {
     /// Delete a ref, if it is there and still holds what we expect.
     pub fn delete_ref(&self, name: &str, expect: Option<&str>) -> Result<()> {
         self.with(|r| {
-            let mut found = match r.find_reference(name) {
+            let mut found = match when_free(|| r.find_reference(name)) {
                 Err(e) if e.code() == store::ErrorCode::NotFound => return Ok(()),
                 other => other?,
             };
@@ -1824,10 +1832,10 @@ pub fn when_free<T>(
     let start = Instant::now();
     loop {
         match change() {
-            Err(e)
-                if (e.code() == store::ErrorCode::Locked || lost_directory(&e))
-                    && start.elapsed() < PATIENCE =>
-            {
+            Err(e) if start.elapsed() < PATIENCE && lost_directory(&e) => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) if start.elapsed() < PATIENCE && e.code() == store::ErrorCode::Locked => {
                 std::thread::sleep(Duration::from_millis(5));
             }
             done => return done,
@@ -1837,20 +1845,24 @@ pub fn when_free<T>(
 
 /// Whether the directory for a ref or its log was gone again before there was a file in it, as
 /// whoever deletes or packs refs removes those that are empty. macOS can call that an invalid
-/// argument. Windows has several reasons for it, in the language of the user, so there any will do.
+/// argument. Windows also refuses to look at a directory that is about to go, for several reasons
+/// and in the language of the user, so there it is whatever the system says about such a path.
 fn lost_directory(e: &store::Error) -> bool {
     let what = e.message();
+    // Not the settings: their directory does not come and go.
+    if !what.contains("/refs/") && !what.contains("/logs/") {
+        return false;
+    }
+    if cfg!(windows) && e.class() == store::ErrorClass::Os {
+        return true;
+    }
     let place = [
         "failed to create locked file",
         "cannot access component in path",
         "could not open",
-        "failed to make directory",
     ];
-    // Not the settings: their directory does not come and go.
-    (what.contains("/refs/") || what.contains("/logs/"))
-        && place.iter().any(|start| what.starts_with(start))
-        && (cfg!(windows)
-            || e.code() == store::ErrorCode::NotFound
+    place.iter().any(|start| what.starts_with(start))
+        && (e.code() == store::ErrorCode::NotFound
             || what.contains("No such file or directory")
             || (cfg!(target_os = "macos") && what.contains("Invalid argument")))
 }

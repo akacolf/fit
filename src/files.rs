@@ -12,6 +12,7 @@ use crate::git::{self, Change, Git, SKIP_WORKTREE, index_entry, raw_repo};
 use crate::hooks;
 use crate::index::IndexFile;
 use crate::listings::{self, Listing, Listings, State};
+use crate::lockfile::PATIENCE;
 use crate::names;
 use crate::sparse::Sparse;
 #[cfg(test)]
@@ -26,6 +27,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const LINK: u32 = 0o120000;
 const MODULE: u32 = 0o160000;
@@ -1248,7 +1250,18 @@ pub fn add_at(repo: &Repository, mut index: Index, places: Option<&[Vec<u8>]>) -
                 ),
             ));
         }
-        match index.add_path(path) {
+        let start = Instant::now();
+        let mut done = index.add_path(path);
+        // Someone is writing it, so it had another size than what could be read.
+        while done
+            .as_ref()
+            .is_err_and(|e| e.message().starts_with("failed to read file into stream"))
+            && start.elapsed() < PATIENCE
+        {
+            std::thread::sleep(Duration::from_millis(5));
+            done = index.add_path(path);
+        }
+        match done {
             Err(e) if e.code() == store::ErrorCode::NotFound && !top.join(path).exists() => {
                 // Gone since we looked, as temporary files are.
                 if index.get_path(path, 0).is_some() {

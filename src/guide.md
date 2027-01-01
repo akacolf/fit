@@ -59,6 +59,8 @@ fit drop                                # when done; deletes git-ignored directo
 
 - `cd` into the workspace, or your edits go to the main working tree. If your shell forgets the
   directory between commands, begin each one with `cd <workspace> &&`.
+- Slashes in a name become dashes for the workspace: `fit start fix/login` makes the branch
+  `fix/login` and the workspace `../<repo>.fit/fix-login`. Commands for workspaces take both names.
 - To land on a branch that exists: `fit spawn <name> --onto <branch>`.
 - A new workspace lacks git-ignored dependencies. Copy them with `--warm node_modules`, or install
   them with `--setup "npm ci"`, both for `start` and `spawn`.

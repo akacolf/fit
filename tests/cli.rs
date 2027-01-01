@@ -416,7 +416,9 @@ fn warm_copies_ignored_paths_only() {
 #[test]
 fn names_are_checked() {
     let s = Sandbox::new();
-    for bad in ["../x", "a/b", ".hid", "_repo", "x.lock", "a..b", ""] {
+    for bad in [
+        "../x", "/a", "a/", "a//b", ".hid", "_repo", "x.lock", "a..b", "",
+    ] {
         fit_err(&s.repo, &["spawn", bad], "invalid_name");
     }
     s.spawn("one");
@@ -3095,10 +3097,46 @@ fn start_makes_a_branch_and_its_workspace() {
 }
 
 #[test]
+fn a_branch_with_slashes_has_a_workspace_with_dashes() {
+    let s = Sandbox::new();
+    let out = fit(&s.repo, &["start", "fix/log/in"]);
+    assert_eq!(out["workspace"]["name"], "fix-log-in");
+    assert_eq!(out["workspace"]["target"], "fix/log/in");
+    let ws = PathBuf::from(out["workspace"]["path"].as_str().unwrap());
+    assert!(ws.ends_with("fix-log-in"), "{ws:?}");
+    write(&ws, "x", "x");
+
+    // Either name leads to it.
+    for name in ["fix/log/in", "fix-log-in"] {
+        fit(&s.repo, &["log", name]);
+        fit(&s.repo, &["status", name]);
+        fit(&s.repo, &["checkpoint", "-w", name, "-m", "x"]);
+    }
+    // The branch is meant here, but it lacks what did not land.
+    let text = fit(&s.repo, &["diff", "main", "fix/log/in"]).to_string();
+    assert!(text.contains("the workspace fix-log-in has"), "{text}");
+    assert_eq!(fit(&ws, &["land", "-m", "x"])["target"], "fix/log/in");
+    assert_eq!(git(&s.repo, &["show", "fix/log/in:x"]), "x");
+
+    fit_err(&s.repo, &["start", "fix/log-in"], "workspace_exists");
+    fit(&s.repo, &["drop", "fix/log/in"]);
+    assert!(!ws.exists());
+    let out = fit(&s.repo, &["spawn", "fix/log/in", "--onto", "fix/log/in"]);
+    assert_eq!(out["workspace"]["name"], "fix-log-in");
+
+    // A path is not taken for a workspace.
+    fit(&s.repo, &["spawn", "dir/file"]);
+    fs::create_dir(s.repo.join("dir")).unwrap();
+    write(&s.repo, "dir/file", "x");
+    let out = fit(&s.repo, &["diff", "--main", "dir/file"]);
+    assert!(out.to_string().contains("dir/file"), "{out}");
+}
+
+#[test]
 fn a_start_that_fails_leaves_nothing() {
     let s = Sandbox::new();
     let branches = || git(&s.repo, &["branch", "--format=%(refname:short)"]);
-    fit_err(&s.repo, &["start", "a/b"], "invalid_name");
+    fit_err(&s.repo, &["start", "a//b"], "invalid_name");
     fit_err(
         &s.repo,
         &["start", "one", "--from", "nope"],

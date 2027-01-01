@@ -12,7 +12,7 @@ use crate::limit;
 use crate::listings::Listings;
 use crate::names;
 use crate::remote::{branch_or_default, distance};
-use crate::repo::{MAIN, Repo, Workspace};
+use crate::repo::{MAIN, Repo, Workspace, workspace_name};
 use crate::rewritten::Start;
 use crate::store;
 use serde_json::{Value, json};
@@ -752,10 +752,11 @@ pub struct Diff {
 /// Say so if `rev` was taken for a commit, but is also a workspace with work that the
 /// commit lacks. `instead` shows that work.
 fn also_a_workspace(repo: &Repo, rev: &str, instead: &str) -> Option<String> {
-    if !repo.has_workspace(rev) || repo.git_here().commit_id(rev).is_err() {
+    let name = workspace_name(rev).ok()?;
+    if !repo.has_workspace(&name) || repo.git_here().commit_id(rev).is_err() {
         return None;
     }
-    let ws = repo.find(rev).ok()??;
+    let ws = repo.find(&name).ok()??;
     // It can be busy for long, as with tests, and this is not worth the wait.
     let has = match repo.try_lock(&ws.name).ok()? {
         Some(_lock) => {
@@ -768,7 +769,7 @@ fn also_a_workspace(repo: &Repo, rev: &str, instead: &str) -> Option<String> {
         None => "may have",
     };
     Some(format!(
-        "'{rev}' was taken for the branch or commit; the workspace {rev} {has} changes that did \
+        "'{rev}' was taken for the branch or commit; the workspace {name} {has} changes that did \
          not land: {instead}"
     ))
 }

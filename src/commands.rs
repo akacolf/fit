@@ -12,7 +12,7 @@ use crate::known::Known;
 use crate::queue::{self, Answer, Request};
 use crate::remote;
 use crate::repo::{
-    Checkpoint, Kind, Lock, Meta, Prepared, Repo, Verify, Workspace, prepare_state, validate_name,
+    Checkpoint, Kind, Lock, Meta, Prepared, Repo, Verify, Workspace, prepare_state, workspace_name,
 };
 use crate::rewritten::Start;
 use crate::signoff::SignOff;
@@ -107,21 +107,22 @@ pub struct Spawn {
     pub setup: Option<String>,
 }
 
-pub fn spawn(repo: &Repo, cwd: &Path, args: Spawn) -> Result<Report> {
-    validate_name(&args.name)?;
+pub fn spawn(repo: &Repo, cwd: &Path, mut args: Spawn) -> Result<Report> {
+    args.name = workspace_name(&args.name)?;
     let ws_lock = repo.lock(&args.name)?;
     let lock = repo.lock_repo()?;
     check_free(repo, &args.name)?;
     spawn_locked(repo, cwd, args, ws_lock, lock)
 }
 
-/// Create a branch at `from`, and a workspace of the same name that lands on it.
+/// Create a branch at `from`, and a workspace of the same name that lands on it. Slashes in
+/// the name of the branch are dashes in that of the workspace.
 pub fn start(repo: &Repo, cwd: &Path, from: Option<String>, mut args: Spawn) -> Result<Report> {
-    validate_name(&args.name)?;
+    let name = args.name;
+    args.name = workspace_name(&name)?;
     let ws_lock = repo.lock(&args.name)?;
     let lock = repo.lock_repo()?;
     check_free(repo, &args.name)?;
-    let name = args.name.clone();
     let tip = remote::make_branch(repo, cwd, &name, from).map_err(|mut e| {
         if e.code == "branch_exists" {
             e.message += &format!("; to work on it: fit spawn {name} --onto {name}");

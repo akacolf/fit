@@ -71,7 +71,11 @@ pub fn status(repo: &Repo, ws: Option<Workspace>) -> Result<Report> {
             ws.name,
             ws.target,
             behind.map_or("?".into(), |n| n.to_string()),
-            if unsaved { ", unsaved edits" } else { "" }
+            if unsaved {
+                ", edited since the last checkpoint"
+            } else {
+                ""
+            }
         );
         text += &remote.text(&ws.target);
         text += &list_changes(&rows);

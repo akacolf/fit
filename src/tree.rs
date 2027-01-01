@@ -114,9 +114,9 @@ pub fn commit(repo: &Repo, message: &str, signoff: SignOff, allow_secrets: bool)
     report(
         json!({ "created": true, "branch": branch, "commit": id, "files": names }),
         format!(
-            "committed {} to {branch}: {} files",
+            "committed {} to {branch}: {}",
             short(&id),
-            names.len()
+            crate::names::count(names.len() as u64, "file")
         ),
     )
 }
@@ -135,12 +135,16 @@ pub fn reset(repo: &Repo, cwd: &Path, to: &str, branch: Option<String>) -> Resul
     if old != new {
         repo.advance_branch(&branch, &old, &new)?;
     }
+    let without = match left {
+        0 => String::new(),
+        _ => format!(", without {} it had", crate::names::count(left, "commit")),
+    };
     report(
         json!({
             "branch": branch, "from": old, "commit": new, "commits_left": left, "saved": saved,
         }),
         format!(
-            "{branch} is at {} now, without {left} commits it had\n  to reverse this: fit reset {} --branch {branch}",
+            "{branch} is at {} now{without}\n  to reverse this: fit reset {} --branch {branch}",
             short(&new),
             short(&old)
         ),

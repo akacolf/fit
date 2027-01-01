@@ -875,6 +875,15 @@ fn api_says_what_it_did_not_find() {
         let way = format!("fit api DELETE {right}");
         assert!(e["message"].as_str().unwrap().contains(&way), "{e}");
     }
+    // Most likely from an empty variable of the shell.
+    let asked = s.sent().len();
+    s.err(&["api", "repos/o/n/actions/runs//jobs"], "bad_arguments");
+    assert_eq!(s.sent().len(), asked);
+    // Not every 404 is a doubt.
+    let none = json!({ "message": "Branch not protected" });
+    s.answer("GET repos/o/n/branches/main/protection", 404, none);
+    let (message, _) = said("repos/o/n/branches/main/protection");
+    assert!(!message.contains("may not see"), "{message}");
     // These are something of their own.
     s.answer("GET issues", 200, json!([]));
     assert_eq!(s.fit(&["api", "issues"])["path"], "issues");

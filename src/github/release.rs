@@ -260,7 +260,10 @@ pub fn run(repo: Option<&Repo>, cwd: &Path, args: Release) -> Result<Report> {
             let release = find(&hub, &tag)?;
             done(
                 json!({ "release": facts(&release) }),
-                format!("attached {} files to {tag}", files.len()),
+                format!(
+                    "attached {} to {tag}",
+                    crate::names::count(files.len() as u64, "file")
+                ),
             )
         }
         Cmd::Download { tag, files, dir } => {
@@ -302,7 +305,11 @@ pub fn run(repo: Option<&Repo>, cwd: &Path, args: Release) -> Result<Report> {
                 crate::sys::replace(&part, &path)?;
                 saved.push(path);
             }
-            let text = format!("saved {} files in {}", saved.len(), dir.display());
+            let text = format!(
+                "saved {} in {}",
+                crate::names::count(saved.len() as u64, "file"),
+                dir.display()
+            );
             done(json!({ "tag": tag, "files": saved }), text)
         }
         Cmd::Delete { tag } => {

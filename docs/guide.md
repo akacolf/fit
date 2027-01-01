@@ -246,7 +246,7 @@ have whatever starts your agents ask for `brief` in `fit evolve --json`.
 - **It has to show.** `--review` compares how often the problem came up before with how often it
   did since the merge, for as many commands. Before five more would have been expected, it says
   `too_early`; then `helped`, if it is half of that or less, or `no_help`, with how to take the
-  change back. It also counts by kind, so you can see which kinds of changes have earned trust.
+  change back. It says `not_counted` if `retro` counts the error as an answer since then. It also counts by kind, so you can see which kinds of changes have earned trust.
 - A squash or rebase merge makes new commits, so fit does not recognise the change and goes on
   saying `not_merged`.
 - What is wrong with fit itself can only be repaired in its own source. There, add the records of

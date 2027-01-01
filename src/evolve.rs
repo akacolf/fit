@@ -192,6 +192,8 @@ enum State {
     TooEarly,
     Helped,
     NoHelp,
+    /// It counts as an answer now, so nobody can tell.
+    NotCounted,
 }
 
 #[derive(Serialize)]
@@ -266,6 +268,10 @@ fn outcome(repo: &Repo, change: Change) -> Result<Outcome> {
     let Some(merged) = merged_at(repo, commit, &change.onto)? else {
         return state(State::NotMerged, change);
     };
+    // That it is not found any more would pass for a success.
+    if retro::no_longer_counts(&change.id) {
+        return state(State::NotCounted, change);
+    }
     let others: Vec<_> = change
         .others
         .iter()
@@ -308,6 +314,7 @@ pub fn review(repo: &Repo) -> Result<Report> {
             State::Open => format!("being worked on in {}", c.workspace),
             State::GivenUp => "given up".into(),
             State::NotMerged => format!("landed, but not merged into {}", c.onto),
+            State::NotCounted => "no longer counted: it is an answer, not trouble".into(),
             State::TooEarly => format!("too early to tell: {numbers}"),
             State::Helped => format!("helped: {numbers}"),
             State::NoHelp => format!(
@@ -398,7 +405,7 @@ pub fn evolve(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
                 // What was seen before the last change says nothing about it.
                 let is_due = last.is_none_or(|o| match o.state {
                     State::Open | State::NotMerged | State::TooEarly => false,
-                    State::GivenUp => true,
+                    State::GivenUp | State::NotCounted => true,
                     State::Helped | State::NoHelp => o.since.is_some_and(|n| n >= ENOUGH),
                 });
                 if is_due {

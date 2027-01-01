@@ -38,6 +38,18 @@ const ANSWERS: [&str; 9] = [
     "setup_failed",
 ];
 
+/// Whether an error of this command says how things are.
+fn is_answer(command: &str, code: &str) -> bool {
+    // People ask `api` whether something exists, and what it has no command for it cannot know.
+    ANSWERS.contains(&code) || (command, code) == ("api", "not_found")
+}
+
+/// Whether a finding, by its `id`, was counted by an earlier fit and is none any more.
+pub fn no_longer_counts(id: &str) -> bool {
+    let error = id.strip_prefix("error:").and_then(|e| e.rsplit_once(' '));
+    error.is_some_and(|(command, code)| is_answer(command, code))
+}
+
 /// Who can do something about it.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -220,7 +232,7 @@ impl Key {
             return files.map(Key::Conflicts).collect();
         }
         match &event.error {
-            Some(code) if !ANSWERS.contains(&code.as_str()) => vec![Key::Error {
+            Some(code) if !is_answer(&command, code) => vec![Key::Error {
                 command,
                 code: code.clone(),
             }],
@@ -510,6 +522,20 @@ mod tests {
             findings(&occasions(vec![vec![e]]))[0].id,
             "error:land target_busy"
         );
+    }
+
+    #[test]
+    fn that_something_does_not_exist_is_an_answer_of_api_only() {
+        let find = |command: &str| {
+            let mut e = at(0, "one", command);
+            e.error = Some("not_found".into());
+            findings(&occasions(vec![vec![e]]))
+        };
+        assert!(find("api").is_empty());
+        assert_eq!(find("run start")[0].id, "error:run start not_found");
+        assert!(no_longer_counts("error:api not_found"));
+        assert!(!no_longer_counts("error:run start not_found"));
+        assert!(!no_longer_counts("option:api --jq"));
     }
 
     #[test]

@@ -1102,7 +1102,7 @@ fn wait_and_show(hub: &Hub, pull: &Value, limit: Option<Duration>, logs: usize) 
             .with(facts));
         }
         if overall == "none" {
-            if let Some(e) = in_conflict(hub, pull, &facts)? {
+            if let Some(e) = in_conflict(hub, pull, &facts) {
                 return Err(e);
             }
             return Err(Error::new(
@@ -1138,11 +1138,14 @@ fn wait_and_show(hub: &Hub, pull: &Value, limit: Option<Duration>, logs: usize) 
 
 /// Workflows for pull requests do not run on one that conflicts with its base, so that is the
 /// likely reason if nothing has checked it.
-fn in_conflict(hub: &Hub, pull: &Value, facts: &Value) -> Result<Option<Error>> {
+fn in_conflict(hub: &Hub, pull: &Value, facts: &Value) -> Option<Error> {
     let number = &pull["number"];
-    let now = hub.get(&hub.path(&format!("/pulls/{number}")))?;
+    // Without an answer, it is still true that nothing has checked it.
+    let Ok(now) = hub.get(&hub.path(&format!("/pulls/{number}"))) else {
+        return None;
+    };
     if now["mergeable"] != false || now["head"]["sha"] != pull["head"]["sha"] {
-        return Ok(None);
+        return None;
     }
     let base = str_of(&now["base"]["ref"]);
     let mut facts = facts.clone();
@@ -1154,7 +1157,7 @@ fn in_conflict(hub: &Hub, pull: &Value, facts: &Value) -> Result<Option<Error>> 
          which says how to settle the conflict, then fit sync; and push",
         short(str_of(&pull["head"]["sha"]))
     );
-    Ok(Some(Error::new("pr_conflict", text).with(facts)))
+    Some(Error::new("pr_conflict", text).with(facts))
 }
 
 fn line_comment(comment: &Value) -> Value {

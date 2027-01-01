@@ -204,7 +204,7 @@ fn undo_leaves_files_that_are_ignored_again() {
     assert_eq!(read(&ws, "deps/a/x"), "installed");
     assert_eq!(read(&ws, "my.env"), "secret");
     assert!(!ws.join("new.txt").exists());
-    assert_eq!(fit(&ws, &["status"])["files"], json!([]));
+    assert_eq!(fit(&ws, &["status"])["changes"], json!([]));
 
     // There and back again, as long as they are the same.
     let previous = undone["previous"].as_str().unwrap();
@@ -223,9 +223,19 @@ fn undo_leaves_files_that_are_ignored_again() {
     assert_eq!(read(&ws, "my.env"), "secret");
     assert_eq!(read(&ws, "deps/a/x"), "installed");
 
+    // The rules are as before, but what was saved meanwhile is still part of the workspace.
+    fs::remove_file(ws.join(".gitignore")).unwrap();
+    fit(&ws, &["checkpoint"]);
+    write(&ws, ".gitignore", "deps/\n*.env\n");
+    write(&ws, "new.txt", "new");
+    fit(&ws, &["checkpoint"]);
+    fit(&ws, &["undo", "--steps", "2"]);
+    assert_eq!(read(&ws, "deps/a/x"), "installed");
+    assert!(!ws.join("new.txt").exists());
+
     // A command that changes the rules is one step.
     fit(&ws, &["revert", "main"]);
-    assert!(!ws.join(".gitignore").exists());
+    assert_ne!(read(&ws, ".gitignore"), "deps/\n*.env\n");
     fit(&ws, &["undo"]);
     assert_eq!(read(&ws, ".gitignore"), "deps/\n*.env\n");
     assert_eq!(read(&ws, "deps/a/x"), "installed");

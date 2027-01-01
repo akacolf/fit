@@ -250,9 +250,9 @@ pub fn staged_tree(index: &Path) -> Option<Oid> {
 /// far as they differ. Refuses, changing nothing, if a file that would change has edits
 /// that the index does not have.
 ///
-/// With `spare`, files that go, were not ignored, and are ignored in `to`, stay on disk, other
-/// than those that `spare` has: an edit of `.gitignore` made them part of `from`, and they can
-/// be all that a package manager installed.
+/// With `spare`, files that go and are ignored in `to` stay on disk, other than those that
+/// `spare` has: an edit of `.gitignore` made them part of `from`, and they can be all that a
+/// package manager installed.
 pub fn switch(repo: &Repository, from: &Tree, to: &Tree, spare: Option<&Tree>) -> Result<()> {
     let top = top_of(repo)?;
     let mut index = index_of(repo)?;
@@ -328,16 +328,13 @@ pub fn switch(repo: &Repository, from: &Tree, to: &Tree, spare: Option<&Tree>) -
     // From here on, files change.
     let rules = |path: &[u8]| path == b".gitignore" || path.ends_with(b"/.gitignore");
     let mut kept = HashSet::new();
-    if let Some(spare) = spare
-        && all.iter().any(|c| rules(&c.path))
-    {
+    if let Some(spare) = spare {
         let taken = taken_by(write.iter().map(|e| folded(&e.path)));
         for (path, absent) in &remove {
             if !absent
                 && !rules(path)
                 && !taken.hold(&folded(path))
                 && spare.get_path(as_path(path)).is_err()
-                && !repo.is_path_ignored(as_path(path))?
             {
                 kept.insert(path.clone());
             }

@@ -348,10 +348,27 @@ impl Refs {
             return Err(Error::new("git_failed", format!("{name} has moved")));
         }
         if alone && keep {
-            fs::create_dir_all(own.parent().unwrap_or(&self.common))?;
             let held = self.common.join(format!("{name}.lock"));
             let busy = || Error::new("git_failed", format!("another program is changing {name}"));
-            let _held = LockFile::take(held, lockfile::PATIENCE)?.ok_or_else(busy)?;
+            let take = || {
+                fs::create_dir_all(own.parent().unwrap_or(&self.common))?;
+                LockFile::take(held.clone(), lockfile::PATIENCE)
+            };
+            // Others remove the directory while it is empty.
+            let lost = |e: &std::io::Error| {
+                e.kind() == NotFound
+                    || sys::in_use(e)
+                    || (cfg!(target_os = "macos") && e.kind() == std::io::ErrorKind::InvalidInput)
+            };
+            let start = std::time::Instant::now();
+            let _held = loop {
+                match take() {
+                    Err(e) if lost(&e) && start.elapsed() < lockfile::PATIENCE => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    done => break done?.ok_or_else(busy)?,
+                }
+            };
             if !own.is_file() {
                 let new = self.common.join("packed-refs.fit");
                 let mut file = File::create(&new)?;
@@ -811,6 +828,68 @@ mod tests {
         let there = git(at, &["for-each-ref", "--format=%(refname)"]);
         let there: Vec<&str> = there.lines().collect();
         assert_eq!(there, wanted);
+    }
+
+    /// Git and libgit2 remove directories that are empty, also those that another program has
+    /// just made for a ref.
+    #[test]
+    fn refs_can_be_written_while_empty_directories_are_removed() {
+        use crate::git::Expect;
+        let tmp = tempfile::tempdir().unwrap();
+        let at = tmp.path();
+        git(at, &["init", "-q", "-b", "main"]);
+        git(at, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let id = git(at, &["rev-parse", "HEAD"]);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let problems = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let dirs = [
+                    "refs/fit/ws",
+                    "refs/heads/x",
+                    "refs/heads/y",
+                    "logs/refs/heads/x",
+                ];
+                let dirs = dirs.map(|dir| at.join(".git").join(dir));
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    for dir in &dirs {
+                        let _ = fs::remove_dir(dir);
+                    }
+                }
+            });
+            let all = Git::at(at);
+            let mut problems = Vec::new();
+            for i in 0..150 {
+                let mut check = |what: &str, done: crate::error::Result<()>| {
+                    if let Err(e) = done {
+                        problems.push(format!("{i} {what}: {}", e.message));
+                    }
+                };
+                let (ws, x) = ("refs/fit/ws/one", "refs/heads/x/one");
+                check("new", all.update_ref(ws, &id, Expect::Missing));
+                check("delete", all.delete_ref(ws, Some(&id)));
+                check("new branch", all.update_ref(x, &id, Expect::Missing));
+                if i % 3 == 0 {
+                    check("pack", all.pack_refs().map(drop));
+                }
+                check("rename", all.rename_branch("x/one", "y/two"));
+                let there = all.commit_id("refs/heads/y/two").is_ok();
+                if !there {
+                    check(
+                        "lost",
+                        Err(crate::error::Error::new("lost", "the branch is gone")),
+                    );
+                }
+                check("delete", all.delete_ref(x, None));
+                check("delete", all.delete_ref("refs/heads/y/two", None));
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            problems
+        });
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+        assert_eq!(
+            git(at, &["for-each-ref", "--format=%(refname)"]),
+            "refs/heads/main"
+        );
     }
 
     #[test]

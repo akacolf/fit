@@ -708,7 +708,21 @@ impl Git {
                 let _alone = refs
                     .map(|refs| refs.take_out(&from, &id, true))
                     .transpose()?;
-                Ok(when_free(|| branch.rename(new, false).map(drop))?)
+                // libgit2 deletes the old name before it has the lock on the new one. If it does
+                // not get that, the branch has to be back, for the next try or for good.
+                let gone = |name: &str| {
+                    let found = r.find_reference(name);
+                    found.is_err_and(|e| e.code() == store::ErrorCode::NotFound)
+                };
+                let rename = || {
+                    let done = branch.rename(new, false).map(drop);
+                    if done.is_err() && gone(&from) && gone(&to) {
+                        let id = Oid::from_str_ext(&id, r.object_format())?;
+                        when_free(|| r.reference(&from, id, false, "fit").map(drop))?;
+                    }
+                    done
+                };
+                Ok(when_free(rename)?)
             })
         })
     }
@@ -1804,18 +1818,41 @@ pub fn renew_entries(
 
 /// Try again while another program has the lock on a ref or on the settings. Nothing was changed
 /// then. `fit gc` and `git pack-refs` take that of each ref for a moment.
-fn when_free<T>(
+pub fn when_free<T>(
     mut change: impl FnMut() -> std::result::Result<T, store::Error>,
 ) -> std::result::Result<T, store::Error> {
     let start = Instant::now();
     loop {
         match change() {
-            Err(e) if e.code() == store::ErrorCode::Locked && start.elapsed() < PATIENCE => {
+            Err(e)
+                if (e.code() == store::ErrorCode::Locked || lost_directory(&e))
+                    && start.elapsed() < PATIENCE =>
+            {
                 std::thread::sleep(Duration::from_millis(5));
             }
             done => return done,
         }
     }
+}
+
+/// Whether the directory for a ref or its log was gone again before there was a file in it, as
+/// whoever deletes or packs refs removes those that are empty. macOS can call that an invalid
+/// argument. Windows has several reasons for it, in the language of the user, so there any will do.
+fn lost_directory(e: &store::Error) -> bool {
+    let what = e.message();
+    let place = [
+        "failed to create locked file",
+        "cannot access component in path",
+        "could not open",
+        "failed to make directory",
+    ];
+    // Not the settings: their directory does not come and go.
+    (what.contains("/refs/") || what.contains("/logs/"))
+        && place.iter().any(|start| what.starts_with(start))
+        && (cfg!(windows)
+            || e.code() == store::ErrorCode::NotFound
+            || what.contains("No such file or directory")
+            || (cfg!(target_os = "macos") && what.contains("Invalid argument")))
 }
 
 /// Flush refs to disk before they take effect, so that a power cut cannot leave

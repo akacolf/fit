@@ -356,7 +356,8 @@ impl Refs {
             };
             // Others remove the directory while it is empty.
             let lost = |e: &std::io::Error| {
-                e.kind() == NotFound
+                // That it exists is said of a directory that was there, and then was not.
+                matches!(e.kind(), NotFound | std::io::ErrorKind::AlreadyExists)
                     || sys::in_use(e)
                     || (cfg!(target_os = "macos") && e.kind() == std::io::ErrorKind::InvalidInput)
             };

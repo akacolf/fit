@@ -21,7 +21,7 @@ to your `PATH`. To choose a version or another directory, set `FIT_VERSION` or
 `FIT_INSTALL_DIR` for `sh`:
 
 ```sh
-curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.18.1 sh
+curl -fsSL https://github.com/akacolf/fit/releases/latest/download/install.sh | FIT_VERSION=0.18.2 sh
 ```
 
 ### On Windows

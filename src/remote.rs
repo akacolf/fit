@@ -532,8 +532,9 @@ pub fn pull(
         Err(files) => return Err(pull_conflict(repo, &branch, &remote, &theirs, files)?),
     };
     let text = format!(
-        "{branch} is now at {}, with {new} new commits from {remote}{}\n  to bring them into a workspace: fit sync",
+        "{branch} is now at {}, with {} from {remote}{}\n  to bring them into a workspace: fit sync",
         short(&commit),
+        crate::names::count(new, "new commit"),
         if how == "merged" { " merged in" } else { "" },
     );
     done(how, &commit, new, text)

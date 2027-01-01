@@ -100,8 +100,9 @@ pub fn merge(repo: &Repo, cwd: &Path, args: Args) -> Result<Report> {
     report(
         json!({ "branch": branch, "commit": commit, "result": how, "new_commits": new }),
         format!(
-            "{branch} is now at {}, with {new} new commits from {}\n  to bring them into a workspace: fit sync",
+            "{branch} is now at {}, with {} from {}\n  to bring them into a workspace: fit sync",
             short(&commit),
+            crate::names::count(new, "new commit"),
             args.from
         ),
     )

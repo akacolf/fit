@@ -768,6 +768,8 @@ fn nothing_at(mut error: Error, hub: &Hub, method: &str, path: &str) -> Error {
     let asked = format!(" at {path}");
     let guess = match &meant {
         Some(meant) => format!("{asked}; perhaps you mean: fit api {method} {meant}"),
+        // Anything else that GitHub says is an answer, such as "Branch not protected".
+        None if !error.message.contains("said: Not Found ") => asked,
         None => format!("{asked} (or your account may not see it)"),
     };
     error.message = error.message.replace(&hub.perhaps_elsewhere(), &guess);
@@ -811,6 +813,12 @@ pub fn api(
         return Err(Error::new(
             "bad_arguments",
             "give the path only, as in: repos/{owner}/{repo}/labels",
+        ));
+    }
+    if path.split('?').next().is_some_and(|p| p.contains("//")) {
+        return Err(Error::new(
+            "bad_arguments",
+            format!("nothing was asked: a part of {path} is empty; was a variable of the shell?"),
         ));
     }
     // There is nothing else that this could ask for. What changes something is refused instead.

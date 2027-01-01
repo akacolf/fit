@@ -81,7 +81,10 @@ pub fn run(repo: &Repo) -> Result<Report> {
     let refs = repo.git.pack_refs().unwrap_or(false);
     report(
         json!({ "packed": all.len(), "refs_packed": refs }),
-        format!("put {} objects into one file", all.len()),
+        format!(
+            "put {} into one file",
+            crate::names::count(all.len() as u64, "object")
+        ),
     )
 }
 

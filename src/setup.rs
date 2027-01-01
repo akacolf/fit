@@ -81,8 +81,9 @@ pub fn init(cwd: &Path, dir: Option<&Path>, args: Init) -> Result<Report> {
             "path": dir, "created": true, "branch": branch, "commit": commit, "files": files,
         }),
         format!(
-            "created a repository at {} with {files} files in its first commit",
-            dir.display()
+            "created a repository at {} with {} in its first commit",
+            dir.display(),
+            crate::names::count(files as u64, "file")
         ),
     )
 }

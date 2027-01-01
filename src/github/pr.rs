@@ -8,6 +8,7 @@ use super::{
 use crate::commands::{Report, in_parallel, short};
 use crate::error::{Error, Result};
 use crate::git::Git;
+use crate::names;
 use crate::remote::{self, branch_or_default};
 use crate::repo::Repo;
 use crate::settings;
@@ -796,10 +797,10 @@ fn show(hub: &Hub, pull: &Value) -> Result<Report> {
 
     let mut text = line(pull);
     text += &format!(
-        "{}\n{} commits, {} files, +{} -{}",
+        "{}\n{}, {}, +{} -{}",
         str_of(&pull["html_url"]),
-        pull["commits"],
-        pull["changed_files"],
+        names::count(pull["commits"].as_u64().unwrap_or_default(), "commit"),
+        names::count(pull["changed_files"].as_u64().unwrap_or_default(), "file"),
         pull["additions"],
         pull["deletions"]
     );
@@ -849,7 +850,10 @@ fn changed_files(hub: &Hub, number: &Value, at: &str, stat: bool) -> Result<Repo
         }));
     }
     if stat {
-        text += &format!("{} files, +{added} -{deleted}\n", files.len());
+        text += &format!(
+            "{}, +{added} -{deleted}\n",
+            names::count(files.len() as u64, "file")
+        );
     }
     done(json!({ "number": number, "files": files }), text)
 }

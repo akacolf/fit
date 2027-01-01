@@ -9,6 +9,14 @@ use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+/// `1 file`, or `2 files`.
+pub fn count(number: impl Into<u64>, of_what: &str) -> String {
+    match number.into() {
+        1 => format!("1 {of_what}"),
+        number => format!("{number} {of_what}s"),
+    }
+}
+
 /// A name as text.
 pub fn shown(name: &[u8]) -> String {
     match std::str::from_utf8(name) {

@@ -703,13 +703,18 @@ impl Git {
     /// Rename a branch, along with its settings and wherever it is checked out.
     pub fn rename_branch(&self, name: &str, new: &str) -> Result<()> {
         self.with(|r| {
-            let mut branch = r.find_branch(name, BranchType::Local)?;
+            let full = format!("refs/heads/{name}");
+            // `find_branch` says of any trouble that there is no such branch.
+            let mut branch = match when_free(|| r.find_reference(&full)) {
+                Ok(found) => store::Branch::wrap(found),
+                Err(_) => r.find_branch(name, BranchType::Local)?,
+            };
             let id = branch
                 .get()
                 .target()
                 .map_or(String::new(), |id| id.to_string());
             let none = "0".repeat(id.len());
-            let (from, to) = (format!("refs/heads/{name}"), format!("refs/heads/{new}"));
+            let (from, to) = (full, format!("refs/heads/{new}"));
             let changes = [(&*from, id.clone(), none.clone()), (&*to, none, id.clone())];
             hooks::around_refs(r, &changes, || {
                 let refs = self.known_refs();
@@ -719,7 +724,8 @@ impl Git {
                 // libgit2 deletes the old name before it has the lock on the new one. If it does
                 // not get that, the branch has to be back, for the next try or for good.
                 let gone = |name: &str| {
-                    let found = r.find_reference(name);
+                    // Not knowing it because of a passing trouble would lose the branch.
+                    let found = when_free(|| r.find_reference(name));
                     found.is_err_and(|e| e.code() == store::ErrorCode::NotFound)
                 };
                 let rename = || {

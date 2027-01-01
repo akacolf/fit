@@ -9,8 +9,8 @@ pub use libgit2_sys as raw;
 
 // Objects and refs.
 pub use git2::{
-    Binding, BranchType, Commit, ObjectFormat, ObjectType, Oid, Repository, RepositoryInitOptions,
-    RepositoryOpenFlags, ResetType, Revwalk, Signature, Sort, Tree,
+    Binding, Branch, BranchType, Commit, ObjectFormat, ObjectType, Oid, Repository,
+    RepositoryInitOptions, RepositoryOpenFlags, ResetType, Revwalk, Signature, Sort, Tree,
 };
 
 // The index and the working tree.

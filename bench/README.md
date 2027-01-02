@@ -112,7 +112,7 @@ no gain. If tests can run side by side, `--jobs 4` helps more.
 ## Everyday steps
 
 One agent does the same steps with git, Jujutsu and fit, in turns, in a repository with 10,000 files:
-`main` after fit 0.18.3 (not released yet), git 2.56.1 and jj 0.48.0, on 2027-01-02. Medians of three fresh machines each. Every step ran 9
+fit 0.18.5 (built before its version number was raised from 0.18.3), git 2.56.1 and jj 0.48.0, on 2027-01-02. Medians of three fresh machines each. Every step ran 9
 times on each with each tool, `clone` and `branch and working tree` 5 times. `-` means that the step was not
 measured with that tool. First come the steps at which fit does worst against the faster of the others:
 
@@ -214,7 +214,7 @@ large repository. With `profile`, it shows in which functions the time goes.
 ## Many agents at the same moment
 
 1, 5 or 20 agents start at the same moment in one repository. Each makes a workspace (with git a worktree) and
-then, 10 times, edits a file, adds one, asks for the status and saves. `main` after fit 0.18.3 (not released yet),
+then, 10 times, edits a file, adds one, asks for the status and saves. fit 0.18.5 (built before its version number was raised from 0.18.3),
 git 2.56.1 and jj 0.48.0, on 2027-01-02, medians of three fresh machines each. Afterwards, every save was looked up in the repository: no
 tool lost one, and all repositories were sound.
 

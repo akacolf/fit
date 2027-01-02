@@ -73,7 +73,7 @@ irm https://github.com/akacolf/fit/releases/latest/download/install.ps1 | iex
 ```
 
 With Homebrew: `brew install akacolf/fit/fit`. There are also
-[packages for Scoop, Debian, Fedora and cargo](docs/install.md#other-ways).
+[packages for winget, Scoop, Debian, Fedora and cargo](docs/install.md#other-ways).
 
 The two install commands also teach the coding agents on your computer to use fit. To try it first
 without that, on macOS and Linux:

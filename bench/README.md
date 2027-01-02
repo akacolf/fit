@@ -112,72 +112,74 @@ no gain. If tests can run side by side, `--jobs 4` helps more.
 ## Everyday steps
 
 One agent does the same steps with git, Jujutsu and fit, in turns, in a repository with 10,000 files:
-fit 0.18.5 (built before its version number was raised from 0.18.3), git 2.56.1 and jj 0.48.0, on 2027-01-02. Medians of three fresh machines each. Every step ran 9
-times on each with each tool, `clone` and `branch and working tree` 5 times. `-` means that the step was not
-measured with that tool. First come the steps at which fit does worst against the faster of the others:
+fit after 0.18.5, with pull requests 157, 158 and 160, git 2.56.1 and jj 0.48.0, on 2027-01-02.
+Medians of three fresh machines each. Every step ran 9 times on each with each tool,
+`clone` and `branch and working tree` 5 times. `-` means that the step was not measured with that tool. First come the steps at which fit does worst against the faster of the others:
 
 | Step | Linux, git | Linux, jj | Linux, fit | macOS, git | macOS, jj | macOS, fit | fit is behind on |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| status, 10 renamed files | 15.3 ms | 49 ms | 15.8 ms | 28 ms | 63 ms | 32 ms | 6 of 6 |
-| clone | 306 ms | 707 ms | 319 ms | 1638 ms | 2073 ms | 1093 ms | 3 of 6 |
-| history, 20 commits | 2.1 ms | 33 ms | 2.1 ms | 10.4 ms | 41 ms | 8.4 ms | 1 of 6 |
-| list the files | 2.6 ms | 61 ms | 2.5 ms | 10.6 ms | 64 ms | 8.9 ms | 0 of 6 |
-| status, 10 new files | 12.9 ms | 49 ms | 11.6 ms | 27 ms | 71 ms | 25 ms | 0 of 6 |
-| who changed a line, 1000 commits | 19.3 ms | 107 ms | 17.7 ms | 45 ms | 139 ms | 34 ms | 0 of 6 |
-| diff, 1 file changed | 9.1 ms | 47 ms | 7.9 ms | 26 ms | 71 ms | 21 ms | 0 of 6 |
-| switch branch, 50 files differ | 18.2 ms | 57 ms | 16.7 ms | 36 ms | 69 ms | 32 ms | 0 of 6 |
-| diff of 2 commits, 50 files | 4.9 ms | 36 ms | 3.9 ms | 13.3 ms | 42 ms | 9.9 ms | 1 of 6 |
-| merge 2 branches, 20 files each | 38 ms | 54 ms | 26 ms | 61 ms | 64 ms | 44 ms | 0 of 6 |
-| status, 10 deleted files | 14.7 ms | 50 ms | 10.4 ms | 29 ms | 70 ms | 20 ms | 0 of 6 |
-| status, 1 file changed | 13.6 ms | 49 ms | 7.9 ms | 31 ms | 65 ms | 19.2 ms | 0 of 6 |
-| undo a save of 10 files | 25 ms | 56 ms | 12.6 ms | 32 ms | 54 ms | 22 ms | 0 of 6 |
-| save 50 changed files | 42 ms | 75 ms | 27 ms | 114 ms | 127 ms | 73 ms | 0 of 6 |
-| fetch 1 commit | 25 ms | 58 ms | 16.2 ms | 72 ms | 114 ms | 33 ms | 0 of 6 |
-| status, nothing changed | 13.0 ms | 30 ms | 7.7 ms | 23 ms | 29 ms | 13.9 ms | 0 of 6 |
-| save 10 renamed files | 29 ms | 66 ms | 16.1 ms | 56 ms | 86 ms | 32 ms | 0 of 6 |
-| pull 1 commit | 47 ms | 111 ms | 27 ms | 115 ms | 174 ms | 45 ms | 0 of 6 |
-| search in all files | 41 ms | - | 22 ms | 244 ms | - | 138 ms | 0 of 6 |
-| save 10 new files | 30 ms | 64 ms | 15.7 ms | 56 ms | 79 ms | 28 ms | 0 of 6 |
-| status of the main tree | 12.7 ms | - | 6.9 ms | 33 ms | - | 18.1 ms | 0 of 6 |
-| save 10 deleted files | 28 ms | 65 ms | 14.2 ms | 56 ms | 77 ms | 32 ms | 0 of 6 |
-| push 1 commit | 24 ms | 56 ms | 11.3 ms | 92 ms | 118 ms | 24 ms | 0 of 6 |
-| save 1 changed file | 28 ms | 64 ms | 10.6 ms | 69 ms | 90 ms | 25 ms | 0 of 6 |
-| branch and working tree | 264 ms | - | 90 ms | 968 ms | - | 243 ms | 0 of 6 |
+| history, 20 commits | 1.9 ms | 29 ms | 1.9 ms | 11.4 ms | 44 ms | 8.9 ms | 1 of 6 |
+| diff, 1 file changed | 7.6 ms | 57 ms | 7.3 ms | 14.6 ms | 43 ms | 13.2 ms | 1 of 6 |
+| status, 10 new files | 12.1 ms | 60 ms | 10.9 ms | 22 ms | 53 ms | 19.1 ms | 0 of 6 |
+| who changed a line, 1000 commits | 25 ms | 156 ms | 24 ms | 37 ms | 122 ms | 30 ms | 0 of 6 |
+| switch branch, 50 files differ | 19.2 ms | 70 ms | 15.7 ms | 30 ms | 58 ms | 26 ms | 0 of 6 |
+| list the files | 3.0 ms | 68 ms | 2.3 ms | 8.8 ms | 54 ms | 7.7 ms | 1 of 6 |
+| status, 10 renamed files | 13.9 ms | 60 ms | 10.7 ms | 26 ms | 52 ms | 21 ms | 0 of 6 |
+| diff of 2 commits, 50 files | 6.0 ms | 44 ms | 4.8 ms | 10.8 ms | 33 ms | 8.1 ms | 0 of 6 |
+| merge 2 branches, 20 files each | 34 ms | 68 ms | 32 ms | 49 ms | 50 ms | 37 ms | 0 of 6 |
+| save 50 changed files | 38 ms | 89 ms | 27 ms | 102 ms | 105 ms | 55 ms | 0 of 6 |
+| undo a save of 10 files | 20 ms | 62 ms | 14.3 ms | 29 ms | 47 ms | 20 ms | 0 of 6 |
+| status, 10 deleted files | 13.8 ms | 58 ms | 9.8 ms | 28 ms | 65 ms | 19.3 ms | 0 of 6 |
+| status, nothing changed | 12.0 ms | 26 ms | 7.9 ms | 29 ms | 32 ms | 17.9 ms | 0 of 6 |
+| status, 1 file changed | 11.8 ms | 57 ms | 7.0 ms | 20 ms | 44 ms | 12.3 ms | 0 of 6 |
+| search in all files | 46 ms | - | 21 ms | 152 ms | - | 86 ms | 0 of 6 |
+| status of the main tree | 10.3 ms | - | 4.8 ms | 29 ms | - | 16.8 ms | 0 of 6 |
+| save 10 renamed files | 27 ms | 76 ms | 14.8 ms | 50 ms | 65 ms | 26 ms | 0 of 6 |
+| save 10 new files | 28 ms | 76 ms | 14.8 ms | 54 ms | 64 ms | 25 ms | 0 of 6 |
+| save 10 deleted files | 27 ms | 76 ms | 14.0 ms | 50 ms | 76 ms | 25 ms | 0 of 6 |
+| fetch 1 commit | 30 ms | 62 ms | 16.0 ms | 76 ms | 106 ms | 23 ms | 0 of 6 |
+| pull 1 commit | 53 ms | 126 ms | 27 ms | 102 ms | 143 ms | 34 ms | 0 of 6 |
+| clone | 286 ms | 664 ms | 110 ms | 1164 ms | 1576 ms | 476 ms | 0 of 6 |
+| save 1 changed file | 25 ms | 76 ms | 9.5 ms | 54 ms | 54 ms | 18.7 ms | 0 of 6 |
+| push 1 commit | 24 ms | 60 ms | 10.0 ms | 86 ms | 127 ms | 18.6 ms | 0 of 6 |
+| branch and working tree | 238 ms | - | 81 ms | 819 ms | - | 196 ms | 0 of 6 |
 
-**Where fit is slower:** `status` with renamed files, on all six machines. On Linux also `clone`, by about 4%.
-`history` is level there. Fit 0.18.2 was behind at six steps, and took about twice the time of git to switch
-branches and for the diff of two commits.
+**Where fit is slower:** at none of these steps by the medians, but `history` on Linux is level, and on single machines
+git was ahead at `history`, `diff` and listing files, as the last column shows. Fit 0.18.5 was behind at `status` with
+renamed files on all six machines, and at `clone` on Linux. The change to `status` was also measured
+[on its own](https://github.com/akacolf/fit/actions/runs/53309248633) that day. There, git was still ahead at `status`
+with renamed files on one of three macOS machines, and by 4 to 11% at four other steps on single macOS machines.
 
-**100,000 files**, on three Linux machines, with the same versions. Here fit is slower at `fetch` and `push`, by 5 to
-7%, and level at `history` and the diff of two commits:
+**100,000 files**, on three Linux machines, with the same versions. Here `history` is 5% slower than with git, a tenth of
+a millisecond, and the diff of two commits is level. Fit 0.18.5 was behind at `fetch` and `push`, by 5 to 7%:
 
 | Step | git | jj | fit | fit is behind on |
 | --- | ---: | ---: | ---: | ---: |
-| fetch 1 commit | 68 ms | 208 ms | 73 ms | 3 of 3 |
-| push 1 commit | 63 ms | 215 ms | 66 ms | 3 of 3 |
-| history, 20 commits | 2.4 ms | 155 ms | 2.4 ms | 2 of 3 |
-| diff, 1 file changed | 60 ms | 258 ms | 56 ms | 0 of 3 |
-| diff of 2 commits, 50 files | 6.2 ms | 145 ms | 6.2 ms | 1 of 3 |
-| merge 2 branches, 20 files each | 322 ms | 316 ms | 219 ms | 0 of 3 |
-| switch branch, 50 files differ | 110 ms | 309 ms | 83 ms | 0 of 3 |
-| list the files | 16.5 ms | 521 ms | 9.8 ms | 0 of 3 |
-| who changed a line, 1000 commits | 42 ms | 247 ms | 25 ms | 0 of 3 |
-| status, 10 renamed files | 144 ms | 278 ms | 72 ms | 0 of 3 |
-| status, 10 new files | 126 ms | 275 ms | 62 ms | 0 of 3 |
-| pull 1 commit | 195 ms | 521 ms | 93 ms | 0 of 3 |
-| status, 1 file changed | 120 ms | 262 ms | 56 ms | 0 of 3 |
-| status of the main tree | 121 ms | - | 55 ms | 0 of 3 |
-| status, nothing changed | 133 ms | 150 ms | 60 ms | 0 of 3 |
-| search in all files | 516 ms | - | 234 ms | 0 of 3 |
-| clone | 3022 ms | 6834 ms | 1281 ms | 0 of 3 |
-| status, 10 deleted files | 144 ms | 268 ms | 61 ms | 0 of 3 |
-| branch and working tree | 2819 ms | - | 999 ms | 0 of 3 |
-| save 50 changed files | 249 ms | 416 ms | 91 ms | 0 of 3 |
-| save 10 new files | 240 ms | 415 ms | 78 ms | 0 of 3 |
-| save 10 renamed files | 241 ms | 418 ms | 79 ms | 0 of 3 |
-| save 10 deleted files | 238 ms | 414 ms | 77 ms | 0 of 3 |
-| undo a save of 10 files | 239 ms | 310 ms | 69 ms | 0 of 3 |
-| save 1 changed file | 230 ms | 406 ms | 69 ms | 0 of 3 |
+| history, 20 commits | 2.0 ms | 123 ms | 2.1 ms | 2 of 3 |
+| diff of 2 commits, 50 files | 5.2 ms | 125 ms | 5.5 ms | 1 of 3 |
+| diff, 1 file changed | 56 ms | 256 ms | 50 ms | 0 of 3 |
+| switch branch, 50 files differ | 94 ms | 297 ms | 74 ms | 0 of 3 |
+| list the files | 12.9 ms | 426 ms | 8.7 ms | 0 of 3 |
+| merge 2 branches, 20 files each | 273 ms | 294 ms | 177 ms | 0 of 3 |
+| who changed a line, 1000 commits | 34 ms | 217 ms | 21 ms | 0 of 3 |
+| status, 10 new files | 109 ms | 271 ms | 54 ms | 0 of 3 |
+| search in all files | 413 ms | - | 202 ms | 0 of 3 |
+| status, nothing changed | 119 ms | 124 ms | 50 ms | 0 of 3 |
+| status, 1 file changed | 108 ms | 266 ms | 49 ms | 0 of 3 |
+| status of the main tree | 110 ms | - | 49 ms | 0 of 3 |
+| save 10 deleted files | 206 ms | 413 ms | 88 ms | 0 of 3 |
+| save 50 changed files | 214 ms | 425 ms | 96 ms | 0 of 3 |
+| save 10 renamed files | 201 ms | 404 ms | 86 ms | 0 of 3 |
+| save 10 new files | 203 ms | 409 ms | 84 ms | 0 of 3 |
+| status, 10 renamed files | 122 ms | 267 ms | 53 ms | 0 of 3 |
+| status, 10 deleted files | 127 ms | 264 ms | 52 ms | 0 of 3 |
+| save 1 changed file | 202 ms | 406 ms | 74 ms | 0 of 3 |
+| branch and working tree | 2677 ms | - | 932 ms | 0 of 3 |
+| clone | 2857 ms | 6250 ms | 932 ms | 0 of 3 |
+| undo a save of 10 files | 200 ms | 293 ms | 59 ms | 0 of 3 |
+| fetch 1 commit | 56 ms | 180 ms | 15.4 ms | 0 of 3 |
+| pull 1 commit | 164 ms | 471 ms | 35 ms | 0 of 3 |
+| push 1 commit | 55 ms | 182 ms | 11.2 ms | 0 of 3 |
 
 How each tool does a step is in `WAYS` in [`bench.py`](bench.py). All run with their defaults: no file
 system monitor, and git writes files with one thread. What to know to judge the numbers:
@@ -195,17 +197,17 @@ system monitor, and git writes files with one thread. What to know to judge the 
 - To make a workspace, fit clones the files on macOS. On Linux it writes them on all cores. In
   [an earlier run](https://github.com/akacolf/fit/actions/runs/52609266948) on Linux, git took 266 ms, git
   on all cores (`checkout.workers=0`) 145 ms, and fit 98 ms.
-- The macOS runners had a load of 16 to 22 when they started, the Linux ones of 2: trust Linux more.
+- The macOS runners had a load of 14 to 20 when they started, the Linux ones of 2: trust Linux more.
 
-The numbers come from the public runs with [10,000](https://github.com/akacolf/fit/actions/runs/53293432341) and
-[100,000 files](https://github.com/akacolf/fit/actions/runs/53293437616). Every measurement is in
-[`results/after-0.18.3`](results/after-0.18.3), also of CPU time. Older ones are in
-[`results/0.18.2`](results/0.18.2), [`results/0.17.5`](results/0.17.5) and
+The numbers come from the public runs with [10,000](https://github.com/akacolf/fit/actions/runs/53311883323) and
+[100,000 files](https://github.com/akacolf/fit/actions/runs/53311888471). Every measurement is in
+[`results/after-0.18.5`](results/after-0.18.5), also of CPU time. Older ones are in
+[`results/after-0.18.3`](results/after-0.18.3), [`results/0.18.2`](results/0.18.2), [`results/0.17.5`](results/0.17.5) and
 [`results/everyday`](results/everyday) (0.16.1).
 This recomputes the medians, with the worst ratio first:
 
 ```sh
-bench/bench.py summary bench/results/after-0.18.3/everyday-*.json
+bench/bench.py summary bench/results/after-0.18.5/everyday-*.json
 ```
 
 To measure again, start the workflow `bench.yml` with `what` set to `everyday`, and `files` to `100000` for the

@@ -44,9 +44,56 @@ pub fn fetch(git: &Git, remote: &str, refspecs: &[&str], prune: bool, depth: i32
     let r = git.open()?;
     let mut remote = r.find_remote(remote)?;
     if depth == 0 {
-        download(&r, &mut remote, refspecs)?;
+        match local(&String::from_utf8_lossy(remote.url_bytes())) {
+            // If it fails, libgit2 tries it in its own way, and says what is wrong.
+            Some(dir) => drop(take_new(&r, &dir, &remote, refspecs)),
+            None => download(&r, &mut remote, refspecs)?,
+        }
     }
     get(&r, &mut remote, refspecs, prune, depth)
+}
+
+/// `download`, from a repository on this computer. Also does nothing if anything is unusual.
+fn take_new(r: &Repository, dir: &Path, remote: &store::Remote, refspecs: &[&str]) -> Result<()> {
+    let (Some(wanted), Ok(there)) = (wanted_names(r, remote, refspecs), Repository::open(dir))
+    else {
+        return Ok(());
+    };
+    if r.object_format() != there.object_format() {
+        return Ok(());
+    }
+    let odb = r.odb()?;
+    let mut tips = Vec::new();
+    for reference in there.references()? {
+        let reference = reference?;
+        let Some(id) = reference.target() else {
+            continue;
+        };
+        if !String::from_utf8(reference.name_bytes().to_vec()).is_ok_and(|name| wanted(&name))
+            || odb.exists(id)
+        {
+            continue;
+        }
+        // Such as a tag with a message.
+        if there.find_commit(id).is_err() {
+            return Ok(());
+        }
+        tips.push(id);
+    }
+    if tips.is_empty() {
+        return Ok(());
+    }
+    let mut known = Vec::new();
+    for reference in r.references()? {
+        if let Ok(commit) = reference.and_then(|found| found.peel_to_commit())
+            && there.find_commit(commit.id()).is_ok()
+        {
+            known.push(commit.id());
+        }
+    }
+    store(&mut new_objects(&there, r, &tips, &known, MANY)?, r)?;
+    note("took what is new");
+    Ok(())
 }
 
 /// How many commits to tell a server about, at most.
@@ -498,6 +545,96 @@ fn is_whole(from: &Repository, objects: &Objects) -> Result<bool> {
     Ok(true)
 }
 
+/// With more new objects than this, as if a big directory got another name, it pays to look for
+/// those that are only somewhere else now.
+const MANY: usize = 10_000;
+
+/// What `to`, which has the `known` commits, lacks of others. For that, libgit2 reads all
+/// directories of the known ones, which in a big repository takes longer than all else. This
+/// compares each new commit with its parents instead, and so only reads what differs.
+fn new_objects<'a>(
+    from: &'a Repository,
+    to: &Repository,
+    tips: &[Oid],
+    known: &[Oid],
+    many: usize,
+) -> Result<store::PackBuilder<'a>> {
+    let walk = || -> Result<_> {
+        let mut walk = from.revwalk()?;
+        for id in tips {
+            walk.push(*id)?;
+        }
+        for id in known {
+            walk.hide(*id)?;
+        }
+        Ok(walk)
+    };
+    let mut pack = from.packbuilder()?;
+    pack.set_threads(0); // one for each core
+    let mut seen = HashSet::new();
+    // Where the history is cut off, the parents of a commit may be missing.
+    let mut quick = !from.is_shallow() && !to.is_shallow();
+    if quick {
+        for id in walk()? {
+            let commit = from.find_commit(id?)?;
+            let parents = commit.parents().map(|parent| parent.tree());
+            let parents: Vec<_> = parents.collect::<std::result::Result<_, _>>()?;
+            pack.insert_object(commit.id(), None)?;
+            insert_changed(from, &mut pack, &commit.tree()?, &parents, &mut seen)?;
+            if seen.len() > many {
+                quick = false;
+                break;
+            }
+        }
+    }
+    if !quick {
+        pack = from.packbuilder()?;
+        pack.set_threads(0);
+        pack.insert_walk(&mut walk()?)?;
+    }
+    Ok(pack)
+}
+
+/// Add a directory, without what one of `others`, the same directory in other commits, has at the
+/// same place.
+fn insert_changed(
+    from: &Repository,
+    pack: &mut store::PackBuilder,
+    tree: &store::Tree,
+    others: &[store::Tree],
+    seen: &mut HashSet<Oid>,
+) -> Result<()> {
+    // What was left out of one that was seen is in a commit that is known, or is sent too.
+    if others.iter().any(|other| other.id() == tree.id()) || !seen.insert(tree.id()) {
+        return Ok(());
+    }
+    pack.insert_object(tree.id(), None)?;
+    for entry in tree {
+        let same: Vec<_> = others
+            .iter()
+            .filter_map(|other| other.get_name_bytes(entry.name_bytes()))
+            .collect();
+        if same.iter().any(|other| other.id() == entry.id()) {
+            continue;
+        }
+        match entry.kind() {
+            Some(ObjectType::Tree) => {
+                let others: Vec<_> = same
+                    .iter()
+                    .filter(|other| other.kind() == Some(ObjectType::Tree))
+                    .map(|other| from.find_tree(other.id()))
+                    .collect::<std::result::Result<_, _>>()?;
+                insert_changed(from, pack, &from.find_tree(entry.id())?, &others, seen)?;
+            }
+            Some(ObjectType::Blob) if seen.insert(entry.id()) => {
+                pack.insert_object(entry.id(), None)?;
+            }
+            _ => {} // a submodule, whose commits are elsewhere
+        }
+    }
+    Ok(())
+}
+
 fn store(pack: &mut store::PackBuilder, to: &Repository) -> Result<()> {
     if pack.object_count() == 0 {
         return Ok(());
@@ -708,21 +845,20 @@ fn push_here(
         return refuse("it does not allow deletions");
     }
     if let Some(new) = new {
-        let mut pack = r.packbuilder()?;
         let object = r.find_object(new, None)?;
-        if object.as_tag().is_some() {
-            pack.insert_object(new, None)?;
-        }
-        let mut walk = r.revwalk()?;
-        walk.push(object.peel_to_commit()?.id())?;
+        let tip = object.peel_to_commit()?.id();
+        let mut known = Vec::new();
         for reference in there.references()? {
             if let Ok(commit) = reference?.peel_to_commit()
                 && r.find_commit(commit.id()).is_ok()
             {
-                walk.hide(commit.id())?;
+                known.push(commit.id());
             }
         }
-        pack.insert_walk(&mut walk)?;
+        let mut pack = new_objects(r, &there, &[tip], &known, MANY)?;
+        if object.as_tag().is_some() {
+            pack.insert_object(new, None)?;
+        }
         store(&mut pack, &there)?;
     }
     let (from, to) = (or_zeros(old, r), or_zeros(new, r));
@@ -904,4 +1040,109 @@ fn fill(url: &str, path: &Path, branch: Option<&str>, depth: i32) -> Result<()> 
     let nothing = "0".repeat(new.len());
     hooks::tell(&r, "post-checkout", &[&nothing, &new, "1"], "");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let mut command = Command::new("git");
+        for role in ["AUTHOR", "COMMITTER"] {
+            command.env(format!("GIT_{role}_NAME"), "Tester");
+            command.env(format!("GIT_{role}_EMAIL"), "tester@example.com");
+        }
+        let out = command.arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// Files and directories come, go and move, with merges. Git finds nothing missing in a
+    /// repository that only gets what is said to be new.
+    #[test]
+    fn nothing_is_missing_after_sending_what_is_new() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, other) = (tmp.path().join("one"), tmp.path().join("other"));
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(tmp.path(), &["init", "-q", "--bare", "other"]);
+        let mut seed = 11u64;
+        let mut random = move |below: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        let places = ["a", "a/b", "a/b/c", "d", "d/b", "e/f"];
+        let mut known: Vec<Oid> = Vec::new();
+        for round in 0..24 {
+            for step in 0..=random(3) {
+                let aside = round > 0 && random(3) == 0;
+                if aside {
+                    git(&dir, &["checkout", "-q", "-b", "side"]);
+                }
+                let place = dir.join(places[random(places.len())]);
+                let to = dir.join(places[random(places.len())]);
+                // What cannot be done, as there is something else in the way, is left out.
+                let _ = match random(5) {
+                    0 => fs::remove_dir_all(&place),
+                    1 => fs::rename(&place, &to),
+                    _ => Ok(()),
+                };
+                fs::create_dir_all(&place).unwrap();
+                // Often the same contents as somewhere else, or as before.
+                let text = format!("{}\n", random(6));
+                fs::write(place.join(format!("f{}", random(4))), text).unwrap();
+                git(&dir, &["add", "-A"]);
+                let message = format!("{round} {step}");
+                git(&dir, &["commit", "-q", "--allow-empty", "-m", &message]);
+                if aside {
+                    git(&dir, &["checkout", "-q", "main"]);
+                    fs::write(dir.join("top"), &message).unwrap();
+                    git(&dir, &["add", "-A"]);
+                    git(&dir, &["commit", "-q", "-m", "main"]);
+                    git(&dir, &["merge", "-q", "-m", "merge", "side"]);
+                    git(&dir, &["branch", "-q", "-D", "side"]);
+                }
+            }
+            let tip = oid(&git(&dir, &["rev-parse", "HEAD"])).unwrap();
+            let from = Repository::open(&dir).unwrap();
+            let to = Repository::open(&other).unwrap();
+            // Every third time there are too many of them.
+            let many = if round % 3 == 2 { 1 } else { MANY };
+            let mut pack = new_objects(&from, &to, &[tip], &known, many).unwrap();
+            store(&mut pack, &to).unwrap();
+            git(&other, &["update-ref", "refs/heads/main", &tip.to_string()]);
+            git(&other, &["fsck", "--strict"]);
+            known = vec![tip];
+        }
+    }
+
+    /// One edit in a big tree takes its commit, the directories above it, and itself.
+    #[test]
+    fn only_what_differs_is_sent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q", "-b", "main"]);
+        for i in 0..30 {
+            let place = dir.join(format!("p{}/m{i}", i % 3));
+            fs::create_dir_all(&place).unwrap();
+            fs::write(place.join("file"), format!("{i}\n")).unwrap();
+        }
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", "one"]);
+        let before = oid(&git(dir, &["rev-parse", "HEAD"])).unwrap();
+        fs::write(dir.join("p1/m4/file"), "edited\n").unwrap();
+        git(dir, &["commit", "-q", "-a", "-m", "two"]);
+        let after = oid(&git(dir, &["rev-parse", "HEAD"])).unwrap();
+        let repo = Repository::open(dir).unwrap();
+        let pack = new_objects(&repo, &repo, &[after], &[before], MANY).unwrap();
+        assert_eq!(pack.object_count(), 5);
+        // All of it, if nothing is known.
+        let pack = new_objects(&repo, &repo, &[after], &[], MANY).unwrap();
+        let all = git(dir, &["rev-list", "--objects", "HEAD"]);
+        assert_eq!(pack.object_count(), all.lines().count());
+    }
 }

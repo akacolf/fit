@@ -464,6 +464,16 @@ fn a_clone_on_the_same_computer_takes_the_packs() {
     assert!(json["ok"] == true && quick, "{json}");
     same("two");
     assert_eq!(git(&s.home.join("two"), &["for-each-ref", "refs/fit"]), "");
+    // Nor those of them that are in no pack.
+    fs::write(work.join("unused"), "unused").unwrap();
+    let unused = git(&work, &["hash-object", "-w", "unused"]);
+    fs::remove_file(work.join("unused")).unwrap();
+    let (json, quick) = clone("without");
+    assert!(json["ok"] == true && quick, "{json}");
+    same("without");
+    let all = ["cat-file", "--batch-all-objects", "--batch-check"];
+    assert!(git(&work, &all).contains(&unused));
+    assert!(!git(&s.home.join("without"), &all).contains(&unused));
     git(&work, &["update-ref", "-d", "refs/fit/ws/x"]);
 
     // A damaged byte is noticed, and the original stays as it is.

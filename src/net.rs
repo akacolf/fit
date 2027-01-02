@@ -417,41 +417,28 @@ fn copy_packs(from: &Path, to: &Repository) -> Result<()> {
         return odd("not all of it is there");
     }
     let mut packs = Vec::new();
-    let mut loose = Vec::new();
-    for found in std::fs::read_dir(&dir)? {
-        let found = found?;
-        let name = found.file_name().to_string_lossy().into_owned();
-        if name != "pack" && name.len() != 2 {
-            continue;
-        }
-        for file in std::fs::read_dir(found.path())? {
-            let path = file?.path();
-            let end = path.extension().unwrap_or_default();
-            if end == "promisor" {
-                return odd("a part of it is elsewhere");
-            } else if end == "pack" && path.with_extension("idx").exists() {
-                packs.push(path);
-            } else if name.len() == 2 {
-                let rest = path.file_name().unwrap_or_default().to_string_lossy();
-                loose.extend(oid(&format!("{name}{rest}")).ok());
-            }
+    for file in std::fs::read_dir(dir.join("pack"))? {
+        let path = file?.path();
+        let end = path.extension().unwrap_or_default();
+        if end == "promisor" {
+            return odd("a part of it is elsewhere");
+        } else if end == "pack" && path.with_extension("idx").exists() {
+            packs.push(path);
         }
     }
     let here = to.commondir().join("objects");
     std::fs::create_dir_all(here.join("pack"))?;
     crate::commands::in_parallel(&packs, |pack| take_pack(pack, &here.join("pack")))?;
-    let odb = to.odb()?;
+    let [theirs, ours] = [&dir, &here].map(|dir| Objects::at(dir, from.object_format()));
+    let Some(others) = not_packed(&from, &theirs, &ours)? else {
+        return odd("something is missing");
+    };
     let mut pack = from.packbuilder()?;
     pack.set_threads(0); // one for each core
-    for id in loose {
-        if !odb.exists(id) {
-            pack.insert_object(id, None)?;
-        }
+    for id in others {
+        pack.insert_object(id, None)?;
     }
     store(&mut pack, to)?;
-    if !is_whole(&from, &Objects::at(&here, from.object_format()))? {
-        return odd("something is missing");
-    }
     note("took the packs");
     Ok(())
 }
@@ -500,8 +487,10 @@ fn ending(file: &Path) -> Result<Option<[u8; 20]>> {
     Ok((hash.finalize()[..] == sum).then_some(sum))
 }
 
-/// Whether all that belongs to the branches and tags of `from` is among these objects.
-fn is_whole(from: &Repository, objects: &Objects) -> Result<bool> {
+/// Of all that belongs to the branches and tags of `from`, what is not in the packs that were
+/// taken. Loose objects that belong to none, such as old checkpoints, are not needed: there can
+/// be thousands. `None` if something is nowhere.
+fn not_packed(from: &Repository, theirs: &Objects, ours: &Objects) -> Result<Option<Vec<Oid>>> {
     const MODULE: u32 = 0o160000;
     let mut next = Vec::new();
     for prefix in ["refs/heads/*", "refs/tags/*"] {
@@ -510,9 +499,16 @@ fn is_whole(from: &Repository, objects: &Objects) -> Result<bool> {
         }
     }
     let mut seen: HashSet<Oid> = next.iter().copied().collect();
+    let mut others = Vec::new();
     while let Some(id) = next.pop() {
-        let Ok((kind, content)) = objects.read(id) else {
-            return Ok(false);
+        let found = if ours.has(id) {
+            ours.read(id)
+        } else {
+            others.push(id);
+            theirs.read(id)
+        };
+        let Ok((kind, content)) = found else {
+            return Ok(None);
         };
         match kind {
             ObjectType::Commit => {
@@ -526,7 +522,7 @@ fn is_whole(from: &Repository, objects: &Objects) -> Result<bool> {
             }
             ObjectType::Tree => {
                 let Ok(items) = objects::items(&content, id.as_bytes().len()) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 for item in items.iter().filter(|item| item.mode != MODULE) {
                     if !seen.insert(item.id) {
@@ -534,15 +530,18 @@ fn is_whole(from: &Repository, objects: &Objects) -> Result<bool> {
                     }
                     if item.is_dir() {
                         next.push(item.id);
-                    } else if !objects.has(item.id) {
-                        return Ok(false);
+                    } else if !ours.has(item.id) {
+                        if !theirs.has(item.id) {
+                            return Ok(None);
+                        }
+                        others.push(item.id);
                     }
                 }
             }
             _ => {}
         }
     }
-    Ok(true)
+    Ok(Some(others))
 }
 
 /// With more new objects than this, as if a big directory got another name, it pays to look for

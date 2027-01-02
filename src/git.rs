@@ -948,8 +948,8 @@ impl Git {
         renames: bool,
         read: impl FnOnce(&Diff) -> Result<T>,
     ) -> Result<T> {
-        // libgit2 reads every directory of both trees, also those that are the same in both, so
-        // name the files that differ. It then looks no further than these.
+        // libgit2 reads every directory of both trees, also those that are the same in both. So
+        // give it only the files that differ.
         let differ = match paths.is_empty() {
             true => self.differing(from, to)?,
             false => None,
@@ -957,23 +957,21 @@ impl Git {
         self.with(|r| {
             let mut options = DiffOptions::new();
             options.include_typechange(true).indent_heuristic(true);
-            let (mut from, mut to) = (Some(tree_at(r, from)?), Some(tree_at(r, to)?));
-            let trees = [&from, &to];
-            let is_there = |path: &Path| trees.into_iter().flatten().any(|t| has(t, path));
-            for path in pathspecs(paths, is_there) {
-                options.pathspec(path)?;
-            }
-            if let Some(differ) = differ {
-                if differ.is_empty() {
-                    (from, to) = (None, None); // naming nothing would mean everything
-                } else {
-                    options.disable_pathspec_match(true);
-                    for change in differ {
-                        options.pathspec(change.path)?;
-                    }
+            let sides = differ.as_ref().and_then(|differ| {
+                let old = differ.iter().map(|change| (&change.path, change.old));
+                let new = differ.iter().map(|change| (&change.path, change.new));
+                Some((index_with(r, old)?, index_with(r, new)?))
+            });
+            let mut diff = if let Some((old, new)) = &sides {
+                r.diff_index_to_index(old, new, Some(&mut options))?
+            } else {
+                let (from, to) = (tree_at(r, from)?, tree_at(r, to)?);
+                let is_there = |path: &Path| [&from, &to].into_iter().any(|t| has(t, path));
+                for path in pathspecs(paths, is_there) {
+                    options.pathspec(path)?;
                 }
-            }
-            let mut diff = r.diff_tree_to_tree(from.as_ref(), to.as_ref(), Some(&mut options))?;
+                r.diff_tree_to_tree(Some(&from), Some(&to), Some(&mut options))?
+            };
             if renames {
                 diff.find_similar(Some(
                     DiffFindOptions::new().renames(true).rename_limit(1000),
@@ -1350,6 +1348,21 @@ pub fn differing(
     }
     all.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(Some(all))
+}
+
+/// An index in memory with nothing but these files. `None` if it cannot have one of them, such as
+/// a name that git would not check out.
+fn index_with<'a>(
+    r: &Repository,
+    files: impl Iterator<Item = (&'a Vec<u8>, Version)>,
+) -> Option<Index> {
+    let mut index = Index::new_ext(r.object_format()).ok()?;
+    for (path, version) in files {
+        if let Some((id, mode)) = version {
+            index.add(&files::new_entry(path.clone(), id, mode)).ok()?;
+        }
+    }
+    Some(index)
 }
 
 /// Whether a tree has a file or directory of exactly this name.
@@ -1979,11 +1992,11 @@ mod tests {
             ((seed >> 33) % n) as usize
         };
         let names = ["a", "a-b", "a.txt", "a0", "b", "B"];
-        let modes = ["100644", "100644", "100755", "120000"];
+        let modes = ["100644", "100644", "100755", "120000", "160000"];
         let mut changes = Vec::new();
         for _ in 0..next(14) {
             let path: Vec<&str> = (0..=next(3)).map(|_| names[next(6)]).collect();
-            let (mode, blob) = (modes[next(4)], blobs[next(3)]);
+            let (mode, blob) = (modes[next(5)], blobs[next(3)]);
             changes.extend(format!("{mode} {blob}\t{}\0", path.join("/")).bytes());
         }
         git.edit_tree(empty, &changes).unwrap()
@@ -2006,7 +2019,7 @@ mod tests {
             .unwrap();
         // Naming the top makes `compare` look at everything.
         let all = [".".to_string()];
-        let show = |diff: &Diff| Ok((letters(diff)?, patch(diff)?));
+        let show = |diff: &Diff| Ok((letters(diff)?, patch(diff)?, stat(diff)?));
         for seed in 0..400 {
             // As on a system whose file names have no case, where `b` and `B` are one.
             if seed == 200 {

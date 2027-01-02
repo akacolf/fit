@@ -716,6 +716,18 @@ fn joined(dir: &[u8], name: &[u8]) -> Vec<u8> {
     }
 }
 
+/// `tree` with other contents for one file that it has. `None` if libgit2 has to do it.
+pub fn with_file(
+    repo: &Repository,
+    tree: &Tree,
+    path: &[u8],
+    mode: u32,
+    id: Oid,
+) -> Result<Option<Oid>> {
+    let change = (path, Some((mode, id)));
+    Ok(replaced(repo, Some(tree), b"", &[change], &mut Vec::new())?.flatten())
+}
+
 /// `tree` with some changes, given in order and by their path in it. Lists the directories that
 /// change, those without files with no id. Inside, this is `None` if nothing is left of it, and
 /// outside if libgit2 has to do it.

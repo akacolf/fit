@@ -578,7 +578,7 @@ fn new_objects<'a>(
         for id in walk()? {
             let commit = from.find_commit(id?)?;
             let parents = commit.parents().map(|parent| parent.tree());
-            let parents: Vec<_> = parents.collect::<Result<_, _>>()?;
+            let parents: Vec<_> = parents.collect::<std::result::Result<_, _>>()?;
             pack.insert_object(commit.id(), None)?;
             insert_changed(from, &mut pack, &commit.tree()?, &parents, &mut seen)?;
             if seen.len() > many {
@@ -623,7 +623,7 @@ fn insert_changed(
                     .iter()
                     .filter(|other| other.kind() == Some(ObjectType::Tree))
                     .map(|other| from.find_tree(other.id()))
-                    .collect::<Result<_, _>>()?;
+                    .collect::<std::result::Result<_, _>>()?;
                 insert_changed(from, pack, &from.find_tree(entry.id())?, &others, seen)?;
             }
             Some(ObjectType::Blob) if seen.insert(entry.id()) => {

@@ -122,7 +122,7 @@ fn are_plain(
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
                 Err(_) => return None,
             }
-            if let Some((id, _)) = index.version(rules.as_os_str().as_bytes()) {
+            if let Some((id, _)) = index.version(&sys::git_path(&rules)) {
                 let (kind, text) = objects.read(id).ok()?;
                 if kind != ObjectType::Blob {
                     return None;

@@ -2867,7 +2867,10 @@ fn patches_of_edits_are_those_of_git() {
         for (from, to) in [("main", "side"), ("side", "main")] {
             let args = ["diff", "--all", from, to];
             let trace = traced(&s, &s.repo, &args);
-            assert_eq!(trace.iter().any(|l| l == "quick patch"), quick, "{trace:?}");
+            // Git for Windows comes with rules of its own, which count as well.
+            if cfg!(unix) {
+                assert_eq!(trace.iter().any(|l| l == "quick patch"), quick, "{trace:?}");
+            }
             let out = command(&s.repo, &args).output().unwrap();
             assert_eq!(
                 String::from_utf8(out.stdout).unwrap().trim_end(),

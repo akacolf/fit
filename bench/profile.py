@@ -160,6 +160,43 @@ def other_steps(home, fit, data, only, runs=20):
 OTHER = ["clone", "switch", "why", "compare"]
 
 
+def renamed(ws, fit, files, data, runs=30):
+    """The status after ten files got new names, compared with git."""
+    print("\n==== renamed", flush=True)
+    numbers = range(7, files, files // 10)
+    texts = {ws / f"p{i // 5000}/m{i // 100 % 50}/{i}.txt": None for i in numbers}
+    for path in texts:
+        texts[path] = path.read_bytes()
+    moved = [path.with_name(f"{path.stem}-moved.txt") for path in texts]
+    tools = {"fit": [fit, "status"], "git": ["git", "status"]}
+    took = {tool: [] for tool in tools}
+    for _ in range(runs):
+        for tool, line in tools.items():
+            for old, new in zip(texts, moved):
+                old.rename(new)
+            start = time.monotonic()
+            subprocess.run(line, cwd=ws, stdout=subprocess.DEVNULL, check=True)
+            took[tool].append(time.monotonic() - start)
+            for (old, text), new in zip(texts.items(), moved):
+                new.unlink()
+                old.write_bytes(text)
+            subprocess.run(line, cwd=ws, stdout=subprocess.DEVNULL, check=True)
+    for tool, all_of in took.items():
+        print(f"renamed, {tool}: {statistics.median(all_of) * 1000:.1f} ms", flush=True)
+    for old, new in zip(texts, moved):
+        old.rename(new)
+    loop = 'for i in $(seq 30); do "$0" status >/dev/null; done'
+    subprocess.run(["perf", "record", "-q", "-F", "9999", "-g", "-o", data, "sh", "-c", loop, fit],
+                   cwd=ws, check=True, stderr=subprocess.DEVNULL)
+    hottest(data, 60)
+    calls = subprocess.run(["strace", "-f", "-c", "-U", "calls,name", fit, "status"], cwd=ws,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    print("\n".join(calls.stderr.splitlines()[:16]), flush=True)
+    for (old, text), new in zip(texts.items(), moved):
+        new.unlink()
+        old.write_bytes(text)
+
+
 def landing(fit, rounds=20):
     """What one agent waits for besides the tests, in the small repository of `bench.py land`."""
     print("\n==== fit land --verify", flush=True)
@@ -250,6 +287,8 @@ def main():
             calls = subprocess.run(["strace", "-f", "-c", "-U", "calls,name", fit, *command], cwd=ws,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
             print("\n".join(calls.stderr.splitlines()[:16]), flush=True)
+        if not opts.only or "renamed" in opts.only:
+            renamed(ws, fit, opts.files, data)
         if not opts.only or set(opts.only) & set(OTHER):
             with_branches(home, repo)
             other_steps(home, fit, data, opts.only)

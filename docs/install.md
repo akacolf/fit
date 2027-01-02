@@ -58,6 +58,7 @@ New sessions know it by themselves: see [For agents](agents.md#for-agents).
 | --- | --- | --- |
 | Homebrew, on macOS and Linux | `brew install akacolf/fit/fit` | `brew upgrade akacolf/fit/fit` |
 | Scoop, on Windows | `scoop install https://github.com/akacolf/fit/releases/latest/download/fit.json` | `scoop update fit` |
+| winget, on Windows | `winget install akacolf.fit` | `winget upgrade akacolf.fit` |
 | Debian, Ubuntu | download the `.deb` for your computer, then `sudo apt install ./fit-vcs_*.deb` | the same again |
 | Fedora, RHEL | `sudo dnf install <address of the .rpm>` | the same again |
 | cargo, with Rust 1.89 or newer and a C compiler | `cargo install --locked fit-vcs` | see `fit update` |
@@ -65,6 +66,8 @@ New sessions know it by themselves: see [For agents](agents.md#for-agents).
 The packages, and binaries to download, are on the
 [releases page](https://github.com/akacolf/fit/releases). The Linux binaries for `musl` run on every
 Linux, such as Alpine or an older Debian. The install command takes them where they are needed.
+
+Microsoft checks each version for winget, so a new release gets there some days later.
 
 Then run `fit agents add`, which the install command does by itself.
 

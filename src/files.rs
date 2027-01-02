@@ -106,9 +106,16 @@ fn behind_link(top: &Path, path: &Path) -> bool {
 
 /// Whether the file on disk still is what the index says.
 fn unchanged(repo: &Repository, top: &Path, entry: &IndexEntry, stamp: (i32, u32)) -> Result<bool> {
-    if behind_link(top, as_path(&entry.path)) {
-        return Ok(false);
-    }
+    Ok(!behind_link(top, as_path(&entry.path)) && is_as_noted(repo, top, entry, stamp)?)
+}
+
+/// `unchanged`, for a file whose directories are known to be no links.
+pub fn is_as_noted(
+    repo: &Repository,
+    top: &Path,
+    entry: &IndexEntry,
+    stamp: (i32, u32),
+) -> Result<bool> {
     let path = top.join(as_path(&entry.path));
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
@@ -545,7 +552,7 @@ pub fn remove_file(top: &Path, path: &Path) -> Result<()> {
 }
 
 /// How many threads may write files. Zero or nothing means one for each core.
-fn workers(repo: &Repository) -> usize {
+pub fn workers(repo: &Repository) -> usize {
     let chosen = repo
         .config()
         .and_then(|c| c.get_i32("checkout.workers"))
@@ -662,7 +669,7 @@ fn write_one(
 }
 
 /// Create the directories above a file, never going through a link.
-fn make_parents(top: &Path, path: &Path) -> Result<()> {
+pub fn make_parents(top: &Path, path: &Path) -> Result<()> {
     let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) else {
         return Ok(());
     };

@@ -10,13 +10,13 @@ use crate::lockfile::PATIENCE;
 use crate::objects::{self, Item, Object, Objects};
 use crate::refs::{self, Ref, Refs};
 use crate::store::{
-    self, Binding, BranchType, Commit, Diff, DiffFindOptions, DiffFormat, DiffOptions,
+    self, Binding, BranchType, Commit, Diff, DiffFindOptions, DiffFormat, DiffLine, DiffOptions,
     DiffStatsFormat, Index, IndexEntry, IndexTime, MergeFileInput, MergeFileOptions, MergeOptions,
     ObjectFormat, ObjectType, Oid, Patch, Repository, RepositoryOpenFlags, Signature, Tree,
 };
 use crate::sys::MetadataExt;
 use crate::sys::OsStrExt;
-use crate::{files, filter, hooks, names, sign};
+use crate::{files, filter, hooks, names, patches, sign};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CStr, OsStr, c_char};
 use std::fs::{File, Metadata};
@@ -42,6 +42,9 @@ pub struct Git {
 /// opens a repository, which it still does to find refs, and with many of them a second
 /// list takes longer than we save. Git packs anew when there are more than 50.
 const MOST_PACKS: usize = 50;
+
+/// Files that differ, each with git's letter for how.
+pub type Letters = Vec<(String, String)>;
 
 /// What a ref must hold for an update to go ahead.
 #[derive(Clone, Copy)]
@@ -934,6 +937,19 @@ impl Git {
         differing(&read, self.tree_id(from)?, self.tree_id(to)?)
     }
 
+    /// The patch between two commits or trees that are stored, and the letters for its files.
+    /// `None` if only libgit2 can make it.
+    pub fn quick_patch(&self, from: &str, to: &str) -> Result<Option<(String, Letters)>> {
+        let Some(changes) = self.differing(from, to)? else {
+            return Ok(None);
+        };
+        let made = self.with(|repo| Ok(patches::of(repo, &changes)))?;
+        Ok(made.map(|patch| {
+            let edited = |change: &Change| ("M".to_string(), names::shown(&change.path));
+            (shown_patch(&patch), changes.iter().map(edited).collect())
+        }))
+    }
+
     pub fn changed_files(&self, from: &str, to: &str) -> Result<Vec<String>> {
         let all = self.changes(from, to)?;
         Ok(all.into_iter().map(|(_, path)| path).collect())
@@ -1302,6 +1318,17 @@ pub fn differing(
     from: Oid,
     to: Oid,
 ) -> Result<Option<Vec<Change>>> {
+    differing_in(read, from, to, &mut Vec::new())
+}
+
+/// `differing`, which also lists the directories that are not the same, as they are in `to`. Those
+/// that are not there have no id.
+pub fn differing_in(
+    read: &impl Fn(Oid) -> Result<Arc<Vec<u8>>>,
+    from: Oid,
+    to: Oid,
+    dirs: &mut Vec<(Vec<u8>, Option<Oid>)>,
+) -> Result<Option<Vec<Change>>> {
     const DIR: u32 = 0o040000;
     let mut all = Vec::new();
     let mut next = vec![(Vec::new(), Some(from), Some(to))];
@@ -1309,6 +1336,7 @@ pub fn differing(
         if from == to {
             continue;
         }
+        dirs.push((at.strip_suffix(b"/").unwrap_or(&at).to_vec(), to));
         let content = |id: Option<Oid>| id.map_or(Ok(Arc::default()), read);
         let (old, new) = (content(from)?, content(to)?);
         let width = to.or(from).map_or(0, |id| id.as_bytes().len());
@@ -1427,19 +1455,28 @@ pub const CHECKPOINT_PREFIX: &str = "fit: ";
 pub fn patch(diff: &Diff) -> Result<String> {
     let mut out = Vec::new();
     diff.print(DiffFormat::Patch, |_, _, line| {
-        if matches!(line.origin(), '+' | '-' | ' ') {
-            out.push(line.origin() as u8);
-        }
-        out.extend(line.content());
+        add_line(&mut out, &line);
         true
     })?;
-    if std::str::from_utf8(&out).is_err() {
+    Ok(shown_patch(&out))
+}
+
+/// Add a line of a patch as git prints it.
+pub fn add_line(out: &mut Vec<u8>, line: &DiffLine) {
+    if matches!(line.origin(), '+' | '-' | ' ') {
+        out.push(line.origin() as u8);
+    }
+    out.extend(line.content());
+}
+
+fn shown_patch(out: &[u8]) -> String {
+    if std::str::from_utf8(out).is_err() {
         eprintln!(
             "warning: not all of this patch is UTF-8; what is not shows as \u{fffd}, so the patch \
              cannot be applied"
         );
     }
-    Ok(text(&out))
+    text(out)
 }
 
 /// How many lines changed in each file, as a text.

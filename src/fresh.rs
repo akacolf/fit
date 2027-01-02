@@ -197,14 +197,14 @@ impl Plan {
 
 /// Which files can look different on disk than in the repository.
 #[derive(Debug, PartialEq)]
-enum Converted {
+pub enum Converted {
     /// Those with a name that ends like one of these.
     Ending(Vec<Vec<u8>>),
     Any,
 }
 
 impl Converted {
-    fn has(&self, name: &[u8]) -> bool {
+    pub fn has(&self, name: &[u8]) -> bool {
         match self {
             Self::Any => true,
             Self::Ending(all) => all.iter().any(|end| {
@@ -216,7 +216,7 @@ impl Converted {
     }
 
     /// Heed the lines of a file with attributes.
-    fn add(&mut self, text: &[u8]) {
+    pub fn add(&mut self, text: &[u8]) {
         let blank = |b: &u8| b.is_ascii_whitespace();
         let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
         for line in text.split(|b| *b == b'\n') {
@@ -258,8 +258,24 @@ fn converts(attribute: &[u8]) -> bool {
         || name.eq_ignore_ascii_case(b"eol=crlf")
 }
 
-/// Look at all that libgit2 would, but only once.
-fn converted(repo: &Repository, objects: &Objects, plan: &Plan) -> Option<Converted> {
+/// The files with attributes that are for a whole repository, or for all of them. `None` if that
+/// cannot be told.
+pub fn rules_everywhere(repo: &Repository) -> Option<Vec<PathBuf>> {
+    let mut places = vec![repo.commondir().join("info/attributes")];
+    places.extend(repo.config().ok()?.get_path("core.attributesfile"));
+    for (level, name) in [
+        (ConfigLevel::System, "gitattributes"),
+        (ConfigLevel::XDG, "attributes"),
+    ] {
+        let dirs = store::places(level).ok()?;
+        places.extend(dirs.into_iter().map(|dir| dir.join(name)));
+    }
+    Some(places)
+}
+
+/// Which files the settings convert, and the rules that are not in the working tree. `None` if
+/// that cannot be told.
+pub fn converted_everywhere(repo: &Repository) -> Option<Converted> {
     let mut all = Converted::Ending(Vec::new());
     let config = repo.config().ok()?;
     let is = |key: &str, wanted: &dyn Fn(&str) -> bool| {
@@ -273,26 +289,19 @@ fn converted(repo: &Repository, objects: &Objects, plan: &Plan) -> Option<Conver
     {
         return Some(Converted::Any);
     }
-    let mut places = vec![repo.commondir().join("info/attributes")];
-    places.extend(config.get_path("core.attributesfile"));
-    for (level, name) in [
-        (ConfigLevel::System, "gitattributes"),
-        (ConfigLevel::XDG, "attributes"),
-    ] {
-        places.extend(
-            store::places(level)
-                .ok()?
-                .into_iter()
-                .map(|dir| dir.join(name)),
-        );
-    }
-    for place in places {
+    for place in rules_everywhere(repo)? {
         match fs::read(place) {
             Ok(text) => all.add(&text),
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
             Err(_) => return Some(Converted::Any),
         }
     }
+    Some(all)
+}
+
+/// Look at all that libgit2 would, but only once.
+fn converted(repo: &Repository, objects: &Objects, plan: &Plan) -> Option<Converted> {
+    let mut all = converted_everywhere(repo)?;
     for file in plan.files.iter().filter(|f| is_rules(plan.name(f))) {
         match objects.read(file.id) {
             Ok((ObjectType::Blob, text)) if file.mode != LINK => all.add(&text),
@@ -309,7 +318,7 @@ fn is_rules(name: &[u8]) -> bool {
 /// What an index notes about a file, in its order.
 type Numbers = [u32; 10];
 
-fn numbers(mode: u32, meta: &Metadata) -> Numbers {
+pub fn numbers(mode: u32, meta: &Metadata) -> Numbers {
     [
         meta.ctime() as u32,
         meta.ctime_nsec() as u32,
@@ -374,6 +383,19 @@ impl Work<'_> {
     }
 }
 
+/// What is stored in a repository. `None` if only libgit2 knows where that is, or its form.
+pub fn objects_of(repo: &Repository) -> Option<Objects> {
+    let moved = ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"];
+    if repo.object_format() != ObjectFormat::Sha1
+        || moved.iter().any(|name| std::env::var_os(name).is_some())
+        || crate::access::scratch_objects().is_some()
+    {
+        return None;
+    }
+    let dir = repo.commondir().join("objects");
+    Some(Objects::at(&dir, ObjectFormat::Sha1))
+}
+
 /// Fill the empty working tree at `top` with the files of `commit`, but for those that `known`
 /// says are there, and write its index. `None` if that did not work, or not in all parts.
 pub fn fill(
@@ -385,18 +407,11 @@ pub fn fill(
     workers: usize,
     few: usize,
 ) -> Option<()> {
-    let moved = ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"];
-    if repo.object_format() != ObjectFormat::Sha1
-        || moved.iter().any(|name| std::env::var_os(name).is_some())
-        || crate::access::scratch_objects().is_some()
-    {
-        return None;
-    }
+    let objects = objects_of(repo)?;
     let index = repo.path().join("index");
     if fs::symlink_metadata(&index).is_ok() {
         return None;
     }
-    let objects = Objects::at(&repo.commondir().join("objects"), ObjectFormat::Sha1);
     let mut plan = Plan::default();
     plan.add(
         &objects,

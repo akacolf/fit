@@ -14,6 +14,7 @@ mod deps;
 mod env;
 mod error;
 mod evolve;
+mod exchange;
 mod files;
 mod filter;
 #[cfg(unix)]
@@ -38,6 +39,7 @@ mod needles;
 mod net;
 mod notice;
 mod objects;
+mod patches;
 mod queue;
 mod reach;
 mod refs;

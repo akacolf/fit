@@ -9,6 +9,7 @@ use crate::store::{
     Repository,
 };
 use crate::{files, hooks, transport};
+use sha1::{Digest, Sha1};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 use std::io::{ErrorKind, Read, Write};
@@ -352,7 +353,10 @@ fn copy_history(from: &Path, to: &Repository, depth: i32) -> Result<()> {
 
 /// Take over the packs of another repository on this computer into one that is new. By itself
 /// libgit2 would look for the smallest form of each object again, which takes longer than all
-/// else. Every object is checked on the way, as if it came from a server.
+/// else. Like git, share the files if they are on the same disk.
+///
+/// Unlike git, check that no byte of them was damaged, by the checksums they end with, and that
+/// nothing is missing. The id of each object was compared with its content when it came in there.
 ///
 /// An error only says that this cannot be done in this way, and that what is here is not all.
 fn copy_packs(from: &Path, to: &Repository) -> Result<()> {
@@ -386,19 +390,10 @@ fn copy_packs(from: &Path, to: &Repository) -> Result<()> {
             }
         }
     }
+    let here = to.commondir().join("objects");
+    std::fs::create_dir_all(here.join("pack"))?;
+    crate::commands::in_parallel(&packs, |pack| take_pack(pack, &here.join("pack")))?;
     let odb = to.odb()?;
-    for pack in packs {
-        let mut from = std::fs::File::open(pack)?;
-        let mut writer = odb.packwriter()?;
-        let mut part = vec![0; 1 << 20];
-        loop {
-            match from.read(&mut part)? {
-                0 => break,
-                n => writer.write_all(&part[..n])?,
-            }
-        }
-        writer.commit()?;
-    }
     let mut pack = from.packbuilder()?;
     pack.set_threads(0); // one for each core
     for id in loose {
@@ -407,12 +402,55 @@ fn copy_packs(from: &Path, to: &Repository) -> Result<()> {
         }
     }
     store(&mut pack, to)?;
-    let here = to.commondir().join("objects");
     if !is_whole(&from, &Objects::at(&here, from.object_format()))? {
         return odd("something is missing");
     }
     note("took the packs");
     Ok(())
+}
+
+/// Have a pack in `dir`, with its index, and check both.
+fn take_pack(pack: &Path, dir: &Path) -> Result<()> {
+    let damaged = || Error::new("git_failed", format!("{} is damaged", pack.display()));
+    let take = |file: &Path| -> Result<PathBuf> {
+        let new = dir.join(file.file_name().unwrap_or_default());
+        // Git never changes such a file, it only removes it. Windows does not remove one that is
+        // read-only, and to allow that would also change the other.
+        if cfg!(windows) || std::fs::hard_link(file, &new).is_err() {
+            std::fs::copy(file, &new)?;
+        }
+        Ok(new)
+    };
+    // Whoever finds an index looks for its pack.
+    let new = take(pack)?;
+    let index = take(&pack.with_extension("idx"))?;
+    let sum = ending(&new)?.ok_or_else(damaged)?;
+    // An index ends with the checksum of its pack, and then its own.
+    let whole = ending(&index)?.is_some();
+    let index = std::fs::read(index)?;
+    let about = index.len().checked_sub(40).map(|at| &index[at..at + 20]);
+    match whole && about == Some(&sum[..]) {
+        true => Ok(()),
+        false => Err(damaged()),
+    }
+}
+
+/// The checksum at the end of a file, if it is that of all before.
+fn ending(file: &Path) -> Result<Option<[u8; 20]>> {
+    let mut file = std::fs::File::open(file)?;
+    let Some(mut left) = file.metadata()?.len().checked_sub(20) else {
+        return Ok(None);
+    };
+    let (mut hash, mut part) = (Sha1::new(), vec![0; 1 << 20]);
+    while left > 0 {
+        let most = usize::try_from(left).map_or(part.len(), |left| left.min(part.len()));
+        file.read_exact(&mut part[..most])?;
+        hash.update(&part[..most]);
+        left -= most as u64;
+    }
+    let mut sum = [0; 20];
+    file.read_exact(&mut sum)?;
+    Ok((hash.finalize()[..] == sum).then_some(sum))
 }
 
 /// Whether all that belongs to the branches and tags of `from` is among these objects.

@@ -5,9 +5,9 @@
 
 use crate::commands::{Report, report, short};
 use crate::error::{Error, Result};
-use crate::git::{Blame, By};
-use crate::names;
-use crate::repo::{Checkpoint, Kind, Repo, Verify};
+use crate::git::{Blame, By, tree_at};
+use crate::repo::{Checkpoint, Kind, Repo, Verify, Workspace};
+use crate::{files, index, names};
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 
@@ -235,7 +235,10 @@ fn trace(repo: &Repo, path: &str, first: usize, last: usize) -> Result<Vec<(Blam
         Some(ws) => {
             let _lock = repo.lock(&ws.name)?;
             let head = repo.head(ws)?;
-            let tree = repo.snapshot(ws)?;
+            let tree = match with_file_now(repo, ws, &head, path) {
+                Ok(Some(tree)) => tree,
+                _ => repo.snapshot(ws)?,
+            };
             // First ask the base, so that landed lines are found as such.
             let rev = repo.as_change(&tree, &head.meta.base)?;
             Some((rev, tree, head))
@@ -258,6 +261,38 @@ fn trace(repo: &Repo, path: &str, first: usize, last: usize) -> Result<Vec<(Blam
         .zip(found)
         .map(|(line, found)| follow(repo, start.as_ref(), path, line, found))
         .collect()
+}
+
+/// The files of the newest checkpoint, with one as it is on disk now: the others do not matter for
+/// where its lines are from, and to look at all of them takes long if there are many. `None` if
+/// the checkpoint does not have it, as it may have had another name then.
+fn with_file_now(
+    repo: &Repo,
+    ws: &Workspace,
+    head: &Checkpoint,
+    path: &str,
+) -> Result<Option<String>> {
+    let Some((mode, old)) = repo.git.entry(&head.tree, path)? else {
+        return Ok(None);
+    };
+    let mode = match &*mode {
+        "100644" => 0o100644,
+        "100755" => 0o100755,
+        _ => return Ok(None),
+    };
+    let full = ws.path.join(names::path(path));
+    if !std::fs::symlink_metadata(&full)?.is_file() {
+        return Ok(None);
+    }
+    repo.git_here().with(|r| {
+        files::spare_index(r)?;
+        let new = r.blob_path(&full)?;
+        if new.to_string() == old {
+            return Ok(Some(head.tree.clone()));
+        }
+        let tree = index::with_file(r, &tree_at(r, &head.tree)?, &names::bytes(path), mode, new)?;
+        Ok(tree.map(|id| id.to_string()))
+    })
 }
 
 /// Go on from the commit that a line is from. `start` is the workspace we are in: a commit

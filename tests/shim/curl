@@ -2,7 +2,8 @@
 # Stands in for curl in tests/github.rs. It is a file of its own, and not written
 # by the tests, because a file that was just written can be too busy to run.
 #
-# With "$FAKE/down <name>" there, the connection breaks after half an answer.
+# With "$FAKE/down <name>" there, the connection breaks after half an answer. A number in
+# "$FAKE/away <name>" is how often the server is not found at all before that.
 # Answers come from "$FAKE/<method> <path>", or for GraphQL "$FAKE/<operation>":
 # the status on the first line, then the body. If "<name>.2" exists, it is the
 # answer to the second time, and so on; the last one there is stays. Every request
@@ -33,6 +34,14 @@ printf '%s\n' "$config" | grep -q '^header = "Authorization: Bearer test-token"$
 name=$(printf '%s %s' "$method" "$path" | tr '/' '_')
 if [ "$path" = graphql ]; then
     name=$(printf '%s' "$body" | sed -n 's/.*"query":"[a-z]* \([A-Za-z]*\).*/\1/p')
+fi
+if [ -e "$FAKE/away $name" ]; then
+    left=$(cat "$FAKE/away $name")
+    if [ "$left" -gt 0 ]; then
+        echo $((left - 1)) > "$FAKE/away $name"
+        echo "curl: (6) Could not resolve host: api.github.com" >&2
+        exit 6
+    fi
 fi
 printf '%s\t%s\n' "$name" "$body" >> "$FAKE/log"
 answer="$FAKE/$name"

@@ -112,43 +112,44 @@ no gain. If tests can run side by side, `--jobs 4` helps more.
 ## Everyday steps
 
 One agent does the same steps with git, Jujutsu and fit, in turns, in a repository with 10,000 files:
-fit 0.17.5, git 2.56.1 and jj 0.48.0, on 2026-12-30. Medians of three fresh machines each. Every step ran 9
+fit 0.18.2, git 2.56.1 and jj 0.48.0, on 2027-01-02. Medians of three fresh machines each. Every step ran 9
 times on each with each tool, `clone` and `branch and working tree` 5 times. `-` means that the step was not
 measured with that tool. First come the steps at which fit does worst against the faster of the others:
 
 | Step | Linux, git | Linux, jj | Linux, fit | macOS, git | macOS, jj | macOS, fit | fit is behind on |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| clone | 322 ms | 740 ms | 886 ms | 1668 ms | 2052 ms | 1385 ms | 3 of 6 |
-| switch branch, 50 files differ | 21 ms | 58 ms | 44 ms | 38 ms | 77 ms | 68 ms | 6 of 6 |
-| who changed a line, 1000 commits | 24 ms | 123 ms | 49 ms | 48 ms | 166 ms | 84 ms | 6 of 6 |
-| status, 10 new files | 14 ms | 54 ms | 26 ms | 22 ms | 74 ms | 42 ms | 6 of 6 |
-| diff of 2 commits, 50 files | 5.4 ms | 40 ms | 9.8 ms | 15 ms | 58 ms | 19 ms | 6 of 6 |
-| status, 10 renamed files | 17 ms | 56 ms | 27 ms | 31 ms | 82 ms | 50 ms | 6 of 6 |
-| status, 10 deleted files | 16 ms | 52 ms | 25 ms | 31 ms | 67 ms | 47 ms | 6 of 6 |
-| undo a save of 10 files | 27 ms | 53 ms | 29 ms | 33 ms | 61 ms | 43 ms | 6 of 6 |
-| merge 2 branches, 20 files each | 42 ms | 62 ms | 42 ms | 68 ms | 61 ms | 66 ms | 4 of 6 |
-| history, 20 commits | 2.1 ms | 33 ms | 2.1 ms | 11 ms | 40 ms | 8.9 ms | 0 of 6 |
-| diff, 1 file changed | 8.4 ms | 48 ms | 8.3 ms | 16 ms | 60 ms | 15 ms | 0 of 6 |
-| save 10 deleted files | 31 ms | 65 ms | 26 ms | 54 ms | 84 ms | 43 ms | 0 of 6 |
-| save 10 renamed files | 32 ms | 66 ms | 27 ms | 52 ms | 85 ms | 46 ms | 0 of 6 |
-| list the files | 2.9 ms | 68 ms | 2.5 ms | 8.6 ms | 55 ms | 9.6 ms | 1 of 6 |
-| save 10 new files | 33 ms | 66 ms | 27 ms | 54 ms | 87 ms | 43 ms | 0 of 6 |
-| pull 1 commit | 53 ms | 117 ms | 40 ms | 127 ms | 167 ms | 56 ms | 0 of 6 |
-| save 50 changed files | 45 ms | 75 ms | 31 ms | 92 ms | 133 ms | 69 ms | 1 of 6 |
-| fetch 1 commit | 28 ms | 63 ms | 19 ms | 75 ms | 115 ms | 31 ms | 0 of 6 |
-| status, 1 file changed | 13 ms | 47 ms | 8.1 ms | 28 ms | 72 ms | 15 ms | 0 of 6 |
-| status, nothing changed | 14 ms | 31 ms | 8.0 ms | 34 ms | 40 ms | 20 ms | 0 of 6 |
-| status of the main tree | 12 ms | - | 6.4 ms | 25 ms | - | 14 ms | 0 of 6 |
-| push 1 commit | 26 ms | 65 ms | 13 ms | 91 ms | 124 ms | 24 ms | 0 of 6 |
-| search in all files | 52 ms | - | 26 ms | 205 ms | - | 86 ms | 0 of 6 |
-| branch and working tree | 266 ms | - | 91 ms | 921 ms | - | 233 ms | 0 of 6 |
-| save 1 changed file | 28 ms | 62 ms | 11 ms | 54 ms | 66 ms | 19 ms | 0 of 6 |
+| diff of 2 commits, 50 files | 6.4 ms | 45 ms | 14 ms | 15 ms | 53 ms | 23 ms | 6 of 6 |
+| switch branch, 50 files differ | 24 ms | 67 ms | 50 ms | 52 ms | 92 ms | 78 ms | 6 of 6 |
+| clone | 412 ms | 942 ms | 568 ms | 1867 ms | 2687 ms | 1463 ms | 3 of 6 |
+| status, 10 renamed files | 20 ms | 60 ms | 20 ms | 37 ms | 82 ms | 40 ms | 6 of 6 |
+| undo a save of 10 files | 28 ms | 62 ms | 31 ms | 40 ms | 64 ms | 47 ms | 6 of 6 |
+| who changed a line, 1000 commits | 29 ms | 155 ms | 32 ms | 59 ms | 193 ms | 56 ms | 3 of 6 |
+| merge 2 branches, 20 files each | 47 ms | 68 ms | 49 ms | 73 ms | 73 ms | 65 ms | 3 of 6 |
+| diff, 1 file changed | 9.5 ms | 53 ms | 9.1 ms | 21 ms | 60 ms | 19 ms | 1 of 6 |
+| status, 10 new files | 16 ms | 58 ms | 14 ms | 29 ms | 78 ms | 27 ms | 0 of 6 |
+| history, 20 commits | 2.7 ms | 38 ms | 2.4 ms | 16 ms | 56 ms | 12 ms | 1 of 6 |
+| list the files | 3.4 ms | 79 ms | 2.7 ms | 14 ms | 80 ms | 11 ms | 1 of 6 |
+| status, 10 deleted files | 19 ms | 60 ms | 14 ms | 37 ms | 82 ms | 27 ms | 0 of 6 |
+| pull 1 commit | 62 ms | 137 ms | 46 ms | 137 ms | 208 ms | 67 ms | 0 of 6 |
+| save 50 changed files | 52 ms | 89 ms | 37 ms | 103 ms | 130 ms | 80 ms | 0 of 6 |
+| fetch 1 commit | 34 ms | 76 ms | 23 ms | 86 ms | 134 ms | 37 ms | 0 of 6 |
+| status, 1 file changed | 16 ms | 57 ms | 8.8 ms | 32 ms | 66 ms | 17 ms | 0 of 6 |
+| status, nothing changed | 15 ms | 36 ms | 8.2 ms | 42 ms | 54 ms | 25 ms | 0 of 6 |
+| save 10 renamed files | 37 ms | 78 ms | 21 ms | 62 ms | 78 ms | 36 ms | 0 of 6 |
+| status of the main tree | 14 ms | - | 6.9 ms | 28 ms | - | 19 ms | 0 of 6 |
+| save 10 new files | 37 ms | 76 ms | 20 ms | 76 ms | 94 ms | 36 ms | 0 of 6 |
+| push 1 commit | 31 ms | 73 ms | 16 ms | 99 ms | 154 ms | 27 ms | 0 of 6 |
+| save 10 deleted files | 36 ms | 76 ms | 18 ms | 75 ms | 92 ms | 35 ms | 0 of 6 |
+| search in all files | 64 ms | - | 29 ms | 231 ms | - | 105 ms | 0 of 6 |
+| save 1 changed file | 33 ms | 73 ms | 12 ms | 56 ms | 77 ms | 22 ms | 0 of 6 |
+| branch and working tree | 349 ms | - | 116 ms | 1081 ms | - | 320 ms | 0 of 6 |
 
-**Where fit is slower:** at the first nine steps. Git is faster on all six machines at seven of them: switching
-branches, finding who changed a line, `status` with new, deleted or renamed files, the diff of two commits, and
-undo, which is close on Linux. `clone` is slower on Linux and faster on macOS, and merging is about level.
+**Where fit is slower:** at the first six steps. Git is faster on all six machines at four of them: the diff of
+two commits, switching branches, `status` with renamed files, and undo. `clone` and finding who changed a line are
+slower on Linux only, and merging is about level.
 
-**100,000 files**, on three Linux machines. Here fit is also slower at `pull`, `push` and `fetch`, and at merging:
+**100,000 files**, on three Linux machines, and still with fit 0.17.5, on 2026-12-30. Here fit was also slower at
+`pull`, `push` and `fetch`, at merging, and at `status` with new or deleted files:
 
 | Step | git | jj | fit | fit is behind on |
 | --- | ---: | ---: | ---: | ---: |
@@ -194,15 +195,16 @@ system monitor, and git writes files with one thread. What to know to judge the 
 - To make a workspace, fit clones the files on macOS. On Linux it writes them on all cores. In
   [an earlier run](https://github.com/akacolf/fit/actions/runs/52609266948) on Linux, git took 266 ms, git
   on all cores (`checkout.workers=0`) 145 ms, and fit 98 ms.
-- The macOS runners had a load of 20 to 29 when they started, the Linux ones of 2: trust Linux more.
+- The macOS runners had a load of 15 to 29 when they started, the Linux ones of 2: trust Linux more.
 
-The numbers come from the public runs with [10,000](https://github.com/akacolf/fit/actions/runs/52795461524) and
+The numbers come from the public runs with [10,000](https://github.com/akacolf/fit/actions/runs/53274014733) and
 [100,000 files](https://github.com/akacolf/fit/actions/runs/52795499498). Every measurement is in
-[`results/0.17.5`](results/0.17.5), also of CPU time, and those of 0.16.1 are in [`results/everyday`](results/everyday).
+[`results/0.18.2`](results/0.18.2) and, for the large repository, [`results/0.17.5`](results/0.17.5), also of
+CPU time. Those of 0.16.1 are in [`results/everyday`](results/everyday).
 This recomputes the medians, with the worst ratio first:
 
 ```sh
-bench/bench.py summary bench/results/0.17.5/everyday-*.json
+bench/bench.py summary bench/results/0.18.2/everyday-*.json bench/results/0.17.5/everyday-100000-*.json
 ```
 
 To measure again, start the workflow `bench.yml` with `what` set to `everyday`, and `files` to `100000` for the

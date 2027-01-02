@@ -39,6 +39,7 @@ mod net;
 mod notice;
 mod objects;
 mod queue;
+mod reach;
 mod refs;
 mod remote;
 mod repo;

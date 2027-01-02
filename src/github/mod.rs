@@ -12,6 +12,7 @@ pub mod run;
 
 use crate::commands::Report;
 use crate::error::{Error, Result};
+use crate::reach::{self, Tries};
 use crate::remote::pick_remote;
 use crate::repo::Repo;
 use clap::Args;
@@ -19,7 +20,8 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 // Which repository on GitHub a command is about.
 #[derive(Args, Default)]
@@ -141,9 +143,6 @@ impl Site {
     }
 }
 
-/// How often to ask at most.
-const TRIES: usize = 3;
-
 /// What a request sends.
 enum Payload<'a> {
     Nothing,
@@ -158,6 +157,10 @@ pub struct Hub {
     token: Option<String>,
     /// Whether it was named with --repo, so that the next command has to name it too.
     named: bool,
+    /// Whether an answer ever came. Without one, there may never be any.
+    answered: AtomicBool,
+    /// Whether the last try to wait for it found trouble.
+    down: AtomicBool,
 }
 
 impl Hub {
@@ -206,6 +209,8 @@ impl Hub {
             site,
             token,
             named: false,
+            answered: AtomicBool::new(false),
+            down: AtomicBool::new(false),
         })
     }
 
@@ -369,9 +374,9 @@ impl Hub {
         ))
     }
 
-    /// Ask, and if that does not change anything, ask again after trouble that may
-    /// pass. curl could do this too, but then the answers of all tries would come
-    /// out as one.
+    /// Ask, and ask again after trouble that may pass, if the request does not change
+    /// anything or was never sent. curl could do this too, but then the answers of all
+    /// tries would come out as one.
     fn request(
         &self,
         method: &str,
@@ -380,17 +385,23 @@ impl Hub {
         payload: Payload,
         save_as: Option<&Path>,
     ) -> Result<Vec<u8>> {
-        let mut pause = Duration::from_secs(1);
+        let mut tries = Tries::new(pause().min(Duration::from_secs(1)));
         let only_asks = method == "GET" || matches!(payload, Payload::Question(_));
-        for _ in 1..TRIES {
+        loop {
             let answer = self.request_once(method, url, accept, &payload, save_as);
-            if !only_asks || !answer.as_ref().is_err_and(may_pass) {
+            let again = match &answer {
+                Ok(_) => {
+                    self.answered.store(true, Ordering::Relaxed);
+                    self.down.store(false, Ordering::Relaxed);
+                    false
+                }
+                Err(e) if e.details["reached"] == false => tries.reach_again(&self.site.host),
+                Err(e) => only_asks && may_pass(e) && tries.again(),
+            };
+            if !again {
                 return answer;
             }
-            std::thread::sleep(pause);
-            pause *= 2;
         }
-        self.request_once(method, url, accept, &payload, save_as)
     }
 
     fn request_once(
@@ -458,14 +469,18 @@ impl Hub {
             if let Some(path) = save_as {
                 let _ = std::fs::remove_file(path);
             }
-            return Err(Error::new(
+            let e = Error::new(
                 "remote_failed",
                 format!(
                     "could not reach {}: {}",
                     self.site.host,
                     crate::git::text(&out.stderr)
                 ),
-            ));
+            );
+            return Err(match reach::never_sent(out.status) {
+                true => e.with(json!({ "reached": false })),
+                false => e,
+            });
         }
         let split = out.stdout.iter().rposition(|b| *b == b'\n').unwrap_or(0);
         let status: u16 = String::from_utf8_lossy(&out.stdout[split..])
@@ -482,6 +497,22 @@ impl Hub {
             let _ = std::fs::remove_file(path);
         }
         Err(self.refusal(status, &body))
+    }
+
+    /// For a command that waits: what came, or else trouble that may pass, to look again
+    /// later. How long it waits is up to whoever started it, so an outage does not end it
+    /// sooner. But if there never was an answer, there may never be any.
+    fn keep<T>(&self, answer: Result<T>) -> Result<std::result::Result<T, Error>> {
+        match answer {
+            Err(e) if may_pass(&e) && self.answered.load(Ordering::Relaxed) => {
+                if !self.down.swap(true, Ordering::Relaxed) {
+                    eprintln!("{}; still waiting", harmless_text(&e.message));
+                }
+                Ok(Err(e))
+            }
+            Err(e) => Err(e),
+            Ok(answer) => Ok(Ok(answer)),
+        }
     }
 
     /// What to add if GitHub has nothing there, which it also says of what it hides.
@@ -527,34 +558,6 @@ impl Hub {
 /// Whether an error is trouble with the network or the server that may be over soon.
 fn may_pass(e: &Error) -> bool {
     e.code == "remote_failed" || matches!(e.details["status"].as_u64(), Some(500 | 502 | 503 | 504))
-}
-
-/// For how long to go on waiting without any answer.
-const OUTAGE: Duration = Duration::from_secs(600);
-
-/// Keeps a command that waits for GitHub going while the network is away for a while: who waits
-/// for an hour should not have to begin again for a minute without it.
-struct Line {
-    /// When the last answer came. Without one, there may never be any.
-    answered: Option<Instant>,
-}
-
-impl Line {
-    /// What came, or `None` to look again later. `more` is whether there is time for that.
-    fn keep<T>(&mut self, answer: Result<T>, more: bool) -> Result<Option<T>> {
-        match answer {
-            Err(e)
-                if more && may_pass(&e) && self.answered.is_some_and(|t| t.elapsed() < OUTAGE) =>
-            {
-                Ok(None)
-            }
-            Err(e) => Err(e),
-            Ok(answer) => {
-                self.answered = Some(Instant::now());
-                Ok(Some(answer))
-            }
-        }
-    }
 }
 
 fn parse(bytes: &[u8]) -> Result<Value> {

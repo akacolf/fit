@@ -1,13 +1,14 @@
 //! `deliver`: land, push, open a pull request, wait for its checks and, if asked to, merge it,
 //! get the result and clean up. What `land`, `pr`, `pull` and `drop` do, in one command.
 //!
-//! Nothing is tried twice, and nothing is taken back: if a step fails, those before it stay
-//! done, and the error says which they were and how to go on.
+//! Only what never reached the server is tried again, and nothing is taken back: if a step
+//! fails, those before it stay done, and the error says which they were and how to go on.
 
 use super::pr::{Context, Merge, Method, New, merge, open, wait_for_checks};
 use super::{Body, Hub, Which, done, harmless_text, str_of};
 use crate::commands::{self, Land, Report, short};
 use crate::error::{Error, Result};
+use crate::reach;
 use crate::remote;
 use crate::repo::{Repo, Workspace};
 use crate::settings;
@@ -165,7 +166,10 @@ pub fn deliver(
         remote: Some(remote),
         draft: order.draft,
     };
+    // Tests may have run for minutes before this: a moment without a network must not end it.
+    let patient = reach::patiently();
     let opened = open(&context, new).map_err(|e| so_far.stopped(e, again))?;
+    drop(patient); // waiting for the checks has a limit of its own
     let number = opened.json["pull_request"]["number"].clone();
     // GitHub can go on showing the commit before this one for a while.
     let commit = opened.json["commit"].clone();
@@ -220,6 +224,7 @@ pub fn deliver(
         cancel_auto: false,
         delete_branch,
     };
+    let _patient = reach::patiently();
     let merged = merge(&context, &number.to_string(), wanted)
         .map_err(|e| so_far.stopped(e, again))?
         .json;

@@ -455,12 +455,15 @@ impl Mapped {
 
     /// For one that others replace while we have it.
     pub fn open_replaceable(path: &Path) -> Option<Self> {
-        let (file, len) = Self::file(path)?;
+        let (file, len) = Self::sized(super::open(path).ok()?)?;
         Self::whole(file, len)
     }
 
     fn file(path: &Path) -> Option<(File, usize)> {
-        let file = File::open(path).ok()?;
+        Self::sized(File::open(path).ok()?)
+    }
+
+    fn sized(file: File) -> Option<(File, usize)> {
         let meta = file.metadata().ok()?;
         let len = usize::try_from(meta.len()).ok()?;
         (meta.is_file() && len > 0).then_some((file, len))

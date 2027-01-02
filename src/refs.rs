@@ -59,12 +59,18 @@ impl Refs {
         } else {
             &self.own
         };
-        match fs::read(dir.join(name)) {
+        let path = dir.join(name);
+        let content = match fs::read(&path) {
+            // Windows says the same of a directory, and of a file that is in use for a moment.
+            Err(e) if sys::in_use(&e) && !path.is_dir() => sys::read(&path),
+            read => read,
+        };
+        match content {
             Ok(content) => self.parse(&content),
             Err(e)
                 if matches!(e.kind(), NotFound | NotADirectory | IsADirectory)
                     // Windows says that a directory may not be read.
-                    || (cfg!(windows) && dir.join(name).is_dir()) =>
+                    || (cfg!(windows) && path.is_dir()) =>
             {
                 self.packed(name)
             }

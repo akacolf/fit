@@ -60,6 +60,35 @@ pub fn keep_objects_in_memory(repo: &Repository) -> Result<(), Error> {
     repo.odb()?.add_new_mempack_backend(1000).map(drop)
 }
 
+/// Do something without reading the directory of packs again for each object that is not there.
+/// libgit2 does that before it stores one, in case someone else has just packed it. For objects
+/// that are only kept in memory it makes no difference, and takes longer than all the rest.
+/// Inside, an object that someone packs in the meantime may seem to be missing.
+pub fn without_new_packs<T>(repo: &Repository, f: impl FnOnce() -> T) -> Result<T, Error> {
+    let odb = repo.odb()?;
+    let mut all = Vec::new();
+    // SAFETY: the database belongs to the repository, which outlives this, and keeps its
+    // backends. Nobody else uses it now, as a repository is not shared between threads.
+    unsafe {
+        for i in 0..raw::git_odb_num_backends(odb.raw()) {
+            let mut backend = std::ptr::null_mut();
+            match raw::git_odb_get_backend(&mut backend, odb.raw(), i) {
+                0 => all.push((backend, (*backend).refresh)),
+                code => return Err(Error::last_error(code)),
+            }
+        }
+        for (backend, _) in &all {
+            (**backend).refresh = None;
+        }
+    }
+    let done = f();
+    for (backend, refresh) in all {
+        // SAFETY: as above.
+        unsafe { (*backend).refresh = refresh };
+    }
+    Ok(done)
+}
+
 /// Have `repo` use this index. It then heeds the settings about modes and links, which say that
 /// what the disk cannot hold, as on Windows, is to stay as it was. It does not heed the one
 /// about case: a file whose name changes only in that would keep the old name.
@@ -118,6 +147,46 @@ mod tests {
                 assert_eq!(found, None, "{} uses {name}", path.display());
             }
         }
+    }
+
+    /// Objects that others pack are only overlooked as long as it was asked for.
+    #[test]
+    fn new_packs_are_found_again_afterwards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output();
+            let out = out.unwrap();
+            assert!(out.status.success(), "git {args:?} {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let pack = |name: &str| {
+            std::fs::write(dir.join(name), name).unwrap();
+            let id = git(&["hash-object", "-w", name]);
+            git(&["update-ref", &format!("refs/kept/{name}"), &id]);
+            git(&["repack", "-qad"]);
+            super::Oid::from_str(&id).unwrap()
+        };
+        git(&["init", "-q"]);
+        let first = pack("first");
+        let repo = super::Repository::open(dir).unwrap();
+        super::keep_objects_in_memory(&repo).unwrap();
+        assert!(repo.find_blob(first).is_ok());
+        let (second, kept) = super::without_new_packs(&repo, || {
+            let second = pack("second");
+            assert!(repo.find_blob(second).is_err());
+            let kept = repo.blob(b"only in memory").unwrap();
+            assert_eq!(repo.find_blob(kept).unwrap().content(), b"only in memory");
+            (second, kept)
+        })
+        .unwrap();
+        assert_eq!(repo.find_blob(second).unwrap().content(), b"second");
+        let fresh = super::Repository::open(dir).unwrap();
+        assert!(fresh.find_blob(kept).is_err(), "it was written to disk");
     }
 
     #[test]

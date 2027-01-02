@@ -945,7 +945,7 @@ impl Repo {
                         store::keep_objects_in_memory(repo)?;
                         // See below. Nothing asks this one for its index later.
                         store::use_index(repo, &mut store::Index::new()?)?;
-                        index.take_in(repo, &ws.path, found)
+                        store::without_new_packs(repo, || index.take_in(repo, &ws.path, found))?
                     })?;
                     if let Some((tree, _)) = taken {
                         note("looked at edits");

@@ -2655,3 +2655,32 @@ fn a_look_at_an_edit_stores_nothing_and_a_save_everything() {
     );
     assert_eq!(loose(&s.repo), stored);
 }
+
+/// To trace a line, only its own file is looked at, and the answer is as with a look at all.
+#[test]
+fn a_line_is_traced_without_saving_other_files() {
+    let s = Sandbox::new();
+    let first = git(&s.repo, &["rev-parse", "HEAD"]);
+    let ws = s.spawn("w");
+    let why = |spot: &str| {
+        let trace = s.repo.with_file_name("trace-of-why");
+        let _ = fs::remove_file(&trace);
+        let mut cmd = command(&ws, &["--json", "why", spot]);
+        let out = cmd.env("FIT_TRACE", &trace).output().unwrap();
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["ok"], true, "{json}");
+        let trace = fs::read_to_string(&trace).unwrap_or_default();
+        (json, trace.lines().any(|l| l == "noted edits"))
+    };
+    // Not its own line, in a file with an edit above it, next to other edits.
+    write(&ws, "b.txt", "edited\n");
+    write(&ws, "a.txt", "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    let (json, saved) = why("a.txt:4");
+    assert_eq!(json["commit"], first, "{json}");
+    assert_eq!((&json["text"], saved), (&"3".into(), false), "{json}");
+    // One that was not saved before, and one with a new name, need a look at the others.
+    fs::rename(ws.join("a.txt"), ws.join("moved.txt")).unwrap();
+    let (json, saved) = why("moved.txt:4");
+    assert_eq!(json["commit"], first, "{json}");
+    assert!(saved);
+}

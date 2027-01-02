@@ -466,6 +466,33 @@ fn a_clone_on_the_same_computer_takes_the_packs() {
     assert_eq!(git(&s.home.join("two"), &["for-each-ref", "refs/fit"]), "");
     git(&work, &["update-ref", "-d", "refs/fit/ws/x"]);
 
+    // A damaged byte is noticed, and the original stays as it is.
+    git(&work, &["gc", "-q", "--prune=now"]);
+    let pack = || {
+        let all = fs::read_dir(work.join(".git/objects/pack")).unwrap();
+        let mut all = all.map(|p| p.unwrap().path());
+        all.find(|p| p.extension().is_some_and(|e| e == "pack"))
+            .unwrap()
+    };
+    let (path, aside) = (pack(), s.home.join("aside"));
+    let good = fs::read(&path).unwrap();
+    for at in [good.len() / 2, good.len() - 5] {
+        let mut bad = good.clone();
+        bad[at] ^= 0x10;
+        fs::rename(&path, &aside).unwrap();
+        fs::write(&path, bad).unwrap();
+        let (_, quick) = clone("damaged");
+        assert!(!quick, "{at}");
+        let _ = fs::remove_dir_all(s.home.join("damaged"));
+        fs::remove_file(&path).unwrap();
+        fs::rename(&aside, &path).unwrap();
+    }
+    let (json, quick) = clone("again");
+    assert!(json["ok"] == true && quick, "{json}");
+    same("again");
+    fs::remove_dir_all(s.home.join("again")).unwrap();
+    assert!(fs::read(pack()).unwrap() == good);
+
     // An object that is missing there is noticed, although nothing here needs it yet.
     let old = git(&work, &["rev-parse", "HEAD~1^{tree}"]);
     git(&work, &["gc", "-q", "--prune=now"]);

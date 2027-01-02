@@ -5,6 +5,7 @@
 use crate::store::{ObjectFormat, ObjectType, Oid};
 use crate::sys::{Mapped, OsStrExt};
 use sha1::{Digest, Sha1};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::hash::Hash;
@@ -487,15 +488,11 @@ impl Pack {
     }
 }
 
-/// Decompresses one stream of zlib.
-struct Inflate<'a> {
-    stream: Box<libz_sys::z_stream>,
-    input: &'a [u8],
-    ended: bool,
-}
+/// What zlib needs to decompress. It does not move, being in a box.
+struct Stream(Box<libz_sys::z_stream>);
 
-impl<'a> Inflate<'a> {
-    fn new(input: &'a [u8]) -> Read<Self> {
+impl Stream {
+    fn new() -> Option<Self> {
         extern "C" fn alloc(
             _: *mut libc::c_void,
             items: libz_sys::uInt,
@@ -533,10 +530,48 @@ impl<'a> Inflate<'a> {
             )
         };
         if code != libz_sys::Z_OK {
-            return Err(Damaged("zlib does not start"));
+            return None;
         }
+        Some(Self(stream))
+    }
+
+    /// One that was used before, if there is any: to make one takes as long as to decompress
+    /// a small object.
+    fn take() -> Option<Self> {
+        let idle = IDLE.try_with(|idle| idle.borrow_mut().pop()).ok().flatten();
+        let again = idle.and_then(|mut stream| {
+            // SAFETY: `new` set the stream up. This forgets all about what it was used for.
+            let code = unsafe { libz_sys::inflateReset(&mut *stream.0) };
+            (code == libz_sys::Z_OK).then_some(stream)
+        });
+        again.or_else(Self::new)
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // SAFETY: `new` set the stream up.
+        unsafe { libz_sys::inflateEnd(&mut *self.0) };
+    }
+}
+
+thread_local! {
+    /// Those that this thread does not use right now.
+    static IDLE: RefCell<Vec<Stream>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Decompresses one stream of zlib.
+struct Inflate<'a> {
+    /// Only gone while this is dropped.
+    stream: Option<Stream>,
+    input: &'a [u8],
+    ended: bool,
+}
+
+impl<'a> Inflate<'a> {
+    fn new(input: &'a [u8]) -> Read<Self> {
         Ok(Self {
-            stream,
+            stream: Some(Stream::take().ok_or(Damaged("zlib does not start"))?),
             input,
             ended: false,
         })
@@ -546,16 +581,19 @@ impl<'a> Inflate<'a> {
     fn read(&mut self, out: &mut [u8]) -> Read<usize> {
         let most = 1 << 30;
         let mut done = 0;
+        let Some(Stream(stream)) = &mut self.stream else {
+            return Ok(0);
+        };
         while done < out.len() && !self.ended {
             let (from, to) = (self.input.len().min(most), (out.len() - done).min(most));
-            self.stream.next_in = self.input.as_ptr().cast_mut();
-            self.stream.avail_in = from as libz_sys::uInt;
-            self.stream.next_out = out[done..].as_mut_ptr();
-            self.stream.avail_out = to as libz_sys::uInt;
+            stream.next_in = self.input.as_ptr().cast_mut();
+            stream.avail_in = from as libz_sys::uInt;
+            stream.next_out = out[done..].as_mut_ptr();
+            stream.avail_out = to as libz_sys::uInt;
             // SAFETY: both buffers have the sizes given, and zlib only reads the input.
-            let code = unsafe { libz_sys::inflate(&mut *self.stream, libz_sys::Z_NO_FLUSH) };
-            let used = from - self.stream.avail_in as usize;
-            let made = to - self.stream.avail_out as usize;
+            let code = unsafe { libz_sys::inflate(&mut **stream, libz_sys::Z_NO_FLUSH) };
+            let used = from - stream.avail_in as usize;
+            let made = to - stream.avail_out as usize;
             self.input = &self.input[used..];
             done += made;
             match code {
@@ -587,8 +625,10 @@ impl<'a> Inflate<'a> {
 
 impl Drop for Inflate<'_> {
     fn drop(&mut self) {
-        // SAFETY: `new` set the stream up.
-        unsafe { libz_sys::inflateEnd(&mut *self.stream) };
+        if let Some(stream) = self.stream.take() {
+            // If the thread is about to end, it goes as well.
+            let _ = IDLE.try_with(|idle| idle.borrow_mut().push(stream));
+        }
     }
 }
 

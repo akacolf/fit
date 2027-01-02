@@ -2672,6 +2672,8 @@ fn a_line_is_traced_without_saving_other_files() {
         let trace = fs::read_to_string(&trace).unwrap_or_default();
         (json, trace.lines().any(|l| l == "noted edits"))
     };
+    // So that fit has an index here, and notes edits in it.
+    fit(&ws, &["checkpoint", "-m", "start"]);
     // Not its own line, in a file with an edit above it, next to other edits.
     write(&ws, "b.txt", "edited\n");
     write(&ws, "a.txt", "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n");

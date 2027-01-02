@@ -36,7 +36,11 @@ pub struct Git {
     objects: OnceLock<Option<Objects>>,
     /// `None` if libgit2 is to read them all.
     refs: OnceLock<Option<Refs>>,
+    /// The trees compared last, and what differs. To show a patch, that is needed twice.
+    compared: Mutex<Option<Compared>>,
 }
+
+type Compared = ((Oid, Oid), Arc<Vec<Change>>);
 
 /// With more packs than this, libgit2 reads the objects. It lists all packs whenever it
 /// opens a repository, which it still does to find refs, and with many of them a second
@@ -180,6 +184,7 @@ impl Git {
             pool: Mutex::new(Vec::new()),
             objects: OnceLock::new(),
             refs: OnceLock::new(),
+            compared: Mutex::new(None),
         }
     }
 
@@ -932,9 +937,21 @@ impl Git {
 
     /// The files that differ between two trees or commits, by path. `None` if only libgit2
     /// can tell.
-    fn differing(&self, from: &str, to: &str) -> Result<Option<Vec<Change>>> {
+    fn differing(&self, from: &str, to: &str) -> Result<Option<Arc<Vec<Change>>>> {
+        let ends = (self.tree_id(from)?, self.tree_id(to)?);
+        let last = || self.compared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((known, changes)) = &*last()
+            && *known == ends
+        {
+            return Ok(Some(changes.clone()));
+        }
         let read = |id| self.object_of(id, ObjectType::Tree);
-        differing(&read, self.tree_id(from)?, self.tree_id(to)?)
+        let Some((changes, _)) = differing_at_once(&read, ends.0, ends.1)? else {
+            return Ok(None);
+        };
+        let changes = Arc::new(changes);
+        *last() = Some((ends, changes.clone()));
+        Ok(Some(changes))
     }
 
     /// The patch between two commits or trees that are stored, and the letters for its files.
@@ -1318,64 +1335,130 @@ pub fn differing(
     from: Oid,
     to: Oid,
 ) -> Result<Option<Vec<Change>>> {
-    differing_in(read, from, to, &mut Vec::new())
+    let all_of = |dirs: &[Pair]| dirs.iter().map(|dir| differ_in(read, dir)).collect();
+    Ok(differing_by(all_of, from, to)?.map(|(changes, _)| changes))
 }
 
-/// `differing`, which also lists the directories that are not the same, as they are in `to`. Those
-/// that are not there have no id.
-pub fn differing_in(
-    read: &impl Fn(Oid) -> Result<Arc<Vec<u8>>>,
+/// `differing`, with several threads if that is worth it. Also lists the directories that are not
+/// the same, as they are in `to`. Those that are not there have no id.
+pub fn differing_at_once(
+    read: &(impl Fn(Oid) -> Result<Arc<Vec<u8>>> + Sync),
     from: Oid,
     to: Oid,
-    dirs: &mut Vec<(Vec<u8>, Option<Oid>)>,
-) -> Result<Option<Vec<Change>>> {
-    const DIR: u32 = 0o040000;
-    let mut all = Vec::new();
+) -> Result<Option<(Vec<Change>, Dirs)>> {
+    /// Reading fewer directories takes less than to start a thread.
+    const SEVERAL: usize = 8;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let one = |dirs: &[Pair]| -> Result<Vec<Option<Found>>> {
+        dirs.iter().map(|dir| differ_in(read, dir)).collect()
+    };
+    let all_of = |dirs: &[Pair]| {
+        if dirs.len() < SEVERAL || threads == 1 {
+            return one(dirs);
+        }
+        let mut parts = dirs.chunks(dirs.len().div_ceil(threads));
+        let first = parts.next().unwrap_or_default();
+        std::thread::scope(|scope| {
+            let others: Vec<_> = parts.map(|part| scope.spawn(move || one(part))).collect();
+            let mut all = one(first);
+            for other in others {
+                let found = other
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                if let Ok(all) = &mut all {
+                    all.extend(found?);
+                }
+            }
+            all
+        })
+    };
+    differing_by(all_of, from, to)
+}
+
+/// Directories by path, with their ids.
+pub type Dirs = Vec<(Vec<u8>, Option<Oid>)>;
+
+/// A directory that is not the same in two trees: what comes before the names in it, and its ids.
+type Pair = (Vec<u8>, Option<Oid>, Option<Oid>);
+
+/// The files that differ in one directory, and the directories.
+type Found = (Vec<Change>, Vec<Pair>);
+
+fn differing_by(
+    all_of: impl Fn(&[Pair]) -> Result<Vec<Option<Found>>>,
+    from: Oid,
+    to: Oid,
+) -> Result<Option<(Vec<Change>, Dirs)>> {
+    let (mut all, mut dirs) = (Vec::new(), Dirs::new());
     let mut next = vec![(Vec::new(), Some(from), Some(to))];
-    while let Some((at, from, to)) = next.pop() {
-        if from == to {
-            continue;
-        }
-        dirs.push((at.strip_suffix(b"/").unwrap_or(&at).to_vec(), to));
-        let content = |id: Option<Oid>| id.map_or(Ok(Arc::default()), read);
-        let (old, new) = (content(from)?, content(to)?);
-        let width = to.or(from).map_or(0, |id| id.as_bytes().len());
-        let items = |tree| {
-            objects::items(tree, width)
-                .map_err(|_| Error::new("git_failed", "a directory is damaged"))
-        };
-        let (old, new) = (items(&old)?, items(&new)?);
-        let usual =
-            |item: &Item| matches!(item.mode, DIR | 0o100644 | 0o100755 | 0o120000 | 0o160000);
-        if !old.iter().chain(&new).all(usual) {
-            return Ok(None);
-        }
-        let mut before: HashMap<&[u8], &Item> = old.iter().map(|item| (item.name, item)).collect();
-        let mut pairs: Vec<(Option<&Item>, Option<&Item>)> = new
-            .iter()
-            .map(|item| (before.remove(item.name), Some(item)))
-            .collect();
-        pairs.extend(before.into_values().map(|item| (Some(item), None)));
-        for (was, is) in pairs {
-            let version = |item: Option<&Item>| item.map(|item| (item.id, item.mode));
-            let (old, new) = (version(was), version(is));
-            let Some(name) = was.or(is).map(|item| item.name).filter(|_| old != new) else {
-                continue;
+    next.retain(|_| from != to);
+    while !next.is_empty() {
+        let found = all_of(&next)?;
+        let here = next.iter();
+        dirs.extend(here.map(|(at, _, to)| (at.strip_suffix(b"/").unwrap_or(at).to_vec(), *to)));
+        next = Vec::new();
+        for found in found {
+            let Some((changes, below)) = found else {
+                return Ok(None);
             };
-            let path = [&at, name].concat();
-            let file = |version: Version| version.filter(|(_, mode)| *mode != DIR);
-            let dir = |version: Version| version.filter(|(_, mode)| *mode == DIR).map(|(id, _)| id);
-            if dir(old).or(dir(new)).is_some() {
-                next.push(([&path[..], b"/"].concat(), dir(old), dir(new)));
-            }
-            if file(old).or(file(new)).is_some() {
-                let (old, new) = (file(old), file(new));
-                all.push(Change { path, old, new });
-            }
+            all.extend(changes);
+            next.extend(below);
         }
     }
     all.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(Some(all))
+    Ok(Some((all, dirs)))
+}
+
+/// What differs in one directory. `None` if it has modes that only libgit2 knows how to take.
+fn differ_in(
+    read: &impl Fn(Oid) -> Result<Arc<Vec<u8>>>,
+    (at, from, to): &Pair,
+) -> Result<Option<Found>> {
+    const DIR: u32 = 0o040000;
+    let content = |id: Option<Oid>| id.map_or(Ok(Arc::default()), read);
+    let (old, new) = (content(*from)?, content(*to)?);
+    let width = to.or(*from).map_or(0, |id| id.as_bytes().len());
+    let items = |tree| {
+        objects::items(tree, width).map_err(|_| Error::new("git_failed", "a directory is damaged"))
+    };
+    let (old, new) = (items(&old)?, items(&new)?);
+    let usual = |item: &Item| matches!(item.mode, DIR | 0o100644 | 0o100755 | 0o120000 | 0o160000);
+    if !old.iter().chain(&new).all(usual) {
+        return Ok(None);
+    }
+    // Most often both have the same names, so that none has to be looked up.
+    let same = old.iter().zip(&new).take_while(|(a, b)| a.name == b.name);
+    let same = same.count();
+    let mut before: HashMap<&[u8], &Item> =
+        old[same..].iter().map(|item| (item.name, item)).collect();
+    let mut pairs: Vec<(Option<&Item>, Option<&Item>)> = old[..same]
+        .iter()
+        .zip(&new)
+        .filter(|(a, b)| (a.id, a.mode) != (b.id, b.mode))
+        .map(|(a, b)| (Some(a), Some(b)))
+        .collect();
+    let rest = new[same..].iter();
+    pairs.extend(rest.map(|item| (before.remove(item.name), Some(item))));
+    pairs.extend(before.into_values().map(|item| (Some(item), None)));
+    let (mut changes, mut below) = (Vec::new(), Vec::new());
+    for (was, is) in pairs {
+        let version = |item: Option<&Item>| item.map(|item| (item.id, item.mode));
+        let (old, new) = (version(was), version(is));
+        let Some(name) = was.or(is).map(|item| item.name).filter(|_| old != new) else {
+            continue;
+        };
+        let path = [at, name].concat();
+        let file = |version: Version| version.filter(|(_, mode)| *mode != DIR);
+        let dir = |version: Version| version.filter(|(_, mode)| *mode == DIR).map(|(id, _)| id);
+        if dir(old).or(dir(new)).is_some() {
+            below.push(([&path[..], b"/"].concat(), dir(old), dir(new)));
+        }
+        if file(old).or(file(new)).is_some() {
+            let (old, new) = (file(old), file(new));
+            changes.push(Change { path, old, new });
+        }
+    }
+    Ok(Some((changes, below)))
 }
 
 /// An index in memory with nothing but these files. `None` if it cannot have one of them, such as

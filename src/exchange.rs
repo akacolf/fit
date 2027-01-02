@@ -11,11 +11,11 @@
 use crate::crash::note;
 use crate::error::{Error, Result};
 use crate::files;
-use crate::fresh::{self, Converted};
 use crate::git::{self, Change};
 use crate::index::{IndexFile, Stored};
 use crate::names;
 use crate::objects::Objects;
+use crate::plain::{self, Converted};
 use crate::sparse::Sparse;
 use crate::store::{IndexEntry, IndexTime, ObjectType, Oid, Repository};
 use crate::sys::{self, OsStrExt};
@@ -107,7 +107,7 @@ fn are_plain(
     index: &IndexFile,
     changes: &[Change],
 ) -> Option<bool> {
-    let mut converted: Converted = fresh::converted_everywhere(repo)?;
+    let mut converted: Converted = plain::converted_everywhere(repo)?;
     let mut seen = HashSet::new();
     let written = || changes.iter().filter(|change| change.new.is_some());
     for change in written() {
@@ -228,7 +228,7 @@ fn replace(
         files::make_parents(top, path)?;
     }
     let meta = write(&full, mode, &content, touched)?;
-    Ok(Some((fresh::numbers(mode, &meta), id)))
+    Ok(Some((plain::numbers(mode, &meta), id)))
 }
 
 /// Take back what was done before something went wrong.
@@ -260,7 +260,7 @@ pub fn switch(
     to: Oid,
     spare: bool,
 ) -> Result<Option<Exchange>> {
-    let (Some(top), Some(objects)) = (repo.workdir(), fresh::objects_of(repo)) else {
+    let (Some(top), Some(objects)) = (repo.workdir(), plain::objects_of(repo)) else {
         return Ok(None);
     };
     if Sparse::of(repo)?.is_some() {
@@ -272,8 +272,7 @@ pub fn switch(
         tree.map(|(_, content)| content)
             .ok_or_else(|| Error::new("git_failed", format!("{id} cannot be read")))
     };
-    let mut dirs = Vec::new();
-    let Ok(Some(changes)) = git::differing_in(&read, from, to, &mut dirs) else {
+    let Ok(Some((changes, dirs))) = git::differing_at_once(&read, from, to) else {
         return Ok(None);
     };
     if (spare && changes.iter().any(|change| change.new.is_none()))

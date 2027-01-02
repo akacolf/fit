@@ -9,10 +9,10 @@
 //! how to show a file.
 
 use crate::crash::note;
-use crate::fresh;
 use crate::git::{self, Change};
 use crate::index::IndexFile;
 use crate::objects::Objects;
+use crate::plain;
 use crate::store::{DiffOptions, ObjectType, Oid, Patch, Repository};
 use crate::sys::OsStrExt;
 use std::collections::HashSet;
@@ -52,7 +52,7 @@ fn are_plain(repo: &Repository, top: &Path, changes: &[Change]) -> Option<bool> 
     if SETTINGS.iter().any(|name| config.get_entry(name).is_ok()) {
         return Some(false);
     }
-    let mut files = fresh::rules_everywhere(repo)?;
+    let mut files = plain::rules_everywhere(repo)?;
     let mut seen = HashSet::new();
     for change in changes {
         for dir in Path::new(OsStr::from_bytes(&change.path))
@@ -135,10 +135,7 @@ pub fn of(repo: &Repository, changes: &[Change]) -> Option<Vec<u8>> {
     if changes.is_empty() || !changes.iter().all(edited) {
         return None;
     }
-    let (top, objects) = (repo.workdir()?, fresh::objects_of(repo)?);
-    if are_plain(repo, top, changes) != Some(true) {
-        return None;
-    }
+    let (top, objects) = (repo.workdir()?, plain::objects_of(repo)?);
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let parts: Vec<&[Change]> = changes.chunks(PART).collect();
     let next = AtomicUsize::new(0);
@@ -166,7 +163,14 @@ pub fn of(repo: &Repository, changes: &[Change]) -> Option<Vec<u8>> {
     };
     let mut done = std::thread::scope(|scope| {
         let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
-        let mut all = work();
+        // Mostly they are, so the others need not wait to hear it.
+        let mut all = match are_plain(repo, top, changes) {
+            Some(true) => work(),
+            _ => {
+                next.store(parts.len(), Ordering::Relaxed);
+                None
+            }
+        };
         for other in others {
             let found = other
                 .join()

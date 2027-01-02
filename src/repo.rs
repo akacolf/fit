@@ -947,7 +947,15 @@ impl Repo {
                         store::use_index(repo, &mut store::Index::new()?)?;
                         index.take_in(repo, &ws.path, found)
                     })?;
-                    if let Some((tree, _)) = taken {
+                    if let Some((tree, edits)) = taken {
+                        // Else each look would read again the files that were written anew with
+                        // what they had, and it would be less little each time.
+                        if let Some(times) = index.only_times(&edits)
+                            && let Ok(_lock) = self.ws_git(ws)
+                            && self.write_index(&ws.name, &index, &times).is_ok()
+                        {
+                            note("noted times");
+                        }
                         note("looked at edits");
                         return Ok(tree.to_string());
                     }

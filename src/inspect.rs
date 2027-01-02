@@ -526,20 +526,31 @@ pub fn base(
 
 /// A patch between two trees or commits, and the part of it to show: without files that
 /// would make it too long, unless `all` of it was asked for. Also says what was left out.
+/// `stored` says that both are in the repository, and not only in memory.
 fn patches(
     git: &Git,
     (from, to): (&str, &str),
     all: bool,
     paths: &[String],
     named: &[String],
+    stored: bool,
 ) -> Result<(String, String, Vec<Value>)> {
-    git.compare(from, to, paths, true, |diff| {
-        let whole = patch(diff)?;
+    let shortened = |whole: String, letters: &dyn Fn() -> Result<Vec<(String, String)>>| {
         if all || !limit::is_long(&whole) {
             return Ok((whole.clone(), whole, Vec::new()));
         }
-        let (kept, omitted) = limit::patch(&whole, &letters(diff)?, named);
+        let (kept, omitted) = limit::patch(&whole, &letters()?, named);
         Ok((whole, kept, omitted))
+    };
+    if paths.is_empty()
+        && stored
+        && let Some((whole, letters)) = git.quick_patch(from, to)?
+    {
+        return shortened(whole, &|| Ok(letters.clone()));
+    }
+    git.with(files::spare_index)?;
+    git.compare(from, to, paths, true, |diff| {
+        shortened(patch(diff)?, &|| letters(diff))
     })
 }
 
@@ -656,7 +667,7 @@ pub fn show(repo: &Repo, what: &str, part: Part) -> Result<Report> {
         shown = here.compare(&before, &id, &paths, true, crate::git::stat)?;
         commit["stat"] = shown.clone().into();
     } else {
-        let (patch, kept, left_out) = patches(here, (&before, &id), all, &paths, &paths)?;
+        let (patch, kept, left_out) = patches(here, (&before, &id), all, &paths, &paths, true)?;
         omitted = left_out;
         shown = if limit::limits_text() {
             limit::marked(&kept, &omitted)
@@ -834,7 +845,9 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
     }
     // What a workspace did itself can be more than what differs from its base.
     let ends = (own.as_deref().unwrap_or(&base), new.as_str());
-    git.with(files::spare_index)?;
+    if args.stat || !args.paths.is_empty() {
+        git.with(files::spare_index)?;
+    }
     let files = match args.paths.is_empty() {
         true => git.changes(ends.0, ends.1)?,
         false => git.compare(ends.0, ends.1, &args.paths, false, letters)?,
@@ -857,7 +870,8 @@ pub fn diff(repo: &Repo, place: impl FnOnce() -> Result<Workspace>, args: Diff) 
             .iter()
             .map(|p| p.trim_start_matches("./").to_string());
         let named: Vec<String> = named.collect();
-        let (whole, kept, omitted) = patches(git, ends, args.all, &args.paths, &named)?;
+        let stored = args.from.is_some() && args.to.is_some();
+        let (whole, kept, omitted) = patches(git, ends, args.all, &args.paths, &named, stored)?;
         shown = if limit::limits_text() {
             limit::marked(&kept, &omitted)
         } else {

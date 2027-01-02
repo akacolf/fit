@@ -10,11 +10,13 @@
 //! index, a merge that is not finished, files that are absent on purpose.
 
 use crate::error::Result;
+use crate::exchange::Exchange;
 use crate::files::{self, Differing, Look, Noted, Suspects};
-use crate::git::{Git, SKIP_WORKTREE};
+use crate::git::{Change, Git, SKIP_WORKTREE};
 use crate::listings::Listings;
-use crate::store::{self, Index, ObjectFormat, Oid, Repository, Tree};
+use crate::store::{self, Index, IndexEntry, IndexTime, ObjectFormat, Oid, Repository, Tree};
 use crate::sys::{self, Mapped, OsStrExt};
+use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs;
@@ -54,10 +56,10 @@ impl std::ops::Deref for Bytes {
 pub type Edits = Vec<(Range<usize>, Vec<u8>)>;
 
 /// What to note about a file, and what is in it.
-type Stored = ([u32; 10], Oid);
+pub type Stored = ([u32; 10], Oid);
 
 /// A file, and its mode and contents now, or `None` if it is gone.
-type Change<'a> = (&'a [u8], Option<(u32, Oid)>);
+type Version<'a> = (&'a [u8], Option<(u32, Oid)>);
 
 /// The mode of a directory in a tree.
 const DIR: i32 = 0o040000;
@@ -65,6 +67,14 @@ const DIR: i32 = 0o040000;
 /// From so many files on, storing them is shared out. A command that only looks has less, and
 /// keeps them in the memory of one repository.
 const SEVERAL: usize = 20;
+
+/// Where the ids of the directories come from once files have changed.
+enum Trees<'a> {
+    /// They are made, out of the tree that the index has now.
+    Before(&'a Tree<'a>),
+    /// They are there: the new tree, and all directories in it that are not as before.
+    After(Oid, &'a [(Vec<u8>, Option<Oid>)]),
+}
 
 pub struct IndexFile {
     data: Bytes,
@@ -306,6 +316,59 @@ impl IndexFile {
         }
     }
 
+    /// The contents and the mode of a file.
+    pub fn version(&self, path: &[u8]) -> Option<(Oid, u32)> {
+        let at = self.place(self.find(path).ok()?);
+        let id = Oid::from_bytes(&self.data[at + 40..at + 40 + ID]).ok()?;
+        Some((id, self.number(at + 24)))
+    }
+
+    /// An entry in the form of libgit2.
+    pub fn entry(&self, path: &[u8]) -> Option<IndexEntry> {
+        let (id, mode) = self.version(path)?;
+        let at = self.place(self.find(path).ok()?);
+        let n = |i: usize| self.number(at + 4 * i);
+        Some(IndexEntry {
+            ctime: IndexTime::new(n(0) as i32, n(1)),
+            mtime: IndexTime::new(n(2) as i32, n(3)),
+            dev: n(4),
+            ino: n(5),
+            uid: n(7),
+            gid: n(8),
+            file_size: n(9),
+            ..files::new_entry(path.to_vec(), id, mode)
+        })
+    }
+
+    /// How the index has to change after the files of its working tree were exchanged. `None` if
+    /// it is not as it was before that, or if libgit2 has to do it.
+    pub fn exchanged(&self, repo: &Repository, done: &Exchange) -> Result<Option<Edits>> {
+        let as_before = |(change, _): &(Change, _)| self.version(&change.path) == change.old;
+        let (Some(tree), true) = (self.tree(), done.files.iter().all(as_before)) else {
+            return Ok(None);
+        };
+        let (mut files, mut stored, mut gone) = (Vec::new(), Vec::new(), Vec::new());
+        for (change, now) in &done.files {
+            match now {
+                Some(now) => {
+                    files.push((change.path.as_slice(), change.old.is_none()));
+                    stored.push(*now);
+                }
+                None => gone.push(change.path.clone()),
+            }
+        }
+        let old;
+        let trees = if tree == done.from {
+            Trees::After(done.to, &done.dirs)
+        } else {
+            // With edits that were kept, its directories are in neither of the two.
+            old = repo.find_tree(tree)?;
+            Trees::Before(&old)
+        };
+        let new = self.with_changes(repo, trees, &files, stored, &gone)?;
+        Ok(new.map(|(_, edits)| edits))
+    }
+
     /// The numbers about a file that is as the index has it, but for its contents. `None` if
     /// libgit2 has to look at it.
     fn edited(&self, top: &Path, path: &[u8]) -> Option<(PathBuf, [u32; 10])> {
@@ -415,14 +478,14 @@ impl IndexFile {
         let Some(stored) = stored else {
             return Ok(None);
         };
-        self.with_changes(repo, &old, &files, stored, &found.gone)
+        self.with_changes(repo, Trees::Before(&old), &files, stored, &found.gone)
     }
 
     /// The tree and the index with these files, whose contents are stored, and without others.
     fn with_changes(
         &self,
         repo: &Repository,
-        old: &Tree,
+        trees: Trees,
         files: &[(&[u8], bool)],
         stored: Vec<Stored>,
         gone: &[Vec<u8>],
@@ -433,7 +496,7 @@ impl IndexFile {
         if other_names && !(self.plain && self.paths().is_sorted_by(|a, b| a.0 < b.0)) {
             return Ok(None);
         }
-        let mut changes: Vec<Change> = Vec::new();
+        let mut changes: Vec<Version> = Vec::new();
         let mut edits = Edits::new();
         for ((path, new), (numbers, id)) in files.iter().zip(stored) {
             let mut bytes: Vec<u8> = numbers.iter().flat_map(|n| n.to_be_bytes()).collect();
@@ -442,7 +505,9 @@ impl IndexFile {
             match self.find(path) {
                 Ok(i) if !new => {
                     let at = self.place(i);
-                    if id.as_bytes() != &self.data[at + 40..at + 40 + ID] {
+                    if id.as_bytes() != &self.data[at + 40..at + 40 + ID]
+                        || numbers[6] != self.number(at + 24)
+                    {
                         changes.push(change);
                     }
                     edits.push((at..at + bytes.len(), bytes));
@@ -466,17 +531,26 @@ impl IndexFile {
             edits.push((self.place(i)..self.place(i + 1), Vec::new()));
         }
 
-        let mut tree = old.id();
+        let mut tree = match trees {
+            Trees::Before(old) => old.id(),
+            Trees::After(new, _) => new,
+        };
         if !changes.is_empty() {
             let Some(mut places) = self.places() else {
                 return Ok(None);
             };
-            changes.sort_by_key(|(path, _)| *path);
-            let mut dirs = Vec::new();
-            let Some(new) = replaced(repo, Some(old), b"", &changes, &mut dirs)? else {
-                return Ok(None);
+            let mut made = Vec::new();
+            let dirs = match trees {
+                Trees::After(_, dirs) => dirs,
+                Trees::Before(old) => {
+                    changes.sort_by_key(|(path, _)| *path);
+                    let Some(new) = replaced(repo, Some(old), b"", &changes, &mut made)? else {
+                        return Ok(None);
+                    };
+                    tree = new.unwrap_or(tree);
+                    &made[..]
+                }
             };
-            tree = new.unwrap_or(tree);
             if other_names {
                 let count = self.entries.len() + files.iter().filter(|(_, new)| *new).count();
                 let count = (count - gone.len()) as u32;
@@ -484,14 +558,14 @@ impl IndexFile {
                 let new = files.iter().filter(|(_, new)| *new).map(|(path, _)| *path);
                 let gone = gone.iter().map(Vec::as_slice);
                 let (Some(all), Some(body)) =
-                    (&self.trees, self.list_trees(&mut places, new, gone, &dirs))
+                    (&self.trees, self.list_trees(&mut places, new, gone, dirs))
                 else {
                     return Ok(None);
                 };
                 let size = (body.len() as u32).to_be_bytes().to_vec();
                 edits.push((all.start - 4..all.end, [size, body].concat()));
             } else {
-                for (dir, id) in &dirs {
+                for (dir, id) in dirs {
                     let (Some((at, _)), Some(id)) = (places.get(dir), id) else {
                         return Ok(None);
                     };
@@ -571,6 +645,21 @@ impl IndexFile {
 
     /// Put it in the place of `path`, with some edits. The caller holds the lock on it.
     pub fn write(&self, edits: &Edits, path: &Path) -> Result<()> {
+        // Zeros say that there is no checksum, as with git's own `index.skipHash`.
+        self.write_with(edits, path, |_| [0; ID])
+    }
+
+    /// `write`, with the checksum that other programs want to see in an index they use too.
+    pub fn write_shared(&self, edits: &Edits, path: &Path) -> Result<()> {
+        self.write_with(edits, path, |data| Sha1::digest(data).into())
+    }
+
+    fn write_with(
+        &self,
+        edits: &Edits,
+        path: &Path,
+        sum: impl Fn(&[u8]) -> [u8; ID],
+    ) -> Result<()> {
         let more: usize = edits.iter().map(|(_, bytes)| bytes.len()).sum();
         let mut data = Vec::with_capacity(self.data.len() + more);
         let mut at = 0;
@@ -580,8 +669,7 @@ impl IndexFile {
             at = place.end;
         }
         data.extend_from_slice(&self.data[at..self.data.len() - ID]);
-        // Zeros say that there is no checksum, as with git's own `index.skipHash`.
-        data.extend([0; ID]);
+        data.extend(sum(&data));
         let mut new = path.as_os_str().to_owned();
         new.push(".lock");
         let mut file = fs::File::create(&new)?;
@@ -647,7 +735,7 @@ fn replaced(
     repo: &Repository,
     tree: Option<&Tree>,
     dir: &[u8],
-    files: &[Change],
+    files: &[Version],
     dirs: &mut Vec<(Vec<u8>, Option<Oid>)>,
 ) -> Result<Option<Option<Oid>>> {
     let mut builder = repo.treebuilder(tree)?;
@@ -663,7 +751,7 @@ fn replaced(
             None if was_dir || (old.is_none() && change.is_none()) => return Ok(None),
             None => (1, change.map(|(mode, id)| (mode as i32, id))),
             Some(end) => {
-                let below = |f: &&Change| f.0.starts_with(&path[..=end]);
+                let below = |f: &&Version| f.0.starts_with(&path[..=end]);
                 let count = rest.iter().take_while(below).count();
                 let inner: Vec<_> = rest[..count]
                     .iter()
@@ -908,7 +996,9 @@ mod tests {
                 }
                 let (new, gone) = ([(&b"d/new"[..], true)], [b"a".to_vec()]);
                 let stored = vec![([FILE; 10], id)];
-                if let Ok(Some((_, edits))) = index.with_changes(&repo, &old, &new, stored, &gone) {
+                let trees = Trees::Before(&old);
+                if let Ok(Some((_, edits))) = index.with_changes(&repo, trees, &new, stored, &gone)
+                {
                     index.write(&edits, &out).unwrap();
                 }
             }

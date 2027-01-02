@@ -2656,6 +2656,273 @@ fn a_look_at_an_edit_stores_nothing_and_a_save_everything() {
     assert_eq!(loose(&s.repo), stored);
 }
 
+/// Run a command, and say what it noted about the way it went.
+fn traced(s: &Sandbox, dir: &Path, args: &[&str]) -> Vec<String> {
+    let trace = s.repo.with_file_name("trace-of-one");
+    let _ = fs::remove_file(&trace);
+    let mut cmd = command(dir, args);
+    let out = cmd.env("FIT_TRACE", &trace).output().unwrap();
+    assert!(out.status.success(), "fit {args:?}: {out:?}");
+    let trace = fs::read_to_string(&trace).unwrap_or_default();
+    trace.lines().map(String::from).collect()
+}
+
+/// The index and the files are those of the commit that is checked out, but for some edits.
+fn is_checked_out(dir: &Path, edits: &str) {
+    assert_eq!(git(dir, &["status", "--porcelain"]), edits);
+    let staged = git(dir, &["ls-files", "-s"]);
+    let staged: Vec<String> = staged.lines().map(|l| l.replace(" 0\t", "\t")).collect();
+    let stored = git(dir, &["ls-tree", "-r", "HEAD"]);
+    let stored: Vec<String> = stored.lines().map(|l| l.replace(" blob ", " ")).collect();
+    assert_eq!(staged, stored);
+    // Git takes the directories from the index, if it has them.
+    assert_eq!(
+        git(dir, &["write-tree"]),
+        git(dir, &["rev-parse", "HEAD^{tree}"])
+    );
+    git(dir, &["fsck", "--strict"]); // also looks at the checksum of the index
+}
+
+/// Two branches, one of which changes, adds and deletes files, and whole directories.
+fn two_sides(s: &Sandbox, count: usize) {
+    for dir in ["a", "a/b", "gone/too", "z"] {
+        fs::create_dir_all(s.repo.join(dir)).unwrap();
+    }
+    for i in 0..count {
+        write(&s.repo, &format!("a/{i}"), &format!("{i}\n"));
+        write(&s.repo, &format!("a/b/{i}"), &format!("{i}\n"));
+    }
+    write(&s.repo, "gone/too/x", "x\n");
+    write(&s.repo, "a-b", "sorted between\n");
+    write(&s.repo, "z/last", "z\n");
+    git(&s.repo, &["add", "."]);
+    commit(&s.repo, "c.txt", "c\n");
+    git(&s.repo, &["checkout", "-q", "-b", "side"]);
+    for i in 0..count {
+        write(&s.repo, &format!("a/{i}"), &format!("{i} on the side\n"));
+    }
+    fs::remove_dir_all(s.repo.join("gone")).unwrap();
+    fs::remove_file(s.repo.join("a/b/0")).unwrap();
+    fs::create_dir_all(s.repo.join("new/deep")).unwrap();
+    write(&s.repo, "new/deep/y", "y\n");
+    write(&s.repo, "a/b/new", "new\n");
+    write(&s.repo, "z/last", "z on the side\n");
+    git(&s.repo, &["add", "-A"]);
+    if cfg!(unix) {
+        git(&s.repo, &["update-index", "--chmod=+x", "a/b/1"]);
+    }
+    git(&s.repo, &["commit", "-qm", "side"]);
+    git(&s.repo, &["checkout", "-q", "-f", "main"]);
+}
+
+/// The index of git, the one of fit and the files go along with the branch, for few files and
+/// for so many that several threads write them.
+#[test]
+fn switching_changes_only_what_differs() {
+    for count in [3, 90] {
+        let s = Sandbox::new();
+        two_sides(&s, count);
+        fit(&s.repo, &["status"]);
+        for (i, branch) in ["side", "main", "side", "main"].iter().enumerate() {
+            // From the third time on, with an edit that is carried along.
+            let edits = if i >= 2 { " M c.txt" } else { "" };
+            if i == 2 {
+                write(&s.repo, "c.txt", "edited\n");
+            }
+            let trace = traced(&s, &s.repo, &["switch", branch]);
+            for step in ["switched", "followed"] {
+                assert!(trace.iter().any(|l| l == step), "{step}: {trace:?}");
+            }
+            is_checked_out(&s.repo, edits);
+            assert_eq!(git(&s.repo, &["branch", "--show-current"]), *branch);
+            assert_eq!(s.repo.join("new").exists(), *branch == "side");
+            assert_eq!(s.repo.join("gone").exists(), *branch == "main");
+            let status = fit(&s.repo, &["status"]);
+            let changes = status["changes"].as_array().unwrap().len();
+            assert_eq!(changes, edits.lines().count(), "{status}");
+        }
+        assert_eq!(read(&s.repo, "c.txt"), "edited\n");
+    }
+}
+
+/// What is not usual goes another way, with the same result.
+#[test]
+fn switching_heeds_rules_and_what_is_in_the_way() {
+    let s = Sandbox::new();
+    two_sides(&s, 3);
+    let other_way = |branch: &str| {
+        let trace = traced(&s, &s.repo, &["switch", branch]);
+        assert!(!trace.iter().any(|l| l == "switched"), "{trace:?}");
+    };
+    // Not saved by anyone: it is ignored.
+    write(&s.repo, ".git/info/exclude", "new\n");
+    fs::create_dir(s.repo.join("new")).unwrap();
+    write(&s.repo, "new/deep", "mine\n");
+    fit_err(&s.repo, &["switch", "side"], "target_busy");
+    assert_eq!(read(&s.repo, "new/deep"), "mine\n");
+    assert_eq!(read(&s.repo, "a/0"), "0\n");
+    is_checked_out(&s.repo, "");
+    fs::remove_dir_all(s.repo.join("new")).unwrap();
+
+    // Rules that nobody committed count as well.
+    write(&s.repo, ".git/info/attributes", "a/* text eol=crlf\n");
+    other_way("side");
+    assert_eq!(read(&s.repo, "a/0"), "0 on the side\r\n");
+    write(&s.repo, ".git/info/attributes", "");
+    fs::remove_file(s.repo.join(".git/info/attributes")).unwrap();
+    git(&s.repo, &["checkout", "-q", "-f", "main"]);
+
+    // An index without the directories is filled in by libgit2, once.
+    fs::remove_file(s.repo.join(".git/index")).unwrap();
+    git(&s.repo, &["add", "-A"]);
+    for branch in ["side", "main"] {
+        let trace = traced(&s, &s.repo, &["switch", branch]);
+        assert!(trace.iter().any(|l| l == "switched"), "{trace:?}");
+        is_checked_out(&s.repo, "");
+    }
+}
+
+/// If not all files can be written, those that were are put back.
+#[cfg(unix)]
+#[test]
+fn a_switch_that_fails_halfway_leaves_everything_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new();
+    two_sides(&s, 3);
+    let allow = |mode: u32| {
+        fs::set_permissions(s.repo.join("z"), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(0o555);
+    let refused = raw(&s.repo, &["switch", "side"]);
+    allow(0o755);
+    assert_ne!(refused.0, 0, "{}", refused.1);
+    is_checked_out(&s.repo, "");
+    assert_eq!(read(&s.repo, "a/0"), "0\n");
+    assert!(s.repo.join("gone/too/x").exists() && !s.repo.join("new").exists());
+    fit(&s.repo, &["switch", "side"]);
+    is_checked_out(&s.repo, "");
+}
+
+#[test]
+fn undo_takes_back_edits_without_reading_all_files() {
+    let s = Sandbox::new();
+    two_sides(&s, 3);
+    let ws = s.spawn("w");
+    fit(&ws, &["status"]);
+    write(&ws, "a/0", "edited\n");
+    fit(&ws, &["checkpoint", "-m", "one"]);
+    write(&ws, "a/0", "edited again\n");
+    write(&ws, "a/b/1", "edited\n");
+    fit(&ws, &["checkpoint", "-m", "two"]);
+    let trace = traced(&s, &ws, &["undo"]);
+    assert!(trace.iter().any(|l| l == "switched"), "{trace:?}");
+    assert_eq!(read(&ws, "a/0"), "edited\n");
+    assert_eq!(read(&ws, "a/b/1"), "1\n");
+    assert_eq!(git(&ws, &["status", "--porcelain"]), " M a/0");
+    // A new file goes, and comes back.
+    write(&ws, "a/new", "new\n");
+    fit(&ws, &["checkpoint", "-m", "three"]);
+    let last = fit(&ws, &["undo"])["previous"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!ws.join("a/new").exists());
+    fit(&ws, &["undo", "--to", &last]);
+    assert_eq!(read(&ws, "a/new"), "new\n");
+    assert_eq!(read(&ws, "a/0"), "edited\n");
+}
+
+/// The patch of edited files is made without libgit2's own comparison, and is the one of git.
+#[test]
+fn patches_of_edits_are_those_of_git() {
+    let s = Sandbox::new();
+    let long = |n: usize| -> String {
+        let line = |i: usize| match i % 10 {
+            0 => format!("fn part_{i}() {{\n"),
+            _ => format!(
+                "    step({});\n",
+                if i.is_multiple_of(n) { i * n } else { i }
+            ),
+        };
+        (1..120).map(line).collect()
+    };
+    fs::create_dir(s.repo.join("d")).unwrap();
+    for i in 0..20 {
+        write(&s.repo, &format!("d/{i}.rs"), &long(1000));
+    }
+    write(&s.repo, "ends", "one\ntwo");
+    write(&s.repo, "empty", "");
+    write(&s.repo, "latin", "one\n");
+    commit(&s.repo, "windows", "1\r\n2\r\n");
+    git(&s.repo, &["checkout", "-q", "-b", "side"]);
+    for i in 0..20 {
+        write(&s.repo, &format!("d/{i}.rs"), &long(i + 20));
+    }
+    write(&s.repo, "ends", "one\ntwo\n");
+    write(&s.repo, "empty", "no longer\n");
+    write(&s.repo, "latin", "zw\u{f6}lf\n");
+    commit(&s.repo, "windows", "1\r\n3\r\n");
+
+    let same = |quick: bool| {
+        for (from, to) in [("main", "side"), ("side", "main")] {
+            let args = ["diff", "--all", from, to];
+            let trace = traced(&s, &s.repo, &args);
+            // Git for Windows comes with rules of its own, which count as well.
+            if cfg!(unix) {
+                assert_eq!(trace.iter().any(|l| l == "quick patch"), quick, "{trace:?}");
+            }
+            let out = command(&s.repo, &args).output().unwrap();
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap().trim_end(),
+                git(&s.repo, &["diff", "--indent-heuristic", from, to])
+            );
+        }
+    };
+    same(true);
+    // Rules that say how to show a file, also if nobody committed them.
+    write(&s.repo, "d/.gitattributes", "1*.rs -diff\n");
+    same(false);
+    write(&s.repo, "d/.gitattributes", "1*.rs text\n");
+    same(true);
+    git(&s.repo, &["config", "diff.noprefix", "true"]);
+    same(false);
+    git(&s.repo, &["config", "--unset", "diff.noprefix"]);
+    // Something else than an edit.
+    write(&s.repo, "windows", "1\0\n");
+    git(&s.repo, &["commit", "-qm", "binary", "windows"]);
+    same(false);
+}
+
+/// A look at edits stores nothing, so the directories with them are only in memory. They are found
+/// there, however many there are.
+#[test]
+fn edits_in_many_directories_are_seen_without_saving_them() {
+    let s = Sandbox::new();
+    for i in 0..14 {
+        fs::create_dir_all(s.repo.join(format!("d{i}/e"))).unwrap();
+        write(&s.repo, &format!("d{i}/e/f"), "one\n");
+    }
+    commit(&s.repo, "c.txt", "c\n");
+    let ws = s.spawn("w");
+    for dir in [&ws, &s.repo] {
+        fit(dir, &["status"]);
+        for i in 0..14 {
+            write(dir, &format!("d{i}/e/f"), "two\n");
+        }
+        // Which thread reads what is up to chance.
+        for _ in 0..10 {
+            let changes = fit(dir, &["status"])["changes"].clone();
+            assert_eq!(changes.as_array().unwrap().len(), 14, "{changes}");
+            let args: &[&str] = match dir == &ws {
+                true => &["diff", "--all"],
+                false => &["diff", "--all", "--main"],
+            };
+            let patch = fit(dir, args)["patch"].as_str().unwrap().to_string();
+            assert_eq!(patch.matches("\n+two").count(), 14, "{patch}");
+        }
+    }
+}
+
 /// To trace a line, only its own file is looked at, and the answer is as with a look at all.
 #[test]
 fn a_line_is_traced_without_saving_other_files() {

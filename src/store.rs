@@ -18,7 +18,7 @@ pub use git2::{Index, IndexEntry, IndexTime, Status, StatusOptions, StatusShow};
 
 // Comparing and merging.
 pub use git2::{
-    Delta, Diff, DiffFile, DiffFindOptions, DiffFormat, DiffOptions, DiffStatsFormat,
+    Delta, Diff, DiffFile, DiffFindOptions, DiffFormat, DiffLine, DiffOptions, DiffStatsFormat,
     MergeFileInput, MergeFileOptions, MergeOptions, Patch, merge_file,
 };
 
@@ -87,7 +87,6 @@ pub fn use_index(repo: &Repository, index: &mut Index) -> Result<(), Error> {
 }
 
 /// Where libgit2 looks for the settings and attributes of this kind.
-#[cfg(unix)]
 pub fn places(level: ConfigLevel) -> Result<Vec<std::path::PathBuf>, Error> {
     // SAFETY: nothing here ever changes these.
     let all = unsafe { git2::opts::get_search_path(level) }?;

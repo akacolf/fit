@@ -7,9 +7,10 @@
 use crate::access;
 use crate::crash::{note, step};
 use crate::error::{Error, Result};
+use crate::exchange::{self, Exchange};
 use crate::files::{Differing, Look};
 use crate::git::{By, CHECKPOINT_PREFIX, Expect, Git, Merge, SKIP_WORKTREE, oid, tree_at};
-use crate::index::IndexFile;
+use crate::index::{Edits, IndexFile};
 use crate::listings::Listings;
 use crate::lockfile::{self, LockFile};
 use crate::names;
@@ -173,11 +174,29 @@ pub struct SharedIndex {
     pub repo: store::Repository,
     index: PathBuf,
     copy: PathBuf,
+    /// How far `copy` is.
+    state: Copied,
     _lock: LockFile,
+}
+
+#[derive(PartialEq)]
+enum Copied {
+    Not,
+    /// It was written without libgit2, which has not read it.
+    Written,
+    /// libgit2 uses it.
+    Used,
 }
 
 impl SharedIndex {
     pub fn take(dir: &Path) -> Result<Self> {
+        let mut shared = Self::hold(dir)?;
+        shared.load()?;
+        Ok(shared)
+    }
+
+    /// `take`, for those who may do without libgit2. The index of `repo` is not to be used then.
+    fn hold(dir: &Path) -> Result<Self> {
         let repo = Git::at(dir).open()?;
         let file = |name: &str| repo.path().join(name);
         let lock = file("index.lock");
@@ -192,20 +211,57 @@ impl SharedIndex {
             ));
         };
         let index = file("index");
-        let shared = Self {
+        Ok(Self {
             copy: file("index.fit"),
             repo,
             index,
+            state: Copied::Not,
             _lock: held,
-        };
-        match access::copy_file(&shared.index, &shared.copy) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            other => other?,
+        })
+    }
+
+    fn load(&mut self) -> Result<()> {
+        if self.state == Copied::Used {
+            return Ok(());
         }
-        let format = shared.repo.object_format();
-        let mut copy = store::Index::open_ext(&shared.copy, format)?;
-        store::use_index(&shared.repo, &mut copy)?;
-        Ok(shared)
+        if self.state == Copied::Not {
+            match access::copy_file(&self.index, &self.copy) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                other => other?,
+            }
+        }
+        let format = self.repo.object_format();
+        let mut copy = store::Index::open_ext(&self.copy, format)?;
+        store::use_index(&self.repo, &mut copy)?;
+        self.state = Copied::Used;
+        Ok(())
+    }
+
+    /// Change the files, and the copy of the index, from those of one commit to those of another.
+    /// Says what it did if other indexes can take that over.
+    fn switch(&mut self, from: &str, to: &str) -> Result<Option<Exchange>> {
+        let id = |commit: &str| -> Result<store::Oid> { Ok(tree_at(&self.repo, commit)?.id()) };
+        let (old, new) = (id(from)?, id(to)?);
+        if self.state == Copied::Not
+            && let Some(index) = IndexFile::read(&self.index, self.repo.object_format())
+            && let Some(done) = exchange::switch(&self.repo, &index, old, new, false)?
+        {
+            match index.exchanged(&self.repo, &done)? {
+                Some(edits) => {
+                    index.write_shared(&edits, &self.copy)?;
+                    self.state = Copied::Written;
+                }
+                None => {
+                    self.load()?;
+                    done.note_in(&self.repo)?;
+                }
+            }
+            return Ok(Some(done));
+        }
+        self.load()?;
+        let (from, to) = (tree_at(&self.repo, from)?, tree_at(&self.repo, to)?);
+        files::switch(&self.repo, &from, &to, None)?;
+        Ok(None)
     }
 
     /// Make what was written the index.
@@ -695,10 +751,8 @@ impl Repo {
         match self.checkout_of(branch)? {
             // This also updates the files there, and refuses to overwrite local edits.
             Some(dir) => {
-                let shared = SharedIndex::take(&dir)?;
-                let there = &shared.repo;
-                let (from, to) = (tree_at(there, old)?, tree_at(there, new)?);
-                files::switch(there, &from, &to, None).map_err(|e| {
+                let mut shared = SharedIndex::hold(&dir)?;
+                let done = shared.switch(old, new).map_err(|e| {
                     Error::new(
                         "target_busy",
                         format!("{branch} was not moved: {}", e.message),
@@ -706,13 +760,12 @@ impl Repo {
                 })?;
                 let name = format!("refs/heads/{branch}");
                 if let Err(e) = Git::at(&dir).update_ref(&name, new, Expect::Id(old)) {
-                    files::switch(there, &to, &from, None)?;
-                    drop((from, to));
+                    shared.switch(new, old)?;
                     shared.finish()?;
                     return Err(e);
                 }
-                drop((from, to));
                 shared.finish()?;
+                self.follow(&dir, done.as_ref());
                 hooks::tell_later(&dir, "post-merge", &["0"]);
                 Ok(())
             }
@@ -734,20 +787,52 @@ impl Repo {
             ));
         }
         let old = Git::at(dir).commit_id("HEAD")?;
-        let shared = SharedIndex::take(dir)?;
-        let there = &shared.repo;
-        let (from, to) = (tree_at(there, &old)?, tree_at(there, commit)?);
-        files::switch(there, &from, &to, None).map_err(|e| Error::new("target_busy", e.message))?;
-        if let Err(e) = there.set_head(&format!("refs/heads/{branch}")) {
-            files::switch(there, &to, &from, None)?;
-            drop((from, to));
+        let mut shared = SharedIndex::hold(dir)?;
+        let done = shared.switch(&old, commit);
+        let done = done.map_err(|e| Error::new("target_busy", e.message))?;
+        if let Err(e) = shared.repo.set_head(&format!("refs/heads/{branch}")) {
+            shared.switch(commit, &old)?;
             shared.finish()?;
             return Err(e.into());
         }
-        drop((from, to));
         shared.finish()?;
+        self.follow(dir, done.as_ref());
         hooks::tell_later(dir, "post-checkout", &[&old, commit, "1"]);
         Ok(())
+    }
+
+    /// Have our own index of the main working tree know which files were exchanged there.
+    /// Otherwise the next command would find them all changed, and store them once more. That it
+    /// does not know only costs time, so nothing here waits or fails.
+    fn follow(&self, dir: &Path, done: Option<&Exchange>) {
+        let note_it = |done: &Exchange| -> Result<()> {
+            let (Some(_lock), true) = (self.try_lock(MAIN)?, access::scratch().is_none()) else {
+                return Ok(());
+            };
+            let guard = File::create(self.state.join("guards").join(MAIN))?;
+            if !sys::try_lock(&guard)? {
+                return Ok(());
+            }
+            let Some(index) = self.saved_index_of(MAIN) else {
+                return Ok(());
+            };
+            if let Some(edits) = self.git.with(|repo| index.exchanged(repo, done))? {
+                self.write_index(MAIN, &index, &edits)?;
+                note("followed");
+            }
+            Ok(())
+        };
+        if let Some(done) = done
+            && dir == self.root
+        {
+            let _ = note_it(done);
+        }
+    }
+
+    /// Change a private index. The caller holds its guard.
+    fn write_index(&self, name: &str, index: &IndexFile, edits: &Edits) -> Result<()> {
+        index.write(edits, &self.index_file(name))?;
+        Ok(fs::write(self.stored_file(name), self.index_stamp(name))?)
     }
 
     // --- landings
@@ -875,8 +960,7 @@ impl Repo {
                     // for those that are not on disk. `by_file` has seen that all of them are.
                     store::use_index(&repo, &mut store::Index::new()?)?;
                     if let Some((tree, edits)) = index.take_in(&repo, &ws.path, found)? {
-                        index.write(&edits, &self.index_file(&ws.name))?;
-                        fs::write(self.stored_file(&ws.name), self.index_stamp(&ws.name))?;
+                        self.write_index(&ws.name, &index, &edits)?;
                         note("noted edits");
                         return Ok(tree.to_string());
                     }
@@ -908,13 +992,20 @@ impl Repo {
     /// The private index as the last snapshot left it, unless there is something about it that
     /// only libgit2 can read.
     pub fn saved_index(&self, ws: &Workspace) -> Option<IndexFile> {
-        let saved = fs::read_to_string(self.stored_file(&ws.name)).ok()?;
-        if !ws.only.is_empty() || saved != self.index_stamp(&ws.name) {
+        match ws.only.is_empty() {
+            true => self.saved_index_of(&ws.name),
+            false => None,
+        }
+    }
+
+    fn saved_index_of(&self, name: &str) -> Option<IndexFile> {
+        let saved = fs::read_to_string(self.stored_file(name)).ok()?;
+        if saved != self.index_stamp(name) {
             return None;
         }
         // All working trees have the same, and the one we are in is open already.
         let format = self.git_here().with(|r| Ok(r.object_format())).ok()?;
-        IndexFile::read(&self.index_file(&ws.name), format)
+        IndexFile::read(&self.index_file(name), format)
     }
 
     /// Whether git ignores a path in a workspace. `own` is at the workspace, and stays open from
@@ -1251,7 +1342,21 @@ impl Repo {
     }
 
     fn switch(&self, ws: &Workspace, from: &str, to: &str, spare: Option<&str>) -> Result<()> {
-        let repo = self.ws_git(ws)?.open()?;
+        let git = self.ws_git(ws)?;
+        if let Some(index) = self.saved_index(ws)
+            && access::scratch().is_none()
+        {
+            let repo = Git::at(&ws.path).open()?;
+            let (old, new) = (tree_at(&repo, from)?.id(), tree_at(&repo, to)?.id());
+            if let Some(done) = exchange::switch(&repo, &index, old, new, spare.is_some())? {
+                match index.exchanged(&repo, &done)? {
+                    Some(edits) => self.write_index(&ws.name, &index, &edits)?,
+                    None => done.note_in(&git.open()?)?,
+                }
+                return Ok(());
+            }
+        }
+        let repo = git.open()?;
         let spare = spare.map(|base| tree_at(&repo, base)).transpose()?;
         let (from, to) = (tree_at(&repo, from)?, tree_at(&repo, to)?);
         files::switch(&repo, &from, &to, spare.as_ref())

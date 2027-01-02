@@ -16,8 +16,9 @@ use crate::files;
 use crate::filter;
 use crate::git::Git;
 use crate::objects::{self, Objects};
-use crate::store::{self, ConfigLevel, IndexEntry, ObjectFormat, ObjectType, Oid, Repository};
-use crate::sys::{self, Dir, MetadataExt, OsStrExt};
+use crate::plain::{Converted, Numbers, converted_everywhere, numbers, objects_of};
+use crate::store::{IndexEntry, ObjectType, Oid, Repository};
+use crate::sys::{self, Dir, OsStrExt};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -195,104 +196,9 @@ impl Plan {
     }
 }
 
-/// Which files can look different on disk than in the repository.
-#[derive(Debug, PartialEq)]
-enum Converted {
-    /// Those with a name that ends like one of these.
-    Ending(Vec<Vec<u8>>),
-    Any,
-}
-
-impl Converted {
-    fn has(&self, name: &[u8]) -> bool {
-        match self {
-            Self::Any => true,
-            Self::Ending(all) => all.iter().any(|end| {
-                let from = name.len().checked_sub(end.len());
-                // The case may or may not count. If in doubt, libgit2 has a look.
-                from.is_some_and(|from| name[from..].eq_ignore_ascii_case(end))
-            }),
-        }
-    }
-
-    /// Heed the lines of a file with attributes.
-    fn add(&mut self, text: &[u8]) {
-        let blank = |b: &u8| b.is_ascii_whitespace();
-        let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
-        for line in text.split(|b| *b == b'\n') {
-            let mut words = line.split(blank).filter(|w| !w.is_empty());
-            let Some(pattern) = words.next() else {
-                continue;
-            };
-            // Attributes can only follow a pattern in quotes or a new name after some space, so
-            // taking those apart wrongly finds more of them and never less.
-            if pattern.starts_with(b"#") || !words.any(converts) {
-                continue;
-            }
-            let end = pattern.strip_prefix(b"*").unwrap_or(pattern);
-            let special =
-                |b: &u8| matches!(b, b'*' | b'?' | b'[' | b']' | b'\\' | b'/' | b'"' | b'!');
-            match self {
-                Self::Ending(all) if !end.iter().any(special) => all.push(end.to_vec()),
-                _ => *self = Self::Any,
-            }
-        }
-    }
-}
-
-/// Whether an attribute can make a file on disk differ from the stored one. The others about
-/// line endings only do so on the way in, or if the settings say so.
-fn converts(attribute: &[u8]) -> bool {
-    let name = attribute
-        .strip_prefix(b"-")
-        .or(attribute.strip_prefix(b"!"));
-    let name = name.unwrap_or(attribute);
-    let is = |known: &[u8]| {
-        let rest = name.strip_prefix(known);
-        rest.is_some_and(|rest| rest.is_empty() || rest[0] == b'=')
-    };
-    is(b"filter")
-        || is(b"ident")
-        || is(b"working-tree-encoding")
-        || is(b"crlf")
-        || name.eq_ignore_ascii_case(b"eol=crlf")
-}
-
 /// Look at all that libgit2 would, but only once.
 fn converted(repo: &Repository, objects: &Objects, plan: &Plan) -> Option<Converted> {
-    let mut all = Converted::Ending(Vec::new());
-    let config = repo.config().ok()?;
-    let is = |key: &str, wanted: &dyn Fn(&str) -> bool| {
-        config
-            .get_string(key)
-            .is_ok_and(|value| wanted(&value.to_lowercase()))
-    };
-    if is("core.autocrlf", &|v| {
-        crate::rules::parse_bool(v) == Some(true)
-    }) || is("core.eol", &|v| v == "crlf")
-    {
-        return Some(Converted::Any);
-    }
-    let mut places = vec![repo.commondir().join("info/attributes")];
-    places.extend(config.get_path("core.attributesfile"));
-    for (level, name) in [
-        (ConfigLevel::System, "gitattributes"),
-        (ConfigLevel::XDG, "attributes"),
-    ] {
-        places.extend(
-            store::places(level)
-                .ok()?
-                .into_iter()
-                .map(|dir| dir.join(name)),
-        );
-    }
-    for place in places {
-        match fs::read(place) {
-            Ok(text) => all.add(&text),
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
-            Err(_) => return Some(Converted::Any),
-        }
-    }
+    let mut all = converted_everywhere(repo)?;
     for file in plan.files.iter().filter(|f| is_rules(plan.name(f))) {
         match objects.read(file.id) {
             Ok((ObjectType::Blob, text)) if file.mode != LINK => all.add(&text),
@@ -304,24 +210,6 @@ fn converted(repo: &Repository, objects: &Objects, plan: &Plan) -> Option<Conver
 
 fn is_rules(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b".gitattributes")
-}
-
-/// What an index notes about a file, in its order.
-type Numbers = [u32; 10];
-
-fn numbers(mode: u32, meta: &Metadata) -> Numbers {
-    [
-        meta.ctime() as u32,
-        meta.ctime_nsec() as u32,
-        meta.mtime() as u32,
-        meta.mtime_nsec() as u32,
-        files::device(meta),
-        meta.ino() as u32,
-        mode,
-        meta.uid(),
-        meta.gid(),
-        meta.len() as u32,
-    ]
 }
 
 /// What the threads share.
@@ -385,18 +273,11 @@ pub fn fill(
     workers: usize,
     few: usize,
 ) -> Option<()> {
-    let moved = ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"];
-    if repo.object_format() != ObjectFormat::Sha1
-        || moved.iter().any(|name| std::env::var_os(name).is_some())
-        || crate::access::scratch_objects().is_some()
-    {
-        return None;
-    }
+    let objects = objects_of(repo)?;
     let index = repo.path().join("index");
     if fs::symlink_metadata(&index).is_ok() {
         return None;
     }
-    let objects = Objects::at(&repo.commondir().join("objects"), ObjectFormat::Sha1);
     let mut plan = Plan::default();
     plan.add(
         &objects,
@@ -557,6 +438,7 @@ fn put(index: &Path, data: &[u8]) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::MetadataExt;
     use std::process::{Command, Stdio};
 
     fn git_with(dir: &Path, args: &[&str], input: &[u8]) -> String {

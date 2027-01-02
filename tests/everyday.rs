@@ -2953,3 +2953,37 @@ fn a_line_is_traced_without_saving_other_files() {
     assert_eq!(json["commit"], first, "{json}");
     assert!(saved);
 }
+
+/// A file that is written anew with what it had is read once, and not again by each look.
+#[test]
+fn a_look_notes_new_times_of_files_that_are_the_same() {
+    let s = Sandbox::new();
+    let ws = s.spawn("w");
+    fit(&ws, &["checkpoint", "-m", "start"]);
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(50));
+    let status = || {
+        let trace = s.repo.with_file_name("trace-of-status");
+        let _ = fs::remove_file(&trace);
+        let mut cmd = command(&ws, &["--json", "status"]);
+        let out = cmd.env("FIT_TRACE", &trace).output().unwrap();
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["ok"], true, "{json}");
+        let trace = fs::read_to_string(&trace).unwrap_or_default();
+        let noted = trace.lines().any(|l| l == "noted times");
+        (json["changes"].as_array().unwrap().len(), noted)
+    };
+    pause();
+    let text = read(&ws, "a.txt");
+    write(&ws, "a.txt", &text);
+    pause();
+    assert_eq!(status(), (0, true));
+    assert_eq!(status(), (0, false));
+    // Next to an edit, which stays one.
+    write(&ws, "a.txt", &text);
+    write(&ws, "b.txt", "edited\n");
+    pause();
+    assert_eq!(status(), (1, true));
+    assert_eq!(status(), (1, false));
+    write(&ws, "a.txt", "another\n");
+    assert_eq!(status(), (2, false));
+}

@@ -481,6 +481,29 @@ impl IndexFile {
         self.with_changes(repo, Trees::Before(&old), &files, stored, &found.gone)
     }
 
+    /// Of the edits of `take_in`, those for files that have what they had, and only other times.
+    /// `None` if there are none, or if the others would be overlooked without theirs.
+    pub fn only_times(&self, edits: &Edits) -> Option<Edits> {
+        const NUMBERS: usize = 40;
+        let mut times = Edits::new();
+        for (place, bytes) in edits {
+            // One that is new or gone, or the trees.
+            if place.end > self.end || place.len() != NUMBERS + ID || bytes.len() != place.len() {
+                continue;
+            }
+            let old = &self.data[place.clone()];
+            let mode = 24..28;
+            if old[NUMBERS..] == bytes[NUMBERS..] && old[mode.clone()] == bytes[mode] {
+                times.push((place.clone(), bytes.clone()));
+            } else if old[..NUMBERS] == bytes[..NUMBERS] {
+                // It was edited so soon after it was noted that only the time of the index tells
+                // that one has to look. That must not change.
+                return None;
+            }
+        }
+        (!times.is_empty()).then_some(times)
+    }
+
     /// The tree and the index with these files, whose contents are stored, and without others.
     fn with_changes(
         &self,
@@ -1058,6 +1081,41 @@ mod tests {
         let ours = judged(dir, &own);
         assert!(ours.ends_with(" M\ta"), "{ours}");
         assert_eq!(ours, judged(dir, &slow));
+    }
+
+    /// Files that were written anew with what they had are noted, and edits still found.
+    #[test]
+    fn new_times_are_noted_without_hiding_an_edit() {
+        let tmp = sample();
+        let dir = tmp.path();
+        let file = dir.join(".git/index");
+        let index = IndexFile::read(&file, ObjectFormat::Sha1).unwrap();
+        let names: Vec<Vec<u8>> = index.entries().map(|e| e.path.to_vec()).collect();
+        let usual = |name: &&Vec<u8>| index.version(name).is_some_and(|(_, mode)| mode == FILE);
+        let names: Vec<&Vec<u8>> = names.iter().filter(usual).take(2).collect();
+        let [same, other] = names[..] else {
+            panic!("{names:?}")
+        };
+        let edit = |name: &[u8], new_times: bool, new_id: bool| {
+            let at = index.place(index.find(name).unwrap());
+            let mut bytes = index.data[at..at + 40 + ID].to_vec();
+            if new_times {
+                bytes[11] ^= 1;
+            }
+            if new_id {
+                bytes[40] ^= 1;
+            }
+            (at..at + bytes.len(), bytes)
+        };
+        let noted = edit(same, true, false);
+        let usual = vec![noted.clone(), edit(other, true, true)];
+        assert_eq!(index.only_times(&usual), Some(vec![noted.clone()]));
+        // As when it is edited within the same tick of the clock.
+        assert_eq!(
+            index.only_times(&vec![noted, edit(other, false, true)]),
+            None
+        );
+        assert_eq!(index.only_times(&vec![edit(other, true, true)]), None);
     }
 
     /// Files come and go in all ways, under all kinds of rules. What is found without libgit2 is

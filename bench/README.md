@@ -112,7 +112,7 @@ no gain. If tests can run side by side, `--jobs 4` helps more.
 ## Everyday steps
 
 One agent does the same steps with git, Jujutsu and fit, in turns, in a repository with 10,000 files:
-fit after 0.18.5, with pull requests 157, 158 and 160, git 2.56.1 and jj 0.48.0, on 2027-01-02.
+fit 0.19.0 (built before its version number was raised from 0.18.5), git 2.56.1 and jj 0.48.0, on 2027-01-02.
 Medians of three fresh machines each. Every step ran 9 times on each with each tool,
 `clone` and `branch and working tree` 5 times. `-` means that the step was not measured with that tool. First come the steps at which fit does worst against the faster of the others:
 
@@ -151,7 +151,7 @@ renamed files on all six machines, and at `clone` on Linux. The change to `statu
 with renamed files on one of three macOS machines, and by 4 to 11% at four other steps on single macOS machines.
 
 **100,000 files**, on three Linux machines, with the same versions. Here `history` is 5% slower than with git, a tenth of
-a millisecond, and the diff of two commits is level. Fit 0.18.5 was behind at `fetch` and `push`, by 5 to 7%:
+a millisecond, and the diff of two commits takes 5.5 instead of 5.2 ms, though fit was ahead on two of the three machines. Fit 0.18.5 was behind at `fetch` and `push`, by 5 to 7%:
 
 | Step | git | jj | fit | fit is behind on |
 | --- | ---: | ---: | ---: | ---: |

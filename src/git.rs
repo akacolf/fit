@@ -945,8 +945,23 @@ impl Git {
         {
             return Ok(Some(changes.clone()));
         }
-        let read = |id| self.object_of(id, ObjectType::Tree);
-        let Some((changes, _)) = differing_at_once(&read, ends.0, ends.1)? else {
+        // After a `look` at edits, some directories are only in the memory of one repository, which
+        // other threads do not have. They read what is on disk, and nothing else.
+        let on_disk = self.objects.get().and_then(Option::as_ref).and_then(|all| {
+            let read = |id| match all.read(id) {
+                Ok((ObjectType::Tree, content)) => Ok(content),
+                _ => Err(Error::new("git_failed", format!("{id} cannot be read"))),
+            };
+            differing_at_once(&read, ends.0, ends.1).ok()
+        });
+        let found = match on_disk {
+            Some(found) => found.map(|(changes, _)| changes),
+            None => {
+                let read = |id| self.object_of(id, ObjectType::Tree);
+                differing(&read, ends.0, ends.1)?
+            }
+        };
+        let Some(changes) = found else {
             return Ok(None);
         };
         let changes = Arc::new(changes);

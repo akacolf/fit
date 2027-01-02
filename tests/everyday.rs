@@ -2892,3 +2892,33 @@ fn patches_of_edits_are_those_of_git() {
     git(&s.repo, &["commit", "-qm", "binary", "windows"]);
     same(false);
 }
+
+/// A look at edits stores nothing, so the directories with them are only in memory. They are found
+/// there, however many there are.
+#[test]
+fn edits_in_many_directories_are_seen_without_saving_them() {
+    let s = Sandbox::new();
+    for i in 0..14 {
+        fs::create_dir_all(s.repo.join(format!("d{i}/e"))).unwrap();
+        write(&s.repo, &format!("d{i}/e/f"), "one\n");
+    }
+    commit(&s.repo, "c.txt", "c\n");
+    let ws = s.spawn("w");
+    for dir in [&ws, &s.repo] {
+        fit(dir, &["status"]);
+        for i in 0..14 {
+            write(dir, &format!("d{i}/e/f"), "two\n");
+        }
+        // Which thread reads what is up to chance.
+        for _ in 0..10 {
+            let changes = fit(dir, &["status"])["changes"].clone();
+            assert_eq!(changes.as_array().unwrap().len(), 14, "{changes}");
+            let args: &[&str] = match dir == &ws {
+                true => &["diff", "--all"],
+                false => &["diff", "--all", "--main"],
+            };
+            let patch = fit(dir, args)["patch"].as_str().unwrap().to_string();
+            assert_eq!(patch.matches("\n+two").count(), 14, "{patch}");
+        }
+    }
+}

@@ -97,6 +97,12 @@ impl Sandbox {
         self.answer(&format!("{request}.{time}"), status, body);
     }
 
+    /// So many times, the server is not found when this is asked.
+    fn away(&self, request: &str, times: u32) {
+        let name = format!("away {}", request.replace('/', "_"));
+        fs::write(self.fake.join(name), times.to_string()).unwrap();
+    }
+
     /// The requests that changed something, with what they sent.
     fn sent(&self) -> Vec<(String, String)> {
         fs::read_to_string(self.fake.join("log"))
@@ -1029,6 +1035,41 @@ fn waiting_goes_on_after_an_outage() {
     s.err(&["run", "watch", "5"], "github_failed");
     fs::remove_file(s.fake.join("log")).unwrap();
     s.err(&["run", "watch", "3", "--timeout", "0"], "run_pending");
+
+    // An outage that lasts until then leaves open what became of it.
+    s.away(at, 1000);
+    s.answer("GET repos/o/n/commits/v1", 200, json!({ "sha": commit }));
+    s.list(
+        &format!("repos/o/n/actions/runs?head_sha={commit}"),
+        json!({ "workflow_runs": [{ "id": 3, "head_branch": "v1" }] }),
+    );
+    let json = s.err(&["run", "watch", "v1", "--timeout", "1"], "run_pending");
+    let message = json["error"]["message"].as_str().unwrap();
+    assert!(message.contains("Could not resolve host"), "{message}");
+    assert!(message.contains("fit run watch 3"), "{message}");
+    s.away(&checks, 1000);
+    let args = ["pr", "checks", "7", "--watch", "--timeout", "1"];
+    s.err(&args, "checks_pending");
+}
+
+#[test]
+fn what_never_reached_the_server_is_sent_again() {
+    let s = Sandbox::new();
+    let at = "POST repos/o/n/labels";
+    let args = ["api", "POST", "repos/o/n/labels", "--data", "{}"];
+    s.answer(at, 201, json!({ "name": "x" }));
+    s.away(at, 2);
+    assert_eq!(s.fit(&args)["response"]["name"], "x");
+    assert_eq!(s.sent().len(), 1);
+    // But nobody wants to wait long for a single command.
+    s.away(at, 3);
+    s.err(&args, "remote_failed");
+    assert_eq!(s.sent().len(), 1);
+    // If the connection broke later, the server may have done it.
+    s.away(at, 0);
+    fs::write(s.fake.join("down POST repos_o_n_labels"), "").unwrap();
+    s.err(&args, "remote_failed");
+    assert_eq!(s.sent().len(), 2);
 }
 
 #[test]
@@ -1445,6 +1486,8 @@ impl Sandbox {
 fn deliver_goes_from_a_change_to_the_merged_result() {
     let s = Sandbox::new();
     let ws = s.ready_to_deliver();
+    // With more at stake, it tries for longer to reach the server.
+    s.away("POST repos/o/n/pulls", 5);
     // It has no way to know the checks of a commit that is yet to be made.
     let (code, out) = s.in_dir(&ws, &["deliver", "-m", "Add x\n\nWhy.", "--no-wait"]);
     assert_eq!(code, 0, "{out}");
@@ -1503,6 +1546,7 @@ fn deliver_goes_from_a_change_to_the_merged_result() {
     assert!(ws.exists());
 
     s.checked(&tip, "success");
+    s.away("mergePullRequest", 5);
     let (code, out) = s.in_dir(&ws, &on);
     assert_eq!(code, 0, "{out}");
     assert_eq!(out["warnings"], json!([]));

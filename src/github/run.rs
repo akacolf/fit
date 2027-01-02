@@ -1,7 +1,7 @@
 //! Runs of GitHub Actions.
 
 use super::issue::number_in;
-use super::{Hub, Line, Which, done, encoded, harmless_text, indented, pause, str_of};
+use super::{Hub, Which, done, encoded, harmless_text, indented, pause, str_of};
 use crate::commands::{Report, short};
 use crate::error::{Error, Result};
 use crate::remote::branch_or_default;
@@ -371,7 +371,6 @@ fn number(
 fn watch(hub: &Hub, run: u64, limit: Duration) -> Result<Report> {
     let start = Instant::now();
     let pause = pause();
-    let mut line = Line { answered: None };
     loop {
         let look = || -> Result<_> {
             let found = hub.get(&hub.path(&format!("/actions/runs/{run}")))?;
@@ -379,10 +378,23 @@ fn watch(hub: &Hub, run: u64, limit: Duration) -> Result<Report> {
             let details = over.then(|| details(hub, &found, false)).transpose()?;
             Ok((found, details))
         };
-        let more = start.elapsed() + pause <= limit;
-        let Some((found, details)) = line.keep(look(), more)? else {
-            std::thread::sleep(pause);
-            continue;
+        let (found, details) = match hub.keep(look())? {
+            Ok(found) => found,
+            Err(_) if start.elapsed() + pause <= limit => {
+                std::thread::sleep(pause);
+                continue;
+            }
+            Err(e) => {
+                let why = format!(
+                    "whether run {run} is over is not known after {} seconds: {}; to go on \
+                     waiting: fit run watch {run}{}",
+                    limit.as_secs(),
+                    e.message,
+                    hub.flag()
+                );
+                return Err(Error::new("run_pending", harmless_text(&why))
+                    .with(json!({ "run": { "id": run } })));
+            }
         };
         if let Some((all, text)) = details {
             if found["conclusion"] == "success" {

@@ -440,7 +440,11 @@ fit pull                                                # get the merged result
   If GitHub has not made it yet, `watch` waits a minute for it, and if there are several, it lists them.
   `run show` takes the same. Without a name, both are about the branch you are on or land on.
 - `run show` and `run watch` also list the files that a run made, with the command to get each.
-- Whatever waits for GitHub goes on if the network is away for up to 10 minutes.
+- Whatever waits for GitHub goes on while the network is away, until its `--timeout`. If there is still no
+  answer then, the error is `run_pending` or `checks_pending`.
+- A request that never reached the server, as its address was not found or nobody was there, is sent again:
+  three times within seconds, and for up to 10 minutes while `deliver` pushes, opens and merges. If the
+  connection broke later, only what changes nothing is asked again. Over ssh, nothing is.
 - `run watch` exits
   with 4 and `run_failed` unless the run succeeded, and with 1 and `run_pending` if it is not
   over after `--timeout` seconds, 1800 by default.

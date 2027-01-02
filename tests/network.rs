@@ -291,6 +291,34 @@ fn remotes_work_over_http() {
     s.try_all(&format!("{url}/hub.git"), &|_| {});
 }
 
+#[test]
+fn a_server_that_is_not_found_at_first_is_tried_again() {
+    let s = Site::new();
+    let (url, seen) = serve(s.home.clone(), false);
+    let url = format!("{url}/hub.git");
+    let real = std::env::var("PATH").unwrap();
+    let left = s.home.join("left");
+    script(
+        &s.home.join("bin/curl"),
+        &format!(
+            "#!/bin/sh\nPATH='{real}'\nleft=$(cat '{0}')\nif [ \"$left\" -gt 0 ]; then\n\
+             echo $((left - 1)) > '{0}'\necho 'Could not resolve host' >&2\nexit 6\nfi\n\
+             exec curl \"$@\"\n",
+            left.display()
+        ),
+    );
+    fs::write(&left, "1000").unwrap();
+    let clone = || s.command(&s.home, &["clone", &url, "x"]).output().unwrap();
+    let out = clone();
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["error"]["code"], "remote_failed", "{json}");
+    assert!(seen.lock().unwrap().is_empty());
+    fs::write(&left, "2").unwrap();
+    let out = clone();
+    assert!(out.status.success(), "{out:?}");
+    assert!(s.home.join("x/n.txt").exists());
+}
+
 /// Commits of agents, which no server knows, and newer than all others.
 fn many_checkpoints(dir: &Path) {
     let mut all = String::new();

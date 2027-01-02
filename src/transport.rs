@@ -5,6 +5,7 @@
 
 use crate::credential::{Address, Login, logins, settings};
 use crate::git::{Git, text};
+use crate::reach::{self, Tries};
 use crate::store::{
     self,
     transport::{Service, SmartSubtransport, SmartSubtransportStream, Transport},
@@ -289,6 +290,7 @@ impl Site {
         let asked = format!("{base}/info/refs?service={name}");
         let mut logins = logins(&self.git, &at);
         let mut login: Option<Login> = None;
+        let mut tries = Tries::new(std::time::Duration::from_secs(1));
         loop {
             // At the end of what it prints: where redirections led, and the status.
             let out = self
@@ -321,6 +323,9 @@ impl Site {
                         at.host
                     ))
                 })?);
+                continue;
+            }
+            if reach::never_sent(out.status) && tries.reach_again(&at.host) {
                 continue;
             }
             if !out.status.success() {

@@ -497,7 +497,12 @@ impl Git {
                         )
                         .map(drop),
                 };
-                Ok(when_free(|| with_fsync(change))?)
+                match when_free(|| with_fsync(change)) {
+                    Err(e) if was_packed(&e) && r.refname_to_id(name).is_ok_and(|id| id == new) => {
+                        Ok(())
+                    }
+                    done => Ok(done?),
+                }
             })
         })
     }
@@ -2021,6 +2026,16 @@ fn lost_directory(e: &store::Error) -> bool {
             || (cfg!(target_os = "macos") && what.contains("Invalid argument")))
 }
 
+/// Whether the directory of a ref was gone when it was to be flushed to disk. The ref was written
+/// by then, and if it still has that value, someone packed it at once and removed the directory,
+/// which was empty then.
+fn was_packed(e: &store::Error) -> bool {
+    let what = e.message();
+    what.starts_with("failed to open directory")
+        && what.contains("/refs/")
+        && what.contains("No such file or directory")
+}
+
 /// Flush refs to disk before they take effect, so that a power cut cannot leave
 /// a workspace pointing at nothing. libgit2 does not do this by default.
 pub fn with_fsync<T>(f: impl FnOnce() -> T) -> T {
@@ -2206,5 +2221,42 @@ mod tests {
         assert_eq!(git.commit_id("HEAD~3").unwrap(), ids[0].to_string());
         assert_eq!(git.tree_of("HEAD").unwrap(), tree.id().to_string());
         assert!(git.commit_id("none").is_err());
+    }
+
+    /// Git packs refs as soon as they are written, and removes their directory. Whoever wrote one
+    /// is still told that it worked.
+    #[test]
+    fn a_ref_that_is_packed_at_once_was_written() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let r = Repository::init(dir.path()).unwrap();
+        let blobs: Vec<String> = (0..2).map(|i| r.blob(&[i]).unwrap().to_string()).collect();
+        let git = Git::at(dir.path());
+        let name = "refs/fit/alone/one";
+        git.update_ref(name, &blobs[0], Expect::Missing).unwrap();
+        let over = AtomicBool::new(false);
+        let failed = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !over.load(Ordering::Relaxed) {
+                    let mut pack = std::process::Command::new("git");
+                    pack.arg("-C").arg(dir.path()).args(["pack-refs", "--all"]);
+                    pack.output().unwrap();
+                }
+            });
+            let failed = (0..150).find_map(|i| {
+                let (old, new) = (&blobs[i % 2], &blobs[(i + 1) % 2]);
+                git.update_ref(name, new, Expect::Id(old)).err()
+            });
+            over.store(true, Ordering::Relaxed);
+            failed
+        });
+        assert!(failed.is_none(), "{failed:?}");
+        assert_eq!(r.refname_to_id(name).unwrap().to_string(), blobs[0]);
+
+        let gone = "failed to open directory '/x/.git/refs/fit/ws' for fsync: No such file or \
+                    directory";
+        assert!(was_packed(&store::Error::from_str(gone)));
+        let full = "failed to fsync directory '/x/.git/refs/fit/ws': No space left on device";
+        assert!(!was_packed(&store::Error::from_str(full)));
     }
 }

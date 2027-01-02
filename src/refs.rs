@@ -17,6 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// How long one program may keep the lock on the file with many refs. On Windows, replacing that
+/// file can take as long as the usual patience, as others read it, and then a ref is to be deleted.
+const PACKING: Duration = Duration::from_secs(10);
+
 /// How many symbolic refs can lead from one to the next, as in libgit2.
 const LONGEST_CHAIN: usize = 5;
 
@@ -319,7 +323,7 @@ impl Refs {
 impl Refs {
     fn lock_pack(&self) -> Result<LockFile> {
         let lock = self.common.join("packed-refs.lock");
-        LockFile::take(lock.clone(), lockfile::PATIENCE)?.ok_or_else(|| {
+        LockFile::take(lock.clone(), PACKING)?.ok_or_else(|| {
             let why = "another program is changing packed-refs; if none is running, remove";
             Error::new("git_failed", format!("{why} {}", lock.display()))
         })
